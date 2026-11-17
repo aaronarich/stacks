@@ -1,0 +1,86 @@
+# Stacks
+
+A personal Mac + iPhone mail client for Resend Inboxes, laid out as a board of lanes. SwiftUI,
+one target, macOS 27 / iOS 27. **Read `README.md` first**: it describes every feature and where
+its code lives. This file covers what the README doesn't: how to work in the repo.
+
+## Build
+
+```sh
+# Compile check, both platforms (no signing needed). Run both after any change.
+xcodebuild -scheme Stacks -destination 'platform=macOS' -configuration Debug build CODE_SIGNING_ALLOWED=NO
+xcodebuild -scheme Stacks -destination 'generic/platform=iOS Simulator' -configuration Debug build CODE_SIGNING_ALLOWED=NO
+
+# Signed Mac build, as Xcode does it (catches entitlement and provisioning problems).
+xcodebuild -scheme Stacks -destination 'platform=macOS' -configuration Debug -allowProvisioningUpdates build
+```
+
+There are no tests. The app can't be driven from the command line, so UI changes are verified by
+the owner running it in Xcode; say plainly when something is compiled but not run.
+
+## Conventions
+
+- **New files need no project edits.** `Stacks/` is a file-system-synchronized group; a `.swift`
+  file dropped in a folder is in the build. `Config/` and `Proxy/` are outside it on purpose.
+- **Swift 6, default actor isolation is `MainActor`.** Models, API clients, and stores that are
+  used off the main actor are marked `nonisolated` and `Sendable`. Follow the neighbours.
+- **`AppModel` owns all state and actions** (`@Observable`, injected with `.environment`). Views
+  call it; they don't talk to `ResendClient` or the stores directly. `ActionsModel` (reminders and
+  calendar) is the one separate model.
+- **Platform differences use `#if os(macOS)` / `#if os(iOS)`** inside shared files, not separate
+  files. iPhone uses `CompactBoard`; Mac and iPad use `LaneColumn`s.
+- **Comments say why, not what**, and user-facing strings are plain sentences. Keep both.
+- Optimistic updates: change local state, call Resend, roll back and set `errorMessage` on failure.
+
+## Things that are easy to get wrong
+
+- **Lanes are Resend labels**; Inbox is "no lane label". Labels starting with `stacks/` are
+  reserved and hidden. Archive is Resend's `archive` folder, not a label.
+- **Resend facts** (checked against the docs, Nov 2026): no thread merge or move-email API; search
+  is `GET /inboxes/{id}/threads/search`, literal (every word must match), and its index can lag
+  a minute; rate limit 10 req/s; requests need a `User-Agent`. API reference index:
+  `https://resend.com/docs/llms.txt`.
+- **The email web view is locked down** (JavaScript off, CSP injected, every navigation
+  cancelled). Don't loosen it to make a feature easier; images are fetched by the app and inlined,
+  and the app's own measuring script runs in a separate content world.
+- **Merges and notes are Stacks-only** (`Annotations`). Any action on a thread must go through the
+  `AppModel` methods so it applies to every member of a merged group.
+- **Sorting memory**: only moves the user makes (`byUser: true`) are recorded as filing examples.
+  Automatic moves must pass `byUser: false`.
+- **Foundation Models / ClaudeForFoundationModels** are new APIs; copy the calling pattern in
+  `TriageEngine` and `SearchPlanner` (dynamic schema with string properties) rather than guessing.
+
+## State that isn't in this repo
+
+Set these up on each machine; none of it is committed.
+
+- **Resend API key** (Full access) and optional **Claude API key**: pasted into the app's Settings,
+  stored in the Keychain.
+- **Privacy proxy**: `Proxy/worker.js` is written and unit-checked but **not deployed**. Deploy
+  with the two commands in the README, then put the address and token in Settings → Privacy.
+- **Mail cache, sorting memory, merges, notes**: on each device (see `LocalStore`,
+  `AnnotationStore`, `NoteFiles`). Nothing syncs between devices yet.
+
+## Pending: iCloud
+
+The sync code is written (`CloudStore` for lane settings, sorting memory, merges, note text;
+`NoteFiles` for note attachments in an iCloud Drive container) but **switched off**, because the
+project's team (`DEVELOPMENT_TEAM`) was a free Personal Team, which can't use iCloud. The owner's
+paid Apple Developer enrollment was pending as of 2026-11-17.
+
+To switch it on once Xcode → Settings → Apple Accounts shows a non-personal team:
+
+1. Select that team for the target (Signing & Capabilities).
+2. Set the target's `CODE_SIGN_ENTITLEMENTS` build setting to `Config/Stacks.entitlements`.
+3. Do a signed build. If it fails with "Personal development teams … do not support the iCloud
+   capability", the enrollment still isn't active; remove the setting again so the app builds.
+
+None of the iCloud paths have run against real iCloud. Expect to debug them, the attachment
+container most of all.
+
+## Tooling notes
+
+- `wrangler dev` exits with an IPC error in a non-interactive shell. Test the Worker by importing
+  `Proxy/worker.js` in Node and calling `worker.fetch(new Request(...), { PROXY_TOKEN })`.
+- To see how mail gets sorted, send test email to the inbox: Resend's send API from a verified
+  domain, or the Customer.io CLI (`cio send email`, HTML body must have no line breaks).
