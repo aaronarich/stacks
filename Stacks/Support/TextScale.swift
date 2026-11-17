@@ -1,0 +1,40 @@
+import SwiftUI
+
+extension EnvironmentValues {
+    /// Multiplier for board text (cards and lane headers). Set in Settings.
+    @Entry var boardTextScale: Double = 1
+}
+
+enum TextScale {
+    static let range = 0.8...1.8
+    static let step = 0.1
+
+    static func clamp(_ value: Double) -> Double {
+        min(max((value * 10).rounded() / 10, range.lowerBound), range.upperBound)
+    }
+}
+
+extension Font {
+    /// A text style scaled by `scale`. macOS ignores Dynamic Type, so on the Mac this uses the
+    /// system's point size for each style. On iOS, Dynamic Type handles sizing instead.
+    static func scaled(_ style: Font.TextStyle, _ scale: Double, weight: Font.Weight? = nil) -> Font {
+        #if os(macOS)
+        let base: Double = switch style {
+        case .largeTitle: 26
+        case .title: 22
+        case .title2: 17
+        case .title3: 15
+        case .headline, .body: 13
+        case .callout: 12
+        case .subheadline: 11
+        case .footnote, .caption, .caption2: 10
+        @unknown default: 13
+        }
+        let resolvedWeight = weight ?? (style == .headline ? .bold : .regular)
+        return .system(size: base * scale, weight: resolvedWeight)
+        #else
+        // iOS: Dynamic Type already handles text size.
+        return .system(style, weight: weight)
+        #endif
+    }
+}

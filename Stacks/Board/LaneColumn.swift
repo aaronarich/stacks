@@ -1,0 +1,188 @@
+import SwiftUI
+
+struct LaneColumn: View {
+    @Environment(AppModel.self) private var model
+    let column: Column
+    @Binding var selectedThreadID: String?
+    @Binding var laneEditor: LaneEditor.Mode?
+    @Binding var mergeSelection: Set<String>
+
+    @Environment(\.boardTextScale) private var scale
+    @State private var isDropTarget = false
+    @State private var confirmingDelete = false
+
+    var body: some View {
+        let info = ColumnInfo(column: column, model: model)
+        let threads = model.threads(in: column)
+
+        VStack(alignment: .leading, spacing: 0) {
+            header(info: info, threads: threads)
+
+            ScrollView {
+                LazyVStack(spacing: 8) {
+                    ForEach(threads) { thread in
+                        ThreadCard(
+                            thread: thread,
+                            isSelected: thread.id == selectedThreadID,
+                            decision: model.decisions[thread.id],
+                            isMarked: mergeSelection.contains(thread.id)
+                        )
+                        .onTapGesture {
+                            // ⌘-click starts picking threads to merge; while picking, clicks keep picking.
+                            if MergePicking.commandKeyDown || !mergeSelection.isEmpty {
+                                mergeSelection.formSymmetricDifference([thread.id])
+                            } else {
+                                selectedThreadID = thread.id
+                            }
+                        }
+                        .draggable(thread.id)
+                        .contextMenu { ThreadMenu(thread: thread, mergeSelection: $mergeSelection) { selectedThreadID = $0 } }
+                    }
+                }
+                .padding(.horizontal, 10)
+                .padding(.bottom, 10)
+            }
+            .overlay {
+                if threads.isEmpty {
+                    Text(column == .inbox ? "All sorted" : "Drop mail here")
+                        .font(.callout)
+                        .foregroundStyle(.tertiary)
+                }
+            }
+        }
+        .frame(width: 250 + 60 * scale)
+        .frame(maxHeight: .infinity, alignment: .top)
+        .background(Color.columnBackground, in: RoundedRectangle(cornerRadius: 14))
+        .overlay {
+            RoundedRectangle(cornerRadius: 14)
+                .strokeBorder(info.color.opacity(isDropTarget ? 0.9 : 0), lineWidth: 2)
+        }
+        .dropDestination(for: String.self) { ids, _ in
+            for id in ids {
+                Task { await model.move(threadID: id, to: column) }
+            }
+            return !ids.isEmpty
+        } isTargeted: { isDropTarget = $0 }
+        .confirmationDialog("Delete \(info.title)?", isPresented: $confirmingDelete) {
+            Button("Delete Lane", role: .destructive) {
+                if let lane = info.lane { Task { await model.deleteLane(lane) } }
+            }
+        } message: {
+            Text("Its mail goes back to Inbox. The label is removed in Resend too.")
+        }
+    }
+
+    private func header(info: ColumnInfo, threads: [ThreadSummary]) -> some View {
+        HStack(spacing: 8) {
+            Circle().fill(info.color).frame(width: 10, height: 10)
+            Text(info.title).font(.scaled(.headline, scale))
+            Text("\(threads.count)")
+                .font(.scaled(.subheadline, scale))
+                .foregroundStyle(.secondary)
+            let unread = threads.filter { !$0.read }.count
+            if unread > 0 {
+                Text("\(unread) new")
+                    .font(.scaled(.caption, scale, weight: .medium))
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(info.color.opacity(0.2), in: Capsule())
+            }
+            Spacer()
+            if let lane = info.lane {
+                Menu {
+                    Button("Edit Lane…", systemImage: "pencil") { laneEditor = .edit(lane) }
+                    Button("Move Left", systemImage: "arrow.left") { model.moveLane(lane, by: -1) }
+                    Button("Move Right", systemImage: "arrow.right") { model.moveLane(lane, by: 1) }
+                    Divider()
+                    Button("Delete Lane…", systemImage: "trash", role: .destructive) { confirmingDelete = true }
+                } label: {
+                    Image(systemName: "ellipsis.circle")
+                }
+                .menuStyle(.button)
+                .buttonStyle(.borderless)
+                .fixedSize()
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 12)
+        .help(info.lane?.description ?? "")
+    }
+}
+
+/// Shared context menu for a thread: move between lanes, read state, archive.
+enum MergePicking {
+    static var commandKeyDown: Bool {
+        #if os(macOS)
+        NSEvent.modifierFlags.contains(.command)
+        #else
+        false
+        #endif
+    }
+}
+
+struct ThreadMenu: View {
+    @Environment(AppModel.self) private var model
+    let thread: ThreadSummary
+    /// Present on board cards, where threads can be picked for merging.
+    var mergeSelection: Binding<Set<String>>? = nil
+    /// Opens a thread in the reader. Present on board cards (the reader's own menu is already there).
+    var openThread: ((String) -> Void)? = nil
+    #if os(macOS)
+    @Environment(\.openWindow) private var openWindow
+    #endif
+
+    var body: some View {
+        let current = model.column(of: thread)
+        #if os(macOS)
+        if let inboxID = model.selectedInboxID {
+            Button("Open in New Window", systemImage: "macwindow.on.rectangle") {
+                openWindow(value: ThreadRef(inboxID: inboxID, threadID: thread.id))
+            }
+            Divider()
+        }
+        #endif
+        Menu("Move to", systemImage: "arrow.right.square") {
+            ForEach(model.columns.filter { $0 != current }) { column in
+                Button(ColumnInfo(column: column, model: model).title) {
+                    Task { await model.move(threadID: thread.id, to: column) }
+                }
+            }
+        }
+        Button(thread.read ? "Mark as Unread" : "Mark as Read", systemImage: thread.read ? "envelope.badge" : "envelope.open") {
+            Task { await model.setRead(!thread.read, threadID: thread.id) }
+        }
+        if thread.folder == .archive {
+            Button("Move to Inbox", systemImage: "tray.and.arrow.down") {
+                Task { await model.unarchive(thread) }
+            }
+        } else {
+            Button("Archive", systemImage: "archivebox") {
+                Task { await model.archive(threadID: thread.id) }
+            }
+        }
+
+        Button("Add Note…", systemImage: "note.text.badge.plus") {
+            model.noteRequest = thread.id
+            openThread?(thread.id)
+        }
+
+        Divider()
+        if let mergeSelection {
+            let picked = mergeSelection.wrappedValue
+            if picked.contains(thread.id), picked.count >= 2 {
+                Button("Merge \(picked.count) Threads", systemImage: "arrow.triangle.merge") {
+                    mergeSelection.wrappedValue = []
+                    Task { await model.merge(threadIDs: Array(picked)) }
+                }
+            }
+            Button(picked.contains(thread.id) ? "Deselect" : "Select to Merge", systemImage: picked.contains(thread.id) ? "circle" : "checkmark.circle") {
+                mergeSelection.wrappedValue.formSymmetricDifference([thread.id])
+            }
+        }
+        if model.mergeCount(for: thread.id) > 1 {
+            Button("Unmerge", systemImage: "arrow.triangle.branch") {
+                model.unmerge(threadID: thread.id)
+            }
+        }
+    }
+}

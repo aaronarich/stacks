@@ -1,0 +1,107 @@
+# Stacks
+
+A personal Mac + iPhone mail client for Resend Inboxes, laid out as a board of lanes.
+
+## Running
+
+1. Open `Stacks.xcodeproj` in Xcode 27.
+2. Pick the **My Mac** or an iPhone destination and Run. Signing uses your Personal Team.
+3. Paste a **Full access** Resend API key (sending-only keys can't read inboxes).
+
+Requires macOS 27 / iOS 27 (Foundation Models' server-model API and Claude for Foundation Models).
+
+## How it fits together
+
+| Folder | What's there |
+| --- | --- |
+| `App/` | `AppModel` (all state and actions), app entry, refresh polling |
+| `Resend/` | `ResendClient` (Inbox API over URLSession) and response models |
+| `Storage/` | Keychain for API keys; lane descriptions/order; `LocalStore` (on-disk mail cache and triage memory) |
+| `Board/` | Board columns (Mac/iPad), one-lane-at-a-time pager (iPhone), cards, lane editor, ⌘K palette |
+| `Triage/` | `TriageEngine` (on-device model, then Claude) and `TriageMemory` (what you've filed where) |
+| `Annotations/` | Merged threads and notes: the model, on-device storage, attachment files |
+| `Reader/` | Thread view (inspector or its own window on the Mac), the locked-down `EmailWebView`, image loading, `PrivacyProxy` client |
+| `Proxy/` | The Cloudflare Worker behind the privacy proxy (not part of the app build) |
+
+**Lanes are Resend labels.** Inbox has no label: a thread with no lane label is in Inbox. Moving a
+card swaps its lane label (`PUT …/threads/{id}/labels`), so Mac and iPhone stay in sync through
+Resend. Labels starting with `stacks/` are reserved for bookkeeping and never shown as lanes.
+Deleting a lane deletes its label, and Resend drops it from every thread (they fall back to Inbox).
+
+**Email rendering.** JavaScript off, non-persistent data store, an injected Content-Security-Policy
+(no remote loads until you tap *Load*, no frames/forms), every navigation cancelled, links open in
+your browser. Emails that declare dark-mode support render adaptively; others render on a light card.
+
+**Caching.** The board (lanes and thread list) and each opened thread's messages are saved on
+disk. Launch shows the saved board immediately, then refreshes from Resend. A thread's messages
+are reused until the thread changes. Disconnecting deletes all of it.
+
+**Sorting.** After every refresh, Inbox threads that haven't been looked at yet are sorted:
+
+1. *Known sender.* If you've filed this sender by hand and your last few filings agree, it goes to
+   that lane with no model. Failing that, if two or more of their threads on the board all sit in
+   one lane, it joins them.
+2. *On-device model*, shown the lane descriptions and your most relevant past filing.
+3. *Claude*, only if the on-device model is unsure or unavailable and a key is set.
+
+Only confident picks move. Moving a thread yourself is what teaches it; moving one back to Inbox
+cancels that sender's rule. **Sort Inbox** (⇧⌘S) re-sorts everything in Inbox, including the backlog
+that was there before auto-sort was first enabled. Turn auto-sort off in Settings.
+
+**Reminders & Calendar** (`Actions/`). After each refresh, mail from the last 14 days is read for
+one dated action: a bill due, an event, or a deadline. A date detector screens first so most mail
+never reaches a model. The on-device model gets a calendar to look dates up in, and must quote
+the words that give the date; Stacks checks the quote is really in the email (Claude gets a turn if
+it isn't). Cards show a chip with a one-click **Remind Me** / **Add to Calendar**; the open email
+has an action bar to edit, dismiss, or add a reminder by hand. Lanes can be set to add
+automatically. Bills and deadlines go to a **Stacks** list in Reminders (bills alert two days early
+and on the day); events go to your default calendar with write-only access. Each item links back
+with `stacks://thread/<inboxID>/<threadID>`, which opens the email in its own window on the Mac.
+
+**Images and the privacy proxy.** Images load automatically (Settings → Privacy to turn off).
+Stacks downloads them itself and inlines them, so the email never touches the network, and likely
+tracking pixels are skipped. `Proxy/worker.js` is an optional Cloudflare Worker: with its address
+and token in Settings, images are fetched by the Worker and clicked links that look like tracking
+redirects are unwrapped by it, so senders see Cloudflare's network, not your IP address. A tracked
+click is still recorded by the sender (the link is unique to you); it just isn't tied to your IP
+or browser. Deploy from `Proxy/`:
+
+```sh
+wrangler deploy
+openssl rand -hex 32 | tee /dev/tty | wrangler secret put PROXY_TOKEN   # prints the token; paste it into Settings
+```
+
+**Merged threads.** Resend has no merge, so it lives in Stacks (`Annotations`). ⌘-click cards (or
+right-click → *Select to Merge*), then *Merge*. The group shows as one card and one conversation,
+with every thread's emails in date order; moving, archiving, and read state apply to all of them.
+Merging pulls the threads into the most recent one's lane. In Resend they stay separate threads.
+*Unmerge* is in the card menu, the reader, and ⌘K.
+
+**Notes.** Private notes on a thread, with file attachments (up to 50 MB each), from the note
+button in the reader or ⌘K → *Add Note*. Note text and merges are saved on the device and mirrored
+through iCloud key-value storage; attachment files go in the app's iCloud Drive container when
+there is one, otherwise they stay on the device (`NoteFiles`). Both need the iCloud entitlements
+described below. Disconnecting Resend does not delete notes.
+
+**Search (⌘K).** Three layers, each adding to the list: board threads matched instantly by subject
+and sender; Resend's full-text search over Inbox and Archive (every word typed must be in the
+email); and AI search, where a model (`SearchPlanner`) turns a description into a few keyword
+searches plus an optional sender and dates. AI search runs when chosen, or by itself when the
+words as typed match nothing. Archived results show their lane and an "Archived" chip, with
+*Move to Inbox* on the row, in the reader, and in the thread menu.
+
+**Shortcuts.** ⌘K command palette (search mail, move/archive the open thread, switch inbox…),
+⇧⌘O open the current email in its own window (Mac), ⇧⌘S Sort Inbox, ⌘R refresh.
+
+**iCloud.** Lane descriptions, lane order, the filing memory, merges, and notes sync between your devices through
+iCloud key-value storage (`CloudStore`). **Not switched on yet:** it needs a paid developer team. Once the
+project's team is a paid one, set the target's *Code Signing Entitlements* build setting to
+`Config/Stacks.entitlements` (or add the iCloud → Key-value storage capability in Xcode). Until then
+each device keeps its own copy. Both devices must use the same iCloud account. Lane settings: the most recently edited copy wins. Filing memory: the two are combined.
+
+## Known gaps / next steps
+
+- **Inline (`cid:`) images** aren't resolved yet; Resend's attachment API for inbox emails needs testing.
+- **Background refresh on iPhone** (BGAppRefreshTask) isn't wired up; the app refreshes on open and
+  on the chosen interval while running.
+- Loads the 300 most recent Inbox-folder threads.
