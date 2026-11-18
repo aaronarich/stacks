@@ -66,7 +66,8 @@ Set these up on each machine; none of it is committed.
 
 - **Resend API key** (Full access) and optional **Claude API key**: pasted into the app's Settings,
   stored in the Keychain.
-- **Privacy proxy**: the Worker's address and token go in Settings → Privacy.
+- **Privacy proxy**: the Worker's address (`https://stacks-proxy.aarich.dev`) and token go in
+  Settings → Privacy. The WAF rule that guards it is in Cloudflare, not this repo (see the README).
 - **iCloud Mail archive**: the address and app-specific password go in Settings → iCloud Mail
   Archive. The imported archive itself is per device and is not synced or committed.
 - **Mail cache, sorting memory, merges, notes**: on each device (see `LocalStore`,
@@ -74,8 +75,9 @@ Set these up on each machine; none of it is committed.
 
 ## Pending: first real runs
 
-- **Privacy proxy** (`Proxy/worker.js`: images and link unwrapping). Checked in Node, **never
-  deployed** as of 2026-11-17. Deploy from `Proxy/` with the commands in the README.
+- **Privacy proxy** (`Proxy/worker.js`: images and link unwrapping). Deployed and in use since
+  2026-11-18 at `stacks-proxy.aarich.dev`; no longer pending. Proxy requests must send the
+  `Stacks/` User-Agent (`PrivacyProxy.userAgent`) or the WAF rule blocks them.
 - **iCloud Mail archive** (`Archive/`). Entirely on-device: `IMAPClient` → `MIMEParser` →
   `ArchiveStore` (SQLite + FTS5 in Application Support). It deliberately does not use Cloudflare.
   **Never run against real iCloud.** What has been checked: `MIMEParser` on sample messages,

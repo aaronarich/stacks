@@ -19,10 +19,13 @@ struct ActionChip: View {
 
     var body: some View {
         if let record = actions.record(for: thread.id), let suggestion = record.suggestion, !record.dismissed {
-            let tint: Color = record.isAdded ? .green : suggestion.isPast ? .red : suggestion.tint
+            // Done (ticked off here or in Reminders) goes quiet; added-but-open stays green.
+            let done = record.stage == .completed
+            let tint: Color = done ? .secondary : record.isAdded ? .green : suggestion.isPast ? .red : suggestion.tint
             HStack(spacing: 6) {
-                Image(systemName: record.isAdded ? "checkmark.circle.fill" : suggestion.kind.symbol)
+                Image(systemName: done ? "checkmark.circle.fill" : record.isAdded ? "checkmark.circle" : suggestion.kind.symbol)
                 Text(suggestion.shortDescription)
+                    .strikethrough(done && record.reminderID != nil)
                     .lineLimit(1)
                 Spacer(minLength: 4)
                 if !record.isAdded {
@@ -42,7 +45,7 @@ struct ActionChip: View {
             .padding(.horizontal, 8)
             .padding(.vertical, 4)
             .background(tint.opacity(0.12), in: RoundedRectangle(cornerRadius: 6))
-            .help(record.isAdded
+            .help(done ? "Done: \(suggestion.title)" : record.isAdded
                   ? "Added to \(suggestion.kind.goesToCalendar ? "Calendar" : "Reminders"): \(suggestion.title)"
                   : "\(suggestion.title). Found by \(suggestion.source).")
         }

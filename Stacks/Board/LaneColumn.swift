@@ -153,6 +153,13 @@ struct LaneColumn: View {
                     .background(info.color.opacity(0.2), in: Capsule())
             }
             Spacer()
+            if let lane = info.lane, let rule = model.expiry(forLane: lane.id) {
+                // A quiet mark that this lane clears itself out.
+                Image(systemName: "clock.arrow.circlepath")
+                    .font(.scaled(.caption, scale))
+                    .foregroundStyle(.tertiary)
+                    .help("\(rule.unreadOnly ? "Unread mail" : "Mail") older than \(rule.days) days moves to Trash")
+            }
             if let lane = info.lane {
                 Menu {
                     Button("Edit Lane…", systemImage: "pencil") { laneEditor = .edit(lane) }
@@ -203,9 +210,18 @@ extension LaneColumn {
 /// Modifier keys held during a click. Only the Mac has them; iPhone and iPad pick from the
 /// card's menu.
 enum SelectionKeys {
+    #if os(macOS)
+    /// The keys held for the click being handled. The click's own event is the reliable source
+    /// (the live keyboard state can already have changed by the time the tap is delivered), so
+    /// a ⌘-click always picks and never opens.
+    private static var held: NSEvent.ModifierFlags {
+        (NSApp.currentEvent?.modifierFlags ?? []).union(NSEvent.modifierFlags)
+    }
+    #endif
+
     static var commandDown: Bool {
         #if os(macOS)
-        NSEvent.modifierFlags.contains(.command)
+        held.contains(.command)
         #else
         false
         #endif
@@ -213,7 +229,7 @@ enum SelectionKeys {
 
     static var shiftDown: Bool {
         #if os(macOS)
-        NSEvent.modifierFlags.contains(.shift)
+        held.contains(.shift)
         #else
         false
         #endif

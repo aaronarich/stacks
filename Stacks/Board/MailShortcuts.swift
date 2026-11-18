@@ -16,9 +16,10 @@ extension View {
         trash: @escaping () -> Void,
         spam: @escaping () -> Void,
         next: @escaping () -> Void,
-        previous: @escaping () -> Void
+        previous: @escaping () -> Void,
+        selectAll: (() -> Void)? = nil
     ) -> some View {
-        modifier(MailShortcuts(isEnabled: isEnabled, archive: archive, trash: trash, spam: spam, next: next, previous: previous))
+        modifier(MailShortcuts(isEnabled: isEnabled, archive: archive, trash: trash, spam: spam, next: next, previous: previous, selectAll: selectAll))
     }
 }
 
@@ -29,11 +30,21 @@ private struct MailShortcuts: ViewModifier {
     let spam: () -> Void
     let next: () -> Void
     let previous: () -> Void
+    /// ⌘A on the board. `nil` where there are no cards to pick (a folder, the palette up).
+    let selectAll: (() -> Void)?
 
     func body(content: Content) -> some View {
         #if os(macOS)
         content.background {
             KeyMonitor { event in
+                // ⌘A picks cards. Text fields never get here (the monitor skips them), and an
+                // email being read keeps ⌘A for selecting its own text.
+                if let selectAll, event.charactersIgnoringModifiers?.lowercased() == "a",
+                   event.modifierFlags.intersection(.deviceIndependentFlagsMask).subtracting([.function, .numericPad, .capsLock]) == .command,
+                   !String(describing: type(of: event.window?.firstResponder as Any)).contains("WK") {
+                    selectAll()
+                    return true
+                }
                 guard isEnabled else { return false }
                 // Any modifier other than Fn (which Forward Delete on laptops uses) means it's
                 // someone else's shortcut.
@@ -76,6 +87,9 @@ private struct MailShortcuts: ViewModifier {
             }
             .disabled(!isEnabled)
             .hidden()
+            if let selectAll {
+                Button("Select All", action: selectAll).keyboardShortcut("a", modifiers: .command).hidden()
+            }
         }
         #endif
     }

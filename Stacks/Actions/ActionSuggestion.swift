@@ -54,9 +54,43 @@ nonisolated struct ActionRecord: Codable, Hashable, Sendable {
     var dismissed = false
     /// The thread's `receivedAt` when it was read; a newer message triggers a fresh read.
     var threadStamp: Date
+    /// When its reminder was ticked off, here or in the Reminders app. `nil` while it's open.
+    var completedAt: Date?
+    /// Its reminder can't be found in Reminders any more (deleted there). Kept rather than
+    /// erased, so a reminder that reappears (a slow iCloud sync) comes back by itself.
+    var reminderGone: Bool?
+    /// Whose mail this is and what it was, so the To-Dos tab can show it after the email has
+    /// left the board. Absent on records made before the tab existed.
+    var inboxID: String?
+    var subject: String?
+    var sender: String?
 
     var isAdded: Bool { addedAt != nil }
     var isPending: Bool { suggestion != nil && !isAdded && !dismissed }
+
+    /// Where this sits in the To-Dos tab, or `nil` if it doesn't belong there.
+    var stage: ActionStage? {
+        guard let suggestion else { return nil }
+        if reminderID != nil {
+            if reminderGone == true { return nil }
+            return completedAt != nil ? .completed : .todo
+        }
+        if eventID != nil { return suggestion.isPast ? .completed : .event }
+        // A suggestion nobody added before its date passed is stale, not a to-do.
+        return isPending && !suggestion.isPast ? .suggested : nil
+    }
+}
+
+/// The life of something to do: found in an email, added, done.
+nonisolated enum ActionStage: Hashable, Sendable, CaseIterable {
+    case suggested, todo, event, completed
+}
+
+/// One card in the To-Dos tab. `id` is the thread's.
+nonisolated struct ActionItem: Identifiable, Hashable, Sendable {
+    let id: String
+    let record: ActionRecord
+    let suggestion: ActionSuggestion
 }
 
 /// `stacks://thread/<inboxID>/<threadID>` opens that email in Stacks.

@@ -15,7 +15,36 @@ struct BoardView: View {
     /// An archived (iCloud) message open in the reader, instead of a thread.
     @State private var selectedArchiveID: String?
     /// Archive, Spam or Trash when one of them is being browsed instead of the board.
-    @State private var mailbox: Folder?
+    @State private var place: Place = .board
+
+    /// What the window is showing: the board, one of the collected views, or a folder.
+    private enum Place: Hashable {
+        case board, notes, todos, folder(Folder)
+
+        static let all: [Place] = [.board, .notes, .todos, .folder(.archive), .folder(.spam), .folder(.trash)]
+
+        var title: String {
+            switch self {
+            case .board: "Board"
+            case .notes: "Notes"
+            case .todos: "To-Dos"
+            case .folder(let folder): folder.title
+            }
+        }
+
+        var systemImage: String {
+            switch self {
+            case .board: "rectangle.split.3x1"
+            case .notes: "note.text"
+            case .todos: "checklist"
+            case .folder(let folder): folder.systemImage
+            }
+        }
+    }
+
+    private var mailbox: Folder? {
+        if case .folder(let folder) = place { folder } else { nil }
+    }
     /// Whether the reader is showing. Follows the selection, but with an animation, so the
     /// reader slides in and out.
     @State private var readerOpen = false
@@ -52,7 +81,7 @@ struct BoardView: View {
                 .toolbar(removing: model.inboxes.count > 1 ? .title : nil)
                 #endif
                 .toolbar { toolbar }
-                .onChange(of: mailbox) {
+                .onChange(of: place) {
                     closeReader()
                     selection = []
                 }
@@ -77,7 +106,8 @@ struct BoardView: View {
                     trash: trashSelected,
                     spam: spamSelected,
                     next: { step(1) },
-                    previous: { step(-1) }
+                    previous: { step(-1) },
+                    selectAll: selectAllAction
                 )
                 .safeAreaInset(edge: .bottom) {
                     softlyAppearing(selectionBar, when: !selection.isEmpty)
@@ -222,10 +252,11 @@ struct BoardView: View {
 
     @ViewBuilder
     private var content: some View {
-        if let mailbox {
-            FolderList(folder: mailbox, selectedThreadID: $selectedThreadID)
-        } else {
-            board
+        switch place {
+        case .board: board
+        case .notes: NotesList(selectedThreadID: $selectedThreadID)
+        case .todos: TodoBoard(selectedThreadID: $selectedThreadID)
+        case .folder(let folder): FolderList(folder: folder, selectedThreadID: $selectedThreadID)
         }
     }
 
@@ -318,6 +349,25 @@ struct BoardView: View {
         .overlay(alignment: .top) { Divider() }
     }
 
+    /// ⌘A only means "pick cards" on the board itself, with nothing over it.
+    private var selectAllAction: (() -> Void)? {
+        guard place == .board, !showingPalette, laneEditor == nil else { return nil }
+        return selectAllCards
+    }
+
+    /// ⌘A. Picks every card in the lane you're working in (the one holding a picked card or the
+    /// open email); pressed again, or with nothing to go by, every card on the board.
+    private func selectAllCards() {
+        if let thread = (selection.first ?? selectedThreadID).flatMap(model.thread), thread.folder == .inbox {
+            let lane = Set(model.threads(in: model.column(of: thread)).map(\.id))
+            if !lane.isSubset(of: selection) {
+                selection.formUnion(lane)
+                return
+            }
+        }
+        selection = Set(model.columns.flatMap { model.threads(in: $0).map(\.id) })
+    }
+
     /// The reader closes when the open email is one of the cards leaving the board.
     private func closeReaderIfOpen(among ids: [String]) {
         guard let open = selectedThreadID, ids.contains(where: { model.members(of: $0).contains(open) }) else { return }
@@ -394,9 +444,9 @@ struct BoardView: View {
             })
         }
 
-        for place in [nil, Folder.archive, .spam, .trash] where place != mailbox {
-            items.append(PaletteItem(id: "show-\(place?.rawValue ?? "board")", title: "Show \(place?.title ?? "Board")", systemImage: place?.systemImage ?? "rectangle.split.3x1", keywords: "view browse open folder mailbox junk") {
-                mailbox = place
+        for target in Place.all where target != place {
+            items.append(PaletteItem(id: "show-\(target.title)", title: "Show \(target.title)", systemImage: target.systemImage, keywords: "view browse open folder mailbox junk tab reminders tasks events") {
+                place = target
             })
         }
         items.append(PaletteItem(id: "sort", title: "Sort Inbox", systemImage: "wand.and.sparkles", keywords: "triage ai organize") {
@@ -547,10 +597,9 @@ struct BoardView: View {
         }
 
         ToolbarItem(placement: .navigation) {
-            Picker("Show", selection: $mailbox) {
-                Label("Board", systemImage: "rectangle.split.3x1").tag(Folder?.none)
-                ForEach([Folder.archive, .spam, .trash], id: \.self) { folder in
-                    Label(folder.title, systemImage: folder.systemImage).tag(Folder?.some(folder))
+            Picker("Show", selection: $place) {
+                ForEach(Place.all, id: \.self) { place in
+                    Label(place.title, systemImage: place.systemImage).tag(place)
                 }
             }
             #if os(macOS)
@@ -559,7 +608,7 @@ struct BoardView: View {
             #else
             .pickerStyle(.menu)
             #endif
-            .help("Switch between the board and mail that has left it")
+            .help("Switch between the board, your notes and to-dos, and mail that has left the board")
         }
 
         if let progress = model.sortProgress {

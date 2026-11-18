@@ -461,6 +461,7 @@ final class AppModel {
         if autoSortEnabled {
             Task { await sortNewMail() }
         }
+        Task { await expireOldMail() }
     }
 
     /// A thread's messages. Served from disk while the thread is unchanged since they were saved;
@@ -1052,6 +1053,7 @@ final class AppModel {
             }
             laneSettings.order.removeAll { $0 == lane.id }
             laneSettings.descriptions[lane.id] = nil
+            laneSettings.expiry?[lane.id] = nil
             saveLaneSettings()
         } catch {
             errorMessage = error.localizedDescription
@@ -1066,6 +1068,77 @@ final class AppModel {
         order.swapAt(from, to)
         laneSettings.order = order
         saveLaneSettings()
+    }
+
+    // MARK: Lane descriptions
+
+    /// Proposes a description for a lane from the mail in it (and mail you filed there before
+    /// that has since left), worded to set it apart from your other lanes. Nothing is saved;
+    /// the lane editor shows the proposal for you to keep, edit, or undo.
+    func suggestDescription(for lane: Lane) async throws -> String {
+        var samples: [LaneDescriber.Sample] = []
+        var seen = Set<String>()
+        for thread in threads(in: .lane(lane.id)).prefix(30) {
+            let sender = senderName(of: thread)
+            let subject = thread.subject ?? ""
+            guard seen.insert("\(sender.lowercased())|\(subject.lowercased())").inserted else { continue }
+            // A few get the start of their text too, when it's already in memory.
+            let excerpt = samples.count < 10
+                ? readyEmails(in: thread.id).flatMap { $0.last { $0.direction == "inbound" } ?? $0.last }.map { String(EmailText.plain($0).prefix(300)) }
+                : nil
+            samples.append(.init(sender: sender, subject: subject, excerpt: excerpt))
+        }
+        for example in triageMemory.examples.reversed() where example.laneID == lane.id && samples.count < 45 {
+            guard seen.insert("\(example.sender.lowercased())|\(example.subject.lowercased())").inserted else { continue }
+            samples.append(.init(sender: example.sender, subject: example.subject))
+        }
+        guard !samples.isEmpty else {
+            throw TriageError.noModelAvailable("Put a few emails in \(lane.name) first, so there's something to learn from.")
+        }
+
+        let others = lanes.filter { $0.id != lane.id }.map { other in
+            LaneDescriber.OtherLane(
+                name: other.name,
+                description: other.description,
+                subjects: threads(in: .lane(other.id)).prefix(4).compactMap(\.subject)
+            )
+        }
+        return try await LaneDescriber(claudeAPIKey: Keychain.read(.anthropicAPIKey))
+            .describe(laneName: lane.name, current: lane.description, samples: samples, others: others)
+    }
+
+    // MARK: Lane clean-up
+
+    func expiry(forLane laneID: String) -> LaneExpiry? { laneSettings.expiry?[laneID] }
+
+    /// Sets (or with `nil`, removes) a lane's clean-up rule and applies it straight away.
+    func setExpiry(_ expiry: LaneExpiry?, laneID: String) async {
+        guard laneSettings.expiry?[laneID] != expiry else { return }
+        var all = laneSettings.expiry ?? [:]
+        all[laneID] = expiry
+        laneSettings.expiry = all
+        saveLaneSettings()
+        await expireOldMail()
+    }
+
+    /// The cards in a lane that a rule would clear out now. Age is counted from the newest
+    /// email in the thread, so a conversation that's still going isn't old. Mail you've written
+    /// a note on is never cleared.
+    func expiring(inLane laneID: String, rule: LaneExpiry) -> [ThreadSummary] {
+        let cutoff = Date.now.addingTimeInterval(-Double(rule.days) * 86_400)
+        return threads(in: .lane(laneID)).filter { thread in
+            thread.receivedAt < cutoff && !(rule.unreadOnly && thread.read) && notes(for: thread.id).isEmpty
+        }
+    }
+
+    /// Moves mail that has outstayed its lane's rule to Trash (where Resend keeps it for 30
+    /// days). Runs after each refresh. Not a filing example: the sorter learns nothing from it.
+    func expireOldMail() async {
+        guard let rules = laneSettings.expiry, !rules.isEmpty else { return }
+        let laneIDs = Set(lanes.map(\.id))
+        let old = rules.filter { laneIDs.contains($0.key) }.flatMap { expiring(inLane: $0.key, rule: $0.value).map(\.id) }
+        guard !old.isEmpty else { return }
+        await trash(threadIDs: old)
     }
 
     private func saveLaneSettings() {
