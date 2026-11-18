@@ -31,6 +31,9 @@ nonisolated enum ArchiveImporter {
     private static let batchCount = 25
     private static let batchBytes = 8_000_000
 
+    // `@concurrent`: parsing tens of thousands of messages must not happen on the main thread,
+    // which is where a plain async function called from the model would run.
+    @concurrent
     static func run(
         appleID: String,
         password: String,

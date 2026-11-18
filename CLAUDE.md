@@ -57,6 +57,13 @@ the owner running it in Xcode; say plainly when something is compiled but not ru
   `AppModel` methods so it applies to every member of a merged group.
 - **Sorting memory**: only moves the user makes (`byUser: true`) are recorded as filing examples.
   Automatic moves must pass `byUser: false`.
+- **`async` runs on the caller's actor here** (approachable concurrency is on). A `nonisolated`
+  async function called from a view or `AppModel` still runs on the main thread. Heavy work
+  (parsing, image decoding, big string edits) must be marked `@concurrent`, as in
+  `PrivateImageLoader` and `ArchiveImporter`; forgetting it froze scrolling while images loaded.
+- **iPhone reader**: `ThreadPager` (in `BoardView.swift`) pages between a stack's emails and owns
+  the floating action bar; `ThreadDetailView` scrolls as a whole there. Trash is the bar's tap,
+  Archive its long-press. The pager ignores the keyboard on purpose.
 - **Foundation Models / ClaudeForFoundationModels** are new APIs; copy the calling pattern in
   `TriageEngine` and `SearchPlanner` (dynamic schema with string properties) rather than guessing.
 
@@ -80,10 +87,11 @@ Set these up on each machine; none of it is committed.
   `Stacks/` User-Agent (`PrivacyProxy.userAgent`) or the WAF rule blocks them.
 - **iCloud Mail archive** (`Archive/`). Entirely on-device: `IMAPClient` → `MIMEParser` →
   `ArchiveStore` (SQLite + FTS5 in Application Support). It deliberately does not use Cloudflare.
-  **Never run against real iCloud.** What has been checked: `MIMEParser` on sample messages,
-  `IMAPClient` against a local stand-in server (`IMAPClient(host:port:tls: false)` talks plain
-  TCP for that), and `ArchiveStore` end to end. Each compiles standalone with `swiftc` alongside
-  the model files it uses, which is how to re-test them.
+  First real import done on the Mac on 2026-11-18 (19,988 messages, 2.2 GB); no longer pending
+  there, not yet run on the iPhone. iCloud quirk found then: list a folder with `UID FETCH`, not
+  a combined `UID SEARCH` (iCloud answered that with no matches). To re-test the pieces without
+  iCloud: `IMAPClient(host:port:tls: false)` talks plain TCP to a local stand-in server, and each
+  file compiles standalone with `swiftc` alongside the model files it uses.
 
 ## Pending: iCloud sync
 

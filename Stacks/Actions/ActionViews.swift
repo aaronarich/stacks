@@ -109,18 +109,33 @@ struct ActionPanel: View {
                 )
                 .foregroundStyle(.green)
             } else if let record, let suggestion = record.suggestion, !record.dismissed {
-                HStack(spacing: 8) {
+                let summary = HStack(spacing: 8) {
                     Image(systemName: suggestion.kind.symbol).foregroundStyle(suggestion.tint)
                     VStack(alignment: .leading, spacing: 1) {
-                        Text(suggestion.title).fontWeight(.medium)
+                        Text(suggestion.title).fontWeight(.medium).lineLimit(2)
                         Text(suggestion.shortDescription + (suggestion.location.map { " · \($0)" } ?? ""))
                             .foregroundStyle(suggestion.isPast ? .red : .secondary)
                     }
-                    Spacer()
+                    Spacer(minLength: 0)
+                }
+                #if os(iOS)
+                // A phone can't fit the text and three buttons side by side: buttons go underneath.
+                VStack(alignment: .leading, spacing: 8) {
+                    summary
+                    HStack(spacing: 16) {
+                        addButton(suggestion).controlSize(.small)
+                        Button("Edit…") { self.draft = suggestion }
+                        Button("Dismiss") { actions.dismiss(threadID: threadID) }.foregroundStyle(.secondary)
+                    }
+                }
+                #else
+                HStack(spacing: 8) {
+                    summary
                     Button("Edit…") { self.draft = suggestion }
                     Button("Dismiss") { actions.dismiss(threadID: threadID) }
                     addButton(suggestion)
                 }
+                #endif
             } else if actions.working.contains(threadID) {
                 HStack(spacing: 6) {
                     ProgressView().controlSize(.small)
@@ -128,7 +143,11 @@ struct ActionPanel: View {
                 }
             }
         }
+        #if os(iOS)
+        .font(.subheadline)
+        #else
         .font(.callout)
+        #endif
         .padding(.horizontal, 16)
         .padding(.vertical, 8)
     }
@@ -155,15 +174,16 @@ struct ActionPanel: View {
             TextField("Title", text: binding.title)
                 .textFieldStyle(.roundedBorder)
 
-            HStack {
+            let when = Group {
                 DatePicker(
                     "Date",
                     selection: binding.start,
                     displayedComponents: binding.wrappedValue.hasTime ? [.date, .hourAndMinute] : [.date]
                 )
                 .labelsHidden()
-                Toggle("Time", isOn: binding.hasTime)
-                Spacer()
+                Toggle("Time", isOn: binding.hasTime).fixedSize()
+            }
+            let buttons = Group {
                 Button("Cancel") { draft = nil }
                 Button(binding.wrappedValue.kind.goesToCalendar ? "Add to Calendar" : "Add to Reminders") {
                     let final = binding.wrappedValue
@@ -173,6 +193,23 @@ struct ActionPanel: View {
                 .buttonStyle(.borderedProminent)
                 .disabled(binding.wrappedValue.title.trimmingCharacters(in: .whitespaces).isEmpty)
             }
+            #if os(iOS)
+            // The date and the buttons each get a row; side by side they don't fit a phone.
+            HStack(spacing: 12) {
+                when
+                Spacer(minLength: 0)
+            }
+            HStack(spacing: 16) {
+                Spacer(minLength: 0)
+                buttons
+            }
+            #else
+            HStack {
+                when
+                Spacer()
+                buttons
+            }
+            #endif
         }
     }
 }

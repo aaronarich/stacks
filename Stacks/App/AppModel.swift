@@ -86,6 +86,8 @@ final class AppModel {
 
     /// Set to a thread ID to make its reader open the note composer (from ⌘K).
     var noteRequest: String?
+    /// A thread whose reader should open its reminder editor (the phone's floating action bar asks).
+    var reminderRequest: String?
 
     /// Your merges and notes for the open inbox.
     private(set) var annotations = Annotations()

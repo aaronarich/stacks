@@ -74,6 +74,11 @@ struct BoardView: View {
             content
                 .environment(\.boardTextScale, boardTextScale)
                 .navigationTitle(model.selectedInbox?.displayName ?? "Stacks")
+                #if os(iOS)
+                // A large title costs a phone a fifth of its screen, and it was being drawn over
+                // the open email's subject.
+                .navigationBarTitleDisplayMode(.inline)
+                #endif
                 #if os(macOS)
                 // With several inboxes the picker already names the open one, so the title would
                 // repeat it. (The window keeps its title for the Window menu and Mission Control.)
@@ -123,22 +128,8 @@ struct BoardView: View {
                         ArchiveMessageView(id: id) { closeReader() }
                             .inspectorColumnWidth(min: 800, ideal: 860, max: 1400)
                     case .thread(let id):
-                        ThreadDetailView(threadID: id, onArchive: archiveSelected) {
-                            self.selectedThreadID = nil
-                        }
-
-                        #if os(iOS)
-                        // Swipe left for the next email in the stack, right for the previous one,
-                        // like turning pages. Mostly-vertical drags are scrolling and are ignored.
-                        .simultaneousGesture(
-                            DragGesture(minimumDistance: 30).onEnded { drag in
-                                let dx = drag.translation.width, dy = drag.translation.height
-                                guard abs(dx) > 80, abs(dx) > abs(dy) * 2 else { return }
-                                step(dx < 0 ? 1 : -1)
-                            }
-                        )
-                        #endif
-                        .inspectorColumnWidth(min: 800, ideal: 860, max: 1400)
+                        threadReader(id)
+                            .inspectorColumnWidth(min: 800, ideal: 860, max: 1400)
                     }
                 }
         }
@@ -348,6 +339,40 @@ struct BoardView: View {
         .background(.bar)
         .overlay(alignment: .top) { Divider() }
     }
+
+    /// The open email. On iPhone and iPad it's one page among its stack's emails, so you can
+    /// drag sideways to the next or previous one and see it coming before you let go.
+    @ViewBuilder
+    private func threadReader(_ id: String) -> some View {
+        #if os(iOS)
+        let pages = pages(around: id)
+        ThreadPager(
+            ids: pages.ids,
+            current: pages.current,
+            onSelect: { selectedThreadID = $0 },
+            onArchive: archiveSelected,
+            onTrash: trashSelected,
+            onSpam: spamSelected,
+            onClose: { selectedThreadID = nil }
+        )
+        #else
+        ThreadDetailView(threadID: id, onArchive: archiveSelected) {
+            self.selectedThreadID = nil
+        }
+        #endif
+    }
+
+    #if os(iOS)
+    /// The cards of the open email's stack, and which of them is the open one (a merged group
+    /// is one card, which may be a different member than the thread that's open).
+    private func pages(around id: String) -> (ids: [String], current: String) {
+        guard let thread = model.thread(id) else { return ([id], id) }
+        let cards = stack(around: thread).map(\.id)
+        let group = model.members(of: id)
+        guard let card = cards.first(where: group.contains) else { return ([id], id) }
+        return (cards, card)
+    }
+    #endif
 
     /// ⌘A only means "pick cards" on the board itself, with nothing over it.
     private var selectAllAction: (() -> Void)? {
@@ -672,6 +697,107 @@ struct BoardView: View {
         }
     }
 }
+
+#if os(iOS)
+/// The reader as pages: the emails of one stack side by side, one per screen. Dragging sideways
+/// follows your finger, so the next email slides into view as you go and you can change your
+/// mind; letting go settles on whichever page is more than half across.
+///
+/// Two things keep it smooth. Only the open email and its two neighbours are real pages (the
+/// rest are empty placeholders), and they're built while you're reading, not when you start to
+/// drag, so the peek is already drawn. And the board isn't told which email is open until the
+/// swipe has come to rest: updating it mid-swipe redraws everything under your finger.
+///
+/// The actions float in a bar at the bottom, which stays put while the pages move.
+struct ThreadPager: View {
+    @Environment(AppModel.self) private var model
+    let ids: [String]
+    let current: String
+    let onSelect: (String) -> Void
+    let onArchive: () -> Void
+    let onTrash: () -> Void
+    let onSpam: () -> Void
+    let onClose: () -> Void
+    @State private var position: String?
+    @State private var isSettled = true
+
+    var body: some View {
+        let currentIndex = ids.firstIndex(of: current) ?? 0
+
+        ScrollView(.horizontal) {
+            HStack(spacing: 0) {
+                ForEach(Array(ids.enumerated()), id: \.element) { index, id in
+                    Group {
+                        if abs(index - currentIndex) <= 1 {
+                            ThreadDetailView(threadID: id, isActive: id == current, actionsInIsland: true, onArchive: onArchive, onClose: onClose)
+                        } else {
+                            Color.clear
+                        }
+                    }
+                    .containerRelativeFrame([.horizontal, .vertical])
+                    .id(id)
+                }
+            }
+            .scrollTargetLayout()
+        }
+        .scrollTargetBehavior(.paging)
+        .scrollIndicators(.hidden)
+        .scrollPosition(id: $position)
+        // The keyboard must not resize the pager. When it did, the pages (sized to the pager
+        // as it was) ended up taller than it and were centred, pushing the top of the email,
+        // where the note and reminder editors are, off the top of the screen.
+        .ignoresSafeArea(.keyboard, edges: .bottom)
+        .onAppear { position = current }
+        .onScrollPhaseChange { _, phase in
+            isSettled = phase == .idle
+            if phase == .idle { commit() }
+        }
+        // Reached a page without a scroll phase to wait for (accessibility, a programmatic move).
+        .onChange(of: position) { if isSettled { commit() } }
+        // The open email changed some other way (trashed, J/K, a search result): go to its page.
+        .onChange(of: current) { _, id in
+            if position != id { withAnimation(.smooth(duration: 0.3)) { position = id } }
+        }
+        .overlay(alignment: .bottom) { island }
+    }
+
+    private func commit() {
+        if let position, position != current, ids.contains(position) { onSelect(position) }
+    }
+
+    /// Note, reminder, spam, and trash for the open email. Trash is the tap; touch and hold
+    /// offers Archive instead.
+    @ViewBuilder
+    private var island: some View {
+        let onBoard = model.thread(current)?.folder == .inbox
+        HStack(spacing: 26) {
+            Button("Add Note", systemImage: "note.text.badge.plus") { model.noteRequest = current }
+            Button("Add Reminder", systemImage: "bell.badge") { model.reminderRequest = current }
+            if onBoard {
+                Button("Mark as Spam", systemImage: "xmark.bin", action: onSpam)
+                Menu {
+                    Button("Archive", systemImage: "archivebox", action: onArchive)
+                } label: {
+                    Label("Move to Trash", systemImage: "trash")
+                } primaryAction: {
+                    onTrash()
+                }
+            }
+        }
+        .labelStyle(.iconOnly)
+        .font(.title3.weight(.medium))
+        // White on the dark glass (black in light mode): the accent blue was too faint to read.
+        .tint(.primary)
+        .foregroundStyle(.primary)
+        .padding(.horizontal, 26)
+        .padding(.vertical, 14)
+        .glassEffect(.regular.interactive(), in: .capsule)
+        .padding(.bottom, 10)
+        // Out of the way while you're typing a note or a reminder title.
+        .ignoresSafeArea(.keyboard, edges: .bottom)
+    }
+}
+#endif
 
 /// iPhone: one lane at a time. Swipe between lanes or tap a chip.
 #if os(iOS)
