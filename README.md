@@ -94,6 +94,14 @@ and open in the normal reader. The archive is read-only (no lanes, sorting, or r
 stays on the device that imported it. Imports resume per folder and skip messages already stored,
 so stopping and re-running is safe.
 
+**Archive, Spam, Trash.** The toolbar switches between the board and a plain list of each folder
+(`Board/FolderList.swift`), with a filter by sender or subject and a way back to the board on every
+row. ⌘K searches Spam as well as Inbox and Archive. *Mark as Spam* (**!**, the card menu, ⌘K)
+moves a thread to Resend's spam folder and remembers the sender, whose later mail goes straight to
+Spam; *Not Spam* brings it back and marks the sender as trusted for good. With "Catch spam while
+sorting" on (Settings), the sorter can also answer "spam": only a high-confidence verdict moves
+mail (confirmed by Claude when a key is set); anything less stays in Inbox with a "Spam?" mark.
+
 **Search (⌘K).** Three layers, each adding to the list: board threads matched instantly by subject
 and sender; Resend's full-text search over Inbox and Archive (every word typed must be in the
 email); and AI search, where a model (`SearchPlanner`) turns a description into a few keyword
@@ -104,7 +112,7 @@ words as typed match nothing. Archived results show their lane and an "Archived"
 **Shortcuts.** ⌘K command palette (search mail, move/archive the open thread, switch inbox…),
 ⇧⌘O open the current email in its own window (Mac), ⇧⌘S Sort Inbox, ⌘R refresh. Gmail-style
 single keys act on the open email: **E** archives, **Delete** moves it to Resend's trash (deleted for
-good after 30 days), **J/→** and **K/←** open the next and previous email in the same lane. On
+good after 30 days); either one then opens the next email in the lane, **J/→/↓** and **K/←/↑** open the next and previous email in the same lane. On
 iPhone, swipe left or right on an open email to do the same. The keys are ignored while a text
 field has focus (`Board/MailShortcuts.swift`).
 

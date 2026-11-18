@@ -36,9 +36,20 @@ nonisolated enum LocalStore {
         read(BoardSnapshot.self, from: cacheRoot.appending(path: "\(safe(inboxID))/board.json"))
     }
 
+    /// Written off the main thread, in order, so acting on a card never waits on the disk.
     static func saveBoard(_ snapshot: BoardSnapshot, inboxID: String) {
-        write(snapshot, to: cacheRoot.appending(path: "\(safe(inboxID))/board.json"))
+        writer.async { write(snapshot, to: cacheRoot.appending(path: "\(safe(inboxID))/board.json")) }
     }
+
+    static func loadSenderNames(inboxID: String) -> [String: String] {
+        read([String: String].self, from: cacheRoot.appending(path: "\(safe(inboxID))/senders.json")) ?? [:]
+    }
+
+    static func saveSenderNames(_ names: [String: String], inboxID: String) {
+        writer.async { write(names, to: cacheRoot.appending(path: "\(safe(inboxID))/senders.json")) }
+    }
+
+    private static let writer = DispatchQueue(label: "stacks.localstore.writer", qos: .utility)
 
     static func loadThreadEmails(inboxID: String, threadID: String) -> CachedThreadEmails? {
         read(CachedThreadEmails.self, from: threadFile(inboxID: inboxID, threadID: threadID))

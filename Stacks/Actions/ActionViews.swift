@@ -55,13 +55,48 @@ struct ActionPanel: View {
     @Environment(AppModel.self) private var model
     let threadID: String
     let inboxID: String
+    /// Set by the reader's "Add Reminder" button to open the editor.
+    @Binding var isAdding: Bool
 
     @State private var draft: ActionSuggestion?
 
+    /// With nothing found and nothing being added, the panel takes no space at all.
+    private var hasContent: Bool {
+        if draft != nil || actions.working.contains(threadID) { return true }
+        guard let record = actions.record(for: threadID), record.suggestion != nil else { return false }
+        return record.isAdded || !record.dismissed
+    }
+
     var body: some View {
+        Group {
+            if hasContent {
+                content
+                Divider()
+            }
+        }
+        .task(id: threadID) {
+            if actions.record(for: threadID) == nil, inboxID == model.selectedInboxID, let thread = model.thread(threadID) {
+                await actions.read(thread, inboxID: inboxID, app: model)
+            }
+        }
+        .onChange(of: threadID) { draft = nil }
+        .onChange(of: isAdding) { _, adding in
+            guard adding else { return }
+            isAdding = false
+            draft = actions.record(for: threadID)?.suggestion ?? ActionSuggestion(
+                kind: .deadline,
+                title: model.thread(threadID)?.subject ?? "Follow up",
+                start: Calendar.current.date(byAdding: .day, value: 1, to: Calendar.current.startOfDay(for: .now)) ?? .now,
+                hasTime: false,
+                source: "You"
+            )
+        }
+    }
+
+    private var content: some View {
         let record = actions.record(for: threadID)
 
-        VStack(alignment: .leading, spacing: 10) {
+        return VStack(alignment: .leading, spacing: 10) {
             if let draft {
                 editor(draft)
             } else if let record, let suggestion = record.suggestion, record.isAdded {
@@ -88,30 +123,11 @@ struct ActionPanel: View {
                     ProgressView().controlSize(.small)
                     Text("Looking for dates…").foregroundStyle(.secondary)
                 }
-            } else {
-                HStack {
-                    Spacer()
-                    Button("Add Reminder…", systemImage: "bell.badge") {
-                        draft = ActionSuggestion(
-                            kind: .deadline,
-                            title: model.thread(threadID)?.subject ?? "Follow up",
-                            start: Calendar.current.date(byAdding: .day, value: 1, to: Calendar.current.startOfDay(for: .now)) ?? .now,
-                            hasTime: false,
-                            source: "You"
-                        )
-                    }
-                    .buttonStyle(.borderless)
-                }
             }
         }
         .font(.callout)
         .padding(.horizontal, 16)
         .padding(.vertical, 8)
-        .task(id: threadID) {
-            if actions.record(for: threadID) == nil, inboxID == model.selectedInboxID, let thread = model.thread(threadID) {
-                await actions.read(thread, inboxID: inboxID, app: model)
-            }
-        }
     }
 
     private func addButton(_ suggestion: ActionSuggestion) -> some View {

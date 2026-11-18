@@ -71,7 +71,7 @@ nonisolated struct ResendClient: Sendable {
         sender: String? = nil,
         startDate: String? = nil,
         endDate: String? = nil,
-        folders: [Folder] = [.inbox, .archive],
+        folders: [Folder] = [.inbox, .archive, .spam],
         limit: Int = 25
     ) async throws -> [ThreadSummary] {
         var query = [
@@ -106,6 +106,43 @@ nonisolated struct ResendClient: Sendable {
     /// Every message in a thread, oldest first.
     func threadEmails(inboxID: String, threadID: String) async throws -> [ThreadEmail] {
         try await paginate(["inboxes", inboxID, "threads", threadID, "emails"], maxPages: 10)
+    }
+
+    /// An inbound email's raw headers, lower-cased names. The inbox API doesn't return headers,
+    /// but the same email ID works on the received-email endpoint, which does (checked Nov 2026).
+    func receivedHeaders(emailID: String) async throws -> [String: String] {
+        let email: ReceivedEmail = try await send("GET", ["emails", "receiving", emailID])
+        var headers: [String: String] = [:]
+        for (name, value) in email.headers ?? [:] { headers[name.lowercased()] = value.text }
+        return headers
+    }
+
+    private struct ReceivedEmail: Decodable, Sendable {
+        let headers: [String: HeaderValue]?
+    }
+
+    /// A header is normally one string; a repeated header may come as a list.
+    private enum HeaderValue: Decodable, Sendable {
+        case one(String), many([String]), other
+
+        init(from decoder: Decoder) throws {
+            let container = try decoder.singleValueContainer()
+            if let string = try? container.decode(String.self) {
+                self = .one(string)
+            } else if let list = try? container.decode([String].self) {
+                self = .many(list)
+            } else {
+                self = .other
+            }
+        }
+
+        var text: String {
+            switch self {
+            case .one(let string): string
+            case .many(let list): list.joined(separator: ", ")
+            case .other: ""
+            }
+        }
     }
 
     // MARK: - Plumbing

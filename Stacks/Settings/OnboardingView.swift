@@ -12,10 +12,11 @@ struct OnboardingView: View {
             Image(systemName: "square.stack.3d.up.fill")
                 .font(.system(size: 56))
                 .foregroundStyle(.tint)
+                .symbolEffect(.bounce, options: .nonRepeating)
 
             VStack(spacing: 8) {
                 Text("Welcome to Stacks")
-                    .font(.largeTitle.bold())
+                    .font(.system(.largeTitle, weight: .bold))
                 Text("Connect your Resend account to pull in your inbox.")
                     .foregroundStyle(.secondary)
             }

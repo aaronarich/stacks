@@ -27,8 +27,13 @@ struct LaneEditor: View {
     var body: some View {
         NavigationStack {
             Form {
-                Section {
+                // On the Mac a form puts a field's label on the left and pushes its text to the
+                // right edge. The section headers already name these fields, so the labels are
+                // hidden and the text starts at the left.
+                Section("Name") {
                     TextField("Name", text: $name, prompt: Text("Bills"))
+                        .labelsHidden()
+                        .multilineTextAlignment(.leading)
                 }
 
                 Section("Color") {
@@ -59,6 +64,8 @@ struct LaneEditor: View {
                         axis: .vertical
                     )
                     .lineLimit(3...6)
+                    .labelsHidden()
+                    .multilineTextAlignment(.leading)
                 } header: {
                     Text("Description")
                 } footer: {

@@ -17,7 +17,10 @@ enum TextScale {
 extension Font {
     /// A text style scaled by `scale`. macOS ignores Dynamic Type, so on the Mac this uses the
     /// system's point size for each style. On iOS, Dynamic Type handles sizing instead.
-    static func scaled(_ style: Font.TextStyle, _ scale: Double, weight: Font.Weight? = nil) -> Font {
+    ///
+    /// Mail text (senders, subjects) is plain San Francisco; `.rounded` is for what Stacks says
+    /// about it (lane names, counts, chips). No serifs.
+    static func scaled(_ style: Font.TextStyle, _ scale: Double, weight: Font.Weight? = nil, design: Font.Design = .default) -> Font {
         #if os(macOS)
         let base: Double = switch style {
         case .largeTitle: 26
@@ -31,10 +34,10 @@ extension Font {
         @unknown default: 13
         }
         let resolvedWeight = weight ?? (style == .headline ? .bold : .regular)
-        return .system(size: base * scale, weight: resolvedWeight)
+        return .system(size: base * scale, weight: resolvedWeight, design: design)
         #else
         // iOS: Dynamic Type already handles text size.
-        return .system(style, weight: weight)
+        return .system(style, design: design, weight: weight)
         #endif
     }
 }

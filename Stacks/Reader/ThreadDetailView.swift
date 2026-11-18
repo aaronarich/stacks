@@ -5,6 +5,8 @@ struct ThreadDetailView: View {
     let threadID: String
     /// Set for a popped-out window, which outlives the board's inbox selection.
     var inboxID: String? = nil
+    /// On the board, archiving moves on to the next email instead of closing the reader.
+    var onArchive: (() -> Void)? = nil
     var onClose: () -> Void
     #if os(macOS)
     @Environment(\.openWindow) private var openWindow
@@ -15,6 +17,10 @@ struct ThreadDetailView: View {
     @State private var isLoading = true
     @State private var loadError: String?
     @State private var addingNote = false
+    @State private var addingReminder = false
+    @State private var confirmingUnsubscribe = false
+    @State private var isUnsubscribing = false
+    @Environment(\.openURL) private var openURL
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -24,8 +30,7 @@ struct ThreadDetailView: View {
                 NotesPanel(threadID: threadID, isAdding: $addingNote)
             }
             if let actionInbox = inboxID ?? model.selectedInboxID {
-                ActionPanel(threadID: threadID, inboxID: actionInbox)
-                Divider()
+                ActionPanel(threadID: threadID, inboxID: actionInbox, isAdding: $addingReminder)
             }
 
             if isLoading {
@@ -37,6 +42,23 @@ struct ThreadDetailView: View {
             }
         }
         .task(id: threadID) { await load() }
+        .task(id: listEmail?.id) {
+            if let listEmail { await model.findUnsubscribe(for: listEmail) }
+        }
+        #if os(macOS)
+        // ⇧⌘O still pops the email out; the unlabeled toolbar button for it is gone.
+        .background {
+            if inboxID == nil, let current = model.selectedInboxID {
+                Button("Open in New Window") {
+                    openWindow(value: ThreadRef(inboxID: current, threadID: threadID))
+                    onClose()
+                }
+                .keyboardShortcut("o", modifiers: [.command, .shift])
+                .hidden()
+            }
+        }
+        #endif
+        .animation(.easeOut(duration: 0.18), value: isLoading)
         .onChange(of: threadID) { addingNote = false }
         .onChange(of: model.noteRequest, initial: true) { _, request in
             if request == threadID {
@@ -48,11 +70,46 @@ struct ThreadDetailView: View {
 
     private var thread: ThreadSummary? { model.thread(threadID) }
 
+    /// The email whose mailing list the Unsubscribe button acts on: the latest one received.
+    private var listEmail: ThreadEmail? { emails.last { $0.direction == "inbound" } }
+
+    @ViewBuilder
+    private var unsubscribeButton: some View {
+        if let email = listEmail, let option = model.unsubscribeOptions[email.id] {
+            let sender = email.sender.displayName
+            if model.unsubscribedSenders.contains(email.sender.address.lowercased()) {
+                Label("Unsubscribed", systemImage: "checkmark.circle.fill")
+                    .foregroundStyle(.green)
+                    .transition(.scale.combined(with: .opacity))
+            } else {
+                Button("Unsubscribe", systemImage: "bell.slash") { confirmingUnsubscribe = true }
+                    .disabled(isUnsubscribing)
+                    .help("Leave this mailing list, the way \(sender) asks mail apps to")
+                    .confirmationDialog("Unsubscribe from \(sender)?", isPresented: $confirmingUnsubscribe) {
+                        Button("Unsubscribe") {
+                            isUnsubscribing = true
+                            Task {
+                                let next = await model.unsubscribe(from: email)
+                                isUnsubscribing = false
+                                if let next { openURL(next) }
+                            }
+                        }
+                    } message: {
+                        switch option.method {
+                        case .oneClick: Text("Stacks tells \(sender) to stop. Nothing else to do.")
+                        case .web: Text("This opens \(sender)'s unsubscribe page in your browser to finish.")
+                        case .mail: Text("\(sender) unsubscribes you by email. This starts that message in your mail app.")
+                        }
+                    }
+            }
+        }
+    }
+
     private var header: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(alignment: .top) {
                 Text(thread?.subject ?? emails.last?.subject ?? "(no subject)")
-                    .font(.title3.bold())
+                    .font(.system(.title2, weight: .semibold))
                     .textSelection(.enabled)
                 Spacer()
                 Button("Close", systemImage: "xmark", action: onClose)
@@ -78,18 +135,24 @@ struct ThreadDetailView: View {
                             Button("Unmerge", systemImage: "arrow.triangle.branch") { model.unmerge(threadID: threadID) }
                         } label: {
                             Label("\(merged) merged", systemImage: "arrow.triangle.merge")
-                                .font(.caption.weight(.medium))
+                                .font(.system(.caption, design: .rounded, weight: .semibold))
                         }
                         .fixedSize()
                         .help("\(merged) threads shown as one conversation")
                     }
 
-                    if thread.folder == .archive {
-                        Label("Archived", systemImage: "archivebox")
-                            .font(.caption.weight(.medium))
+                    if thread.folder != .inbox {
+                        Label(thread.folder == .archive ? "Archived" : thread.folder.title, systemImage: thread.folder.systemImage)
+                            .font(.system(.caption, design: .rounded, weight: .semibold))
                             .padding(.horizontal, 8)
                             .padding(.vertical, 3)
-                            .background(Color.indigo.opacity(0.22), in: Capsule())
+                            .background((thread.folder == .archive ? Color.indigo : thread.folder == .spam ? .orange : .red).opacity(0.22), in: Capsule())
+                        if thread.folder == .spam, model.decisions[threadID]?.isSpam == true {
+                            Text("Moved here by the sorter")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .help(model.decisions[threadID]?.reason ?? "")
+                        }
                     }
 
                     Spacer()
@@ -97,28 +160,30 @@ struct ThreadDetailView: View {
                     Button("Add Note", systemImage: "note.text.badge.plus") { addingNote = true }
                         .help("Add a private note, with files if you like")
 
-                    #if os(macOS)
-                    if inboxID == nil, let current = model.selectedInboxID {
-                        Button("Open in New Window", systemImage: "macwindow.on.rectangle") {
-                            openWindow(value: ThreadRef(inboxID: current, threadID: threadID))
-                            onClose()
-                        }
-                        .labelStyle(.iconOnly)
-                        .keyboardShortcut("o", modifiers: [.command, .shift])
-                        .help("Open in a new window (⇧⌘O)")
+                    if (inboxID ?? model.selectedInboxID) != nil {
+                        Button("Add Reminder", systemImage: "bell.badge") { addingReminder = true }
+                            .help("Set a reminder or calendar event for this email")
                     }
-                    #endif
 
-                    if thread.folder == .archive {
-                        Button("Move to Inbox", systemImage: "tray.and.arrow.down") {
+                    unsubscribeButton
+
+                    if thread.folder != .inbox {
+                        Button(thread.folder == .spam ? "Not Spam" : "Move to Inbox", systemImage: "tray.and.arrow.down") {
                             Task { await model.unarchive(thread) }
                         }
-                        .help("Take this out of the archive and put it back on the board")
+                        .help(thread.folder == .spam
+                              ? "Put this back on the board and never treat this sender as spam"
+                              : "Put this back on the board")
                     } else {
                         Button("Archive", systemImage: "archivebox") {
-                            Task { await model.archive(threadID: threadID) }
-                            onClose()
+                            if let onArchive {
+                                onArchive()
+                            } else {
+                                Task { await model.archive(threadID: threadID) }
+                                onClose()
+                            }
                         }
+                        .help("Archive (E)")
                     }
                 }
             }
@@ -161,8 +226,9 @@ struct ThreadDetailView: View {
         }
 
         if let expanded, !(model.mergeCount(for: threadID) > 1 && emails.count > 1) {
+            // No `.id`: the same web view is reused from one email to the next, which is far
+            // quicker than building a new one. `MessageView` keys its own state by email.
             MessageView(email: expanded, showSubject: showSubjects)
-                .id(expanded.id)
         }
     }
 
@@ -175,8 +241,17 @@ struct ThreadDetailView: View {
     }
 
     private func load() async {
-        isLoading = true
         loadError = nil
+        // Usually the messages are already in memory (they're fetched ahead of time), so the
+        // email appears at once with no spinner.
+        if let ready = model.readyEmails(in: threadID, inboxID: inboxID) {
+            emails = ready
+            expandedID = ready.last?.id
+            isLoading = false
+            await model.setRead(true, threadID: threadID)
+            return
+        }
+        isLoading = true
         do {
             emails = try await model.emails(in: threadID, inboxID: inboxID)
             expandedID = emails.last?.id
@@ -224,11 +299,11 @@ private struct CollapsedMessageRow: View {
         VStack(alignment: .leading, spacing: 2) {
             if showSubject {
                 Text(email.subject?.isEmpty == false ? email.subject! : "(no subject)")
-                    .font(.subheadline.weight(.semibold))
+                    .font(.system(.subheadline, weight: .semibold))
                     .lineLimit(1)
             }
             HStack {
-                Text(email.sender.displayName).font(.subheadline.weight(.medium))
+                Text(email.sender.displayName).font(.system(.subheadline, design: .rounded, weight: .semibold))
                 Spacer()
                 Text(email.receivedAt.mailboxStyle).font(.caption).foregroundStyle(.secondary)
             }
@@ -250,7 +325,8 @@ struct MessageView: View {
     var stacked = false
     var showSubject = false
     @State private var webHeight: CGFloat = 120
-    @State private var imageLoad: PrivateImageLoader.Outcome?
+    /// The loaded images, and which email they belong to (this view is reused across emails).
+    @State private var imageLoadFor: (id: String, outcome: PrivateImageLoader.Outcome)?
     @State private var isLoadingImages = false
     @State private var smartDarkOverride: Bool?
     @AppStorage("smartDarkEmails") private var smartDarkDefault = true
@@ -261,15 +337,20 @@ struct MessageView: View {
     private var smartDark: Bool { smartDarkOverride ?? smartDarkDefault }
 
     var body: some View {
+        // Images loaded earlier this run are used from the first frame, so the email doesn't
+        // draw once without them and again with.
+        let imageLoad = storedImageLoad ?? (autoLoadImages ? PrivateImageLoader.remembered(key: email.id) : nil)
+        let facts = email.html.map { EmailDocument.facts(for: $0, key: email.id) }
+
         VStack(alignment: .leading, spacing: 0) {
             VStack(alignment: .leading, spacing: 4) {
                 if showSubject {
                     Text(email.subject?.isEmpty == false ? email.subject! : "(no subject)")
-                        .font(.title3.weight(.semibold))
+                        .font(.system(.title3, weight: .semibold))
                         .padding(.bottom, 2)
                 }
                 HStack(alignment: .firstTextBaseline) {
-                    Text(email.sender.displayName).font(.headline)
+                    Text(email.sender.displayName).font(.system(.headline, design: .rounded))
                     if email.sender.name != nil {
                         Text(email.sender.address).font(.caption).foregroundStyle(.secondary)
                     }
@@ -282,7 +363,7 @@ struct MessageView: View {
                             .foregroundStyle(.secondary)
                             .help(loadedSummary(imageLoad))
                     }
-                    if colorScheme == .dark, let html = email.html, EmailDocument.appearance(of: html) == .paper {
+                    if colorScheme == .dark, facts?.appearance == .paper {
                         Button {
                             smartDarkOverride = !smartDark
                         } label: {
@@ -308,14 +389,14 @@ struct MessageView: View {
             .textSelection(.enabled)
             .padding(16)
 
-            if let html = email.html, !html.isEmpty {
-                if imageLoad == nil, EmailDocument.hasRemoteContent(html) {
+            if let html = email.html, !html.isEmpty, let facts {
+                if imageLoad == nil, facts.hasRemoteContent {
                     imageBanner(html)
                 }
 
-                let paper = EmailDocument.appearance(of: html) == .paper
+                let paper = facts.appearance == .paper
                 let recolored = paper && smartDark && colorScheme == .dark
-                EmailWebView(html: imageLoad?.html ?? html, allowRemoteContent: false, smartDark: smartDark, zoom: readerScale, contentHeight: stacked ? $webHeight : nil)
+                EmailWebView(html: imageLoad?.html ?? html, appearance: facts.appearance, allowRemoteContent: false, smartDark: smartDark, zoom: readerScale, contentHeight: stacked ? $webHeight : nil)
                     .frame(maxWidth: .infinity, minHeight: stacked ? webHeight : nil, maxHeight: stacked ? webHeight : .infinity)
                     .background(recolored ? Color(white: 0.07) : paper ? Color.white : Color.clear)
                     .clipShape(RoundedRectangle(cornerRadius: paper ? 10 : 0))
@@ -327,11 +408,19 @@ struct MessageView: View {
             }
         }
         .frame(maxHeight: stacked ? nil : .infinity, alignment: .top)
-        .task(id: autoLoadImages) {
-            if autoLoadImages, imageLoad == nil, let html = email.html, EmailDocument.hasRemoteContent(html) {
+        .task(id: "\(email.id) \(autoLoadImages)") {
+            if autoLoadImages, storedImageLoad == nil, let html = email.html, facts?.hasRemoteContent == true {
                 await loadImages(html)
             }
         }
+        .onChange(of: email.id) {
+            smartDarkOverride = nil
+            isLoadingImages = false
+        }
+    }
+
+    private var storedImageLoad: PrivateImageLoader.Outcome? {
+        imageLoadFor?.id == email.id ? imageLoadFor?.outcome : nil
     }
 
     private var plainText: some View {
@@ -343,10 +432,12 @@ struct MessageView: View {
     }
 
     private func loadImages(_ html: String) async {
+        let id = email.id
         isLoadingImages = true
-        let outcome = await PrivateImageLoader.load(html, key: email.id)
+        let outcome = await PrivateImageLoader.load(html, key: id)
+        guard !Task.isCancelled else { return }
         isLoadingImages = false
-        if !Task.isCancelled { imageLoad = outcome }
+        imageLoadFor = (id, outcome)
     }
 
     private func imageBanner(_ html: String) -> some View {

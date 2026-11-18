@@ -18,18 +18,21 @@ struct ThreadCard: View {
                         .frame(width: 7, height: 7)
                         .accessibilityLabel("Unread")
                 }
-                Text(thread.sender?.displayName ?? "Unknown sender")
-                    .font(.scaled(.subheadline, scale, weight: thread.read ? .regular : .semibold))
+                Text(model.senderName(of: thread))
+                    .font(.scaled(.subheadline, scale, weight: thread.read ? .medium : .bold))
+                    .foregroundStyle(thread.read ? .secondary : .primary)
                     .lineLimit(1)
                 Spacer(minLength: 4)
                 Text(thread.receivedAt.mailboxStyle)
-                    .font(.scaled(.caption, scale))
+                    .font(.scaled(.caption, scale, design: .rounded))
+                    .monospacedDigit()
                     .foregroundStyle(.secondary)
             }
 
             Text(thread.subject?.isEmpty == false ? thread.subject! : "(no subject)")
-                .font(.scaled(.callout, scale))
+                .font(.scaled(.callout, scale, weight: thread.read ? .regular : .semibold))
                 .foregroundStyle(thread.read ? .secondary : .primary)
+                .lineSpacing(1.5)
                 .lineLimit(2)
                 .multilineTextAlignment(.leading)
 
@@ -57,41 +60,92 @@ struct ThreadCard: View {
                         decisionBadge(decision)
                     }
                 }
-                .font(.scaled(.caption, scale))
+                .font(.scaled(.caption, scale, design: .rounded))
                 .foregroundStyle(.secondary)
             }
 
             ActionChip(thread: thread)
         }
-        .padding(10)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(Color.cardBackground, in: RoundedRectangle(cornerRadius: 10))
         .overlay {
             RoundedRectangle(cornerRadius: 10)
                 .strokeBorder(isSelected ? AnyShapeStyle(.tint) : AnyShapeStyle(.separator.opacity(0.5)), lineWidth: isSelected ? 2 : 0.5)
         }
+        .background { paperEdges }
+        .liftsOnHover()
+        .padding(.bottom, CGFloat(sheetsBeneath) * Self.edgeStep)
+        .overlay {
+            if justSorted {
+                RoundedRectangle(cornerRadius: 10)
+                    .strokeBorder(laneColor, lineWidth: 2)
+                    .transition(.opacity)
+                SparkleBurst(color: laneColor)
+            }
+        }
+        .animation(.easeOut(duration: 0.5), value: justSorted)
+        .animation(.snappy(duration: 0.2), value: isSelected)
+        .animation(.snappy(duration: 0.2), value: isMarked)
         .overlay(alignment: .topTrailing) {
             if isMarked {
                 Image(systemName: "checkmark.circle.fill")
                     .foregroundStyle(.white, .tint)
                     .font(.title3)
                     .padding(-6)
+                    .transition(.scale.combined(with: .opacity))
                     .accessibilityLabel("Selected to merge")
             }
         }
         .contentShape(RoundedRectangle(cornerRadius: 10))
     }
 
+    private static let edgeStep: CGFloat = 3
+
+    private var justSorted: Bool { model.justSorted.contains(thread.id) }
+    private var laneColor: Color { ColumnInfo(column: model.column(of: thread), model: model).color }
+
+    /// A card holding several emails (a conversation, or threads you merged) sits on a little
+    /// pile: one sheet showing beneath it for two or three emails, two for more.
+    private var sheetsBeneath: Int {
+        let emails = max(thread.emailCount, model.mergeCount(for: thread.id))
+        return emails > 3 ? 2 : emails > 1 ? 1 : 0
+    }
+
+    private var paperEdges: some View {
+        ZStack {
+            ForEach((0..<sheetsBeneath).reversed(), id: \.self) { sheet in
+                let depth = CGFloat(sheet + 1)
+                RoundedRectangle(cornerRadius: 10)
+                    .fill(Color.cardBackground)
+                    .overlay { RoundedRectangle(cornerRadius: 10).strokeBorder(.separator.opacity(0.5), lineWidth: 0.5) }
+                    .padding(.horizontal, depth * 5)
+                    .offset(y: depth * Self.edgeStep)
+                    .opacity(1 - Double(sheet) * 0.3)
+            }
+        }
+    }
+
     /// Hover to see who sorted it and why. Low-confidence guesses are tooltip-only: they're often wrong.
     private func decisionBadge(_ decision: TriageDecision) -> some View {
-        let verdict = decision.shouldMove
+        let verdict = decision.isSpam
+            ? "Might be spam, but not sure enough to move it. Left in Inbox"
+            : decision.shouldMove
             ? "Sorted into \(decision.laneName ?? "a lane")"
             : "Left in Inbox" + (decision.laneName.map { " (best guess: \($0))" } ?? "")
+        if decision.isSpam {
+            return AnyView(
+                Label("Spam?", systemImage: "exclamationmark.triangle")
+                    .foregroundStyle(.orange)
+                    .help("\(verdict).\n\(decision.reason)\nRight-click to mark it as spam.")
+            )
+        }
         let (icon, detail) = switch decision.source {
         case .history: ("arrow.triangle.turn.up.right.circle", "\(verdict) without asking a model.")
         case .claude: ("sparkle", "\(verdict) by Claude, \(decision.confidence.rawValue) confidence.")
         case .onDevice: ("wand.and.sparkles", "\(verdict) by the on-device model, \(decision.confidence.rawValue) confidence.")
         }
-        return Image(systemName: icon).help("\(detail)\n\(decision.reason)")
+        return AnyView(Image(systemName: icon).help("\(detail)\n\(decision.reason)"))
     }
 }

@@ -9,6 +9,9 @@ struct LaneColumn: View {
 
     @Environment(\.boardTextScale) private var scale
     @State private var isDropTarget = false
+    #if os(macOS)
+    @Environment(\.openWindow) private var openWindow
+    #endif
     @State private var confirmingDelete = false
 
     var body: some View {
@@ -35,28 +38,54 @@ struct LaneColumn: View {
                                 selectedThreadID = thread.id
                             }
                         }
+                        #if os(macOS)
+                        // Double-click pops the email out into its own window. Simultaneous, so a
+                        // single click still opens it at once instead of waiting to see if a
+                        // second click follows.
+                        .simultaneousGesture(TapGesture(count: 2).onEnded {
+                            guard mergeSelection.isEmpty, !MergePicking.commandKeyDown, let inboxID = model.selectedInboxID else { return }
+                            openWindow(value: ThreadRef(inboxID: inboxID, threadID: thread.id))
+                            selectedThreadID = nil
+                        })
+                        #endif
                         .draggable(thread.id)
                         .contextMenu { ThreadMenu(thread: thread, mergeSelection: $mergeSelection) { selectedThreadID = $0 } }
+                        // Cards shrink away when filed or archived and settle in where they land.
+                        .transition(.scale(scale: 0.88).combined(with: .opacity))
                     }
                 }
                 .padding(.horizontal, 10)
+                .padding(.top, 2)
                 .padding(.bottom, 10)
+                .animation(.spring(duration: 0.4, bounce: 0.22), value: threads.map(\.id))
             }
             .overlay {
-                if threads.isEmpty {
-                    Text(column == .inbox ? "All sorted" : "Drop mail here")
-                        .font(.callout)
-                        .foregroundStyle(.tertiary)
-                }
+                if threads.isEmpty { emptyState.transition(.scale(scale: 0.9).combined(with: .opacity)) }
             }
+            .animation(.spring(duration: 0.45, bounce: 0.3), value: threads.isEmpty)
         }
         .frame(width: 250 + 60 * scale)
         .frame(maxHeight: .infinity, alignment: .top)
-        .background(Color.columnBackground, in: RoundedRectangle(cornerRadius: 14))
+        .background {
+            // The lane's color pools at the top, behind its name, and floods the lane while
+            // you're holding mail over it.
+            RoundedRectangle(cornerRadius: 14)
+                .fill(Color.columnBackground)
+                .overlay {
+                    LinearGradient(
+                        colors: [info.color.opacity(isDropTarget ? 0.3 : 0.14), info.color.opacity(isDropTarget ? 0.12 : 0)],
+                        startPoint: .top,
+                        endPoint: UnitPoint(x: 0.5, y: isDropTarget ? 1 : 0.22)
+                    )
+                    .clipShape(RoundedRectangle(cornerRadius: 14))
+                }
+        }
         .overlay {
             RoundedRectangle(cornerRadius: 14)
                 .strokeBorder(info.color.opacity(isDropTarget ? 0.9 : 0), lineWidth: 2)
         }
+        .scaleEffect(isDropTarget ? 1.012 : 1)
+        .animation(.snappy(duration: 0.22), value: isDropTarget)
         .dropDestination(for: String.self) { ids, _ in
             for id in ids {
                 Task { await model.move(threadID: id, to: column) }
@@ -75,14 +104,19 @@ struct LaneColumn: View {
     private func header(info: ColumnInfo, threads: [ThreadSummary]) -> some View {
         HStack(spacing: 8) {
             Circle().fill(info.color).frame(width: 10, height: 10)
-            Text(info.title).font(.scaled(.headline, scale))
+            Text(info.title).font(.scaled(.title3, scale, weight: .bold, design: .rounded))
             Text("\(threads.count)")
-                .font(.scaled(.subheadline, scale))
+                .font(.scaled(.subheadline, scale, weight: .medium, design: .rounded))
+                .monospacedDigit()
                 .foregroundStyle(.secondary)
+                .contentTransition(.numericText(value: Double(threads.count)))
+                .animation(.snappy, value: threads.count)
             let unread = threads.filter { !$0.read }.count
             if unread > 0 {
                 Text("\(unread) new")
-                    .font(.scaled(.caption, scale, weight: .medium))
+                    .font(.scaled(.caption, scale, weight: .semibold, design: .rounded))
+                    .contentTransition(.numericText(value: Double(unread)))
+                    .animation(.snappy, value: unread)
                     .padding(.horizontal, 6)
                     .padding(.vertical, 2)
                     .background(info.color.opacity(0.2), in: Capsule())
@@ -109,7 +143,31 @@ struct LaneColumn: View {
     }
 }
 
-/// Shared context menu for a thread: move between lanes, read state, archive.
+extension LaneColumn {
+    /// An empty Inbox is the goal, so it gets the celebration; an empty lane is an invitation.
+    @ViewBuilder
+    fileprivate var emptyState: some View {
+        VStack(spacing: 8) {
+            if column == .inbox {
+                Image(systemName: "sparkles")
+                    .font(.system(size: 30))
+                    .foregroundStyle(.yellow)
+                    .symbolEffect(.bounce, options: .nonRepeating)
+                Text("All sorted")
+                    .font(.scaled(.title3, scale, weight: .semibold))
+                    .foregroundStyle(.secondary)
+            } else {
+                Image(systemName: "tray.and.arrow.down")
+                    .font(.system(size: 22))
+                    .symbolEffect(.bounce, value: isDropTarget)
+                Text("Drop mail here")
+                    .font(.scaled(.callout, scale, design: .rounded))
+            }
+        }
+        .foregroundStyle(.tertiary)
+    }
+}
+
 enum MergePicking {
     static var commandKeyDown: Bool {
         #if os(macOS)
@@ -151,17 +209,25 @@ struct ThreadMenu: View {
         Button(thread.read ? "Mark as Unread" : "Mark as Read", systemImage: thread.read ? "envelope.badge" : "envelope.open") {
             Task { await model.setRead(!thread.read, threadID: thread.id) }
         }
-        if thread.folder == .archive {
-            Button("Move to Inbox", systemImage: "tray.and.arrow.down") {
+        if thread.folder != .inbox {
+            Button(thread.folder == .spam ? "Not Spam" : "Move to Inbox", systemImage: "tray.and.arrow.down") {
                 Task { await model.unarchive(thread) }
             }
-        } else {
+        }
+        if thread.folder != .archive {
             Button("Archive", systemImage: "archivebox") {
                 Task { await model.archive(threadID: thread.id) }
             }
         }
-        Button("Move to Trash", systemImage: "trash") {
-            Task { await model.trash(threadID: thread.id) }
+        if thread.folder != .spam {
+            Button("Mark as Spam", systemImage: "xmark.bin") {
+                Task { await model.markSpam(threadID: thread.id) }
+            }
+        }
+        if thread.folder != .trash {
+            Button("Move to Trash", systemImage: "trash") {
+                Task { await model.trash(threadID: thread.id) }
+            }
         }
 
         Button("Add Note…", systemImage: "note.text.badge.plus") {

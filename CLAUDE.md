@@ -30,6 +30,12 @@ the owner running it in Xcode; say plainly when something is compiled but not ru
 - **Platform differences use `#if os(macOS)` / `#if os(iOS)`** inside shared files, not separate
   files. iPhone uses `CompactBoard`; Mac and iPad use `LaneColumn`s.
 - **Comments say why, not what**, and user-facing strings are plain sentences. Keep both.
+- **Sans-serif only** (the owner tried a serif and rejected it). Mail text is plain San
+  Francisco; rounded (`design: .rounded`) is for what Stacks says about it: lane names, counts,
+  chips. Board text goes through `Font.scaled(_:_:weight:design:)`.
+- **Motion answers an action** (a card filed, a lane targeted, the palette opening). The one
+  flourish is `SparkleBurst` on cards the sorter just filed (`AppModel.justSorted`). Decorative
+  motion must respect Reduce Motion.
 - Optimistic updates: change local state, call Resend, roll back and set `errorMessage` on failure.
 
 ## Things that are easy to get wrong

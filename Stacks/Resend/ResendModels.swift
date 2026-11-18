@@ -23,6 +23,26 @@ nonisolated struct Inbox: Codable, Identifiable, Hashable, Sendable {
 
 nonisolated enum Folder: String, Codable, Hashable, Sendable, CaseIterable {
     case inbox, archive, spam, trash, sent
+
+    var title: String {
+        switch self {
+        case .inbox: "Inbox"
+        case .archive: "Archive"
+        case .spam: "Spam"
+        case .trash: "Trash"
+        case .sent: "Sent"
+        }
+    }
+
+    var systemImage: String {
+        switch self {
+        case .inbox: "tray"
+        case .archive: "archivebox"
+        case .spam: "xmark.bin"
+        case .trash: "trash"
+        case .sent: "paperplane"
+        }
+    }
 }
 
 /// A label as it appears on a thread (no timestamp).

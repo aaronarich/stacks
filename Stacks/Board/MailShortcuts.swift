@@ -4,7 +4,7 @@ import AppKit
 #endif
 
 /// Gmail-style single-key shortcuts for the open email: E archives, Delete trashes, and J/K or
-/// →/← step to the next or previous email in its stack.
+/// any arrow key step to the next or previous email in its stack (↓ and → forward, ↑ and ← back). ! marks it as spam.
 ///
 /// They're plain keys, so they must never fire while you're typing (a note, the palette, a lane
 /// name). On the Mac a key monitor checks for a focused text field first; menu key equivalents
@@ -14,10 +14,11 @@ extension View {
         isEnabled: Bool,
         archive: @escaping () -> Void,
         trash: @escaping () -> Void,
+        spam: @escaping () -> Void,
         next: @escaping () -> Void,
         previous: @escaping () -> Void
     ) -> some View {
-        modifier(MailShortcuts(isEnabled: isEnabled, archive: archive, trash: trash, next: next, previous: previous))
+        modifier(MailShortcuts(isEnabled: isEnabled, archive: archive, trash: trash, spam: spam, next: next, previous: previous))
     }
 }
 
@@ -25,6 +26,7 @@ private struct MailShortcuts: ViewModifier {
     let isEnabled: Bool
     let archive: () -> Void
     let trash: () -> Void
+    let spam: () -> Void
     let next: () -> Void
     let previous: () -> Void
 
@@ -35,12 +37,18 @@ private struct MailShortcuts: ViewModifier {
                 guard isEnabled else { return false }
                 // Any modifier other than Fn (which Forward Delete on laptops uses) means it's
                 // someone else's shortcut.
-                guard event.modifierFlags.intersection(.deviceIndependentFlagsMask).subtracting([.function, .numericPad]).isEmpty else { return false }
+                let modifiers = event.modifierFlags.intersection(.deviceIndependentFlagsMask).subtracting([.function, .numericPad])
+                // "!" is typed with Shift on most layouts, so it's matched by character.
+                if event.characters == "!", modifiers.subtracting(.shift).isEmpty {
+                    spam()
+                    return true
+                }
+                guard modifiers.isEmpty else { return false }
                 switch event.keyCode {
                 case 51, 117: // Delete (Backspace) and Forward Delete
                     trash()
-                case 124: next() // →
-                case 123: previous() // ←
+                case 124, 125: next() // → ↓
+                case 123, 126: previous() // ← ↑
                 default:
                     switch event.charactersIgnoringModifiers?.lowercased() {
                     case "e": archive()
@@ -58,10 +66,13 @@ private struct MailShortcuts: ViewModifier {
             Group {
                 Button("Archive", action: archive).keyboardShortcut("e", modifiers: [])
                 Button("Move to Trash", action: trash).keyboardShortcut(.delete, modifiers: [])
+                Button("Mark as Spam", action: spam).keyboardShortcut("1", modifiers: .shift)
                 Button("Next Email", action: next).keyboardShortcut("j", modifiers: [])
                 Button("Previous Email", action: previous).keyboardShortcut("k", modifiers: [])
                 Button("Next Email", action: next).keyboardShortcut(.rightArrow, modifiers: [])
                 Button("Previous Email", action: previous).keyboardShortcut(.leftArrow, modifiers: [])
+                Button("Next Email", action: next).keyboardShortcut(.downArrow, modifiers: [])
+                Button("Previous Email", action: previous).keyboardShortcut(.upArrow, modifiers: [])
             }
             .disabled(!isEnabled)
             .hidden()

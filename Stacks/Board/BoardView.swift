@@ -14,6 +14,22 @@ struct BoardView: View {
     @Environment(ArchiveModel.self) private var archive
     /// An archived (iCloud) message open in the reader, instead of a thread.
     @State private var selectedArchiveID: String?
+    /// Archive, Spam or Trash when one of them is being browsed instead of the board.
+    @State private var mailbox: Folder?
+    /// Whether the reader is showing. Follows the selection, but with an animation, so the
+    /// reader slides in and out.
+    @State private var readerOpen = false
+    /// What the reader shows. Kept after the selection clears so the email stays visible while
+    /// the reader slides shut, instead of blanking first.
+    @State private var readerItem: ReaderItem?
+
+    private enum ReaderItem: Hashable {
+        case thread(String), archive(String)
+    }
+
+    private var openItem: ReaderItem? {
+        if let selectedArchiveID { .archive(selectedArchiveID) } else { selectedThreadID.map(ReaderItem.thread) }
+    }
     /// Cards ticked for merging (⌘-click, or "Select to Merge").
     @State private var mergeSelection: Set<String> = []
     #if os(macOS)
@@ -36,6 +52,7 @@ struct BoardView: View {
                 .toolbar(removing: model.inboxes.count > 1 ? .title : nil)
                 #endif
                 .toolbar { toolbar }
+                .onChange(of: mailbox) { closeReader() }
                 .onChange(of: model.selectedInboxID) {
                     selectedThreadID = nil
                     mergeSelection = []
@@ -43,11 +60,19 @@ struct BoardView: View {
                 .onChange(of: selectedThreadID) { _, id in
                     if id != nil { selectedArchiveID = nil }
                 }
-                .task { await archive.refreshCount() }
+                .onChange(of: openItem) { _, item in
+                    if let item { readerItem = item }
+                    withAnimation(.snappy(duration: 0.3)) { readerOpen = item != nil }
+                }
+                .task {
+                    EmailWebView.warmUp()
+                    await archive.refreshCount()
+                }
                 .mailShortcuts(
                     isEnabled: selectedThreadID != nil && !showingPalette && laneEditor == nil,
                     archive: archiveSelected,
                     trash: trashSelected,
+                    spam: spamSelected,
                     next: { step(1) },
                     previous: { step(-1) }
                 )
@@ -55,16 +80,20 @@ struct BoardView: View {
                     if !mergeSelection.isEmpty { mergeBar }
                 }
                 .inspector(isPresented: Binding(
-                    get: { selectedThreadID != nil || selectedArchiveID != nil },
+                    get: { readerOpen },
                     set: { if !$0 { closeReader() } }
                 )) {
-                    if let selectedArchiveID {
-                        ArchiveMessageView(id: selectedArchiveID) { closeReader() }
+                    switch readerItem {
+                    case nil:
+                        EmptyView()
+                    case .archive(let id):
+                        ArchiveMessageView(id: id) { closeReader() }
                             .inspectorColumnWidth(min: 800, ideal: 860, max: 1400)
-                    } else if let selectedThreadID {
-                        ThreadDetailView(threadID: selectedThreadID) {
+                    case .thread(let id):
+                        ThreadDetailView(threadID: id, onArchive: archiveSelected) {
                             self.selectedThreadID = nil
                         }
+
                         #if os(iOS)
                         // Swipe left for the next email in the stack, right for the previous one,
                         // like turning pages. Mostly-vertical drags are scrolling and are ignored.
@@ -102,16 +131,25 @@ struct BoardView: View {
                     },
                     onDismiss: { showingPalette = false }
                 )
+                .transition(.opacity.combined(with: .scale(scale: 0.97, anchor: .top)))
             }
         }
+        .animation(.snappy(duration: 0.18), value: showingPalette)
         #if os(macOS)
         .focusedSceneValue(\.showCommandPalette) { showingPalette.toggle() }
         #else
         // No menu bar on iPhone; iPad keyboards still get ⌘K.
         .background {
-            Button("Command Palette") { showingPalette.toggle() }
-                .keyboardShortcut("k")
-                .hidden()
+            Group {
+                Button("Command Palette") { showingPalette.toggle() }
+                    .keyboardShortcut("k")
+                Button("Refresh") { Task { await model.refresh() } }
+                    .keyboardShortcut("r")
+                Button("Sort Inbox") { Task { await model.sortInbox() } }
+                    .keyboardShortcut("s", modifiers: [.command, .shift])
+                    .disabled(model.sortProgress != nil)
+            }
+            .hidden()
         }
         #endif
         .sheet(item: $laneEditor) { mode in
@@ -169,6 +207,15 @@ struct BoardView: View {
 
     @ViewBuilder
     private var content: some View {
+        if let mailbox {
+            FolderList(folder: mailbox, selectedThreadID: $selectedThreadID)
+        } else {
+            board
+        }
+    }
+
+    @ViewBuilder
+    private var board: some View {
         #if os(iOS)
         if sizeClass == .compact {
             CompactBoard(selectedThreadID: $selectedThreadID, laneEditor: $laneEditor, mergeSelection: $mergeSelection)
@@ -249,18 +296,26 @@ struct BoardView: View {
                     Task { await model.move(threadID: thread.id, to: column) }
                 })
             }
-            if thread.folder == .archive {
-                items.append(PaletteItem(id: "unarchive", title: "Move to Inbox", subtitle: subject, systemImage: "tray.and.arrow.down", keywords: "unarchive restore back board") {
-                    Task { await model.unarchive(thread) }
+            if thread.folder != .inbox {
+                items.append(PaletteItem(id: "unarchive", title: thread.folder == .spam ? "Not Spam" : "Move to Inbox", subtitle: subject, systemImage: "tray.and.arrow.down", keywords: "unarchive restore back board rescue") {
+                    restoreSelected()
                 })
-            } else {
+            }
+            if thread.folder != .archive {
                 items.append(PaletteItem(id: "archive", title: "Archive", subtitle: subject, systemImage: "archivebox", keywords: "done remove e") {
                     archiveSelected()
                 })
             }
-            items.append(PaletteItem(id: "trash", title: "Move to Trash", subtitle: subject, systemImage: "trash", keywords: "delete remove bin") {
-                trashSelected()
-            })
+            if thread.folder != .spam {
+                items.append(PaletteItem(id: "spam", title: "Mark as Spam", subtitle: subject, systemImage: "xmark.bin", keywords: "junk block report !") {
+                    spamSelected()
+                })
+            }
+            if thread.folder != .trash {
+                items.append(PaletteItem(id: "trash", title: "Move to Trash", subtitle: subject, systemImage: "trash", keywords: "delete remove bin") {
+                    trashSelected()
+                })
+            }
             items.append(PaletteItem(id: "read", title: thread.read ? "Mark as Unread" : "Mark as Read", subtitle: subject, systemImage: thread.read ? "envelope.badge" : "envelope.open") {
                 Task { await model.setRead(!thread.read, threadID: thread.id) }
             })
@@ -285,6 +340,11 @@ struct BoardView: View {
             })
         }
 
+        for place in [nil, Folder.archive, .spam, .trash] where place != mailbox {
+            items.append(PaletteItem(id: "show-\(place?.rawValue ?? "board")", title: "Show \(place?.title ?? "Board")", systemImage: place?.systemImage ?? "rectangle.split.3x1", keywords: "view browse open folder mailbox junk") {
+                mailbox = place
+            })
+        }
         items.append(PaletteItem(id: "sort", title: "Sort Inbox", systemImage: "wand.and.sparkles", keywords: "triage ai organize") {
             Task { await model.sortInbox() }
         })
@@ -317,8 +377,38 @@ struct BoardView: View {
     /// E. Already-archived mail stays put.
     private func archiveSelected() {
         guard let thread = selectedThreadID.flatMap(model.thread), thread.folder != .archive else { return }
-        selectedThreadID = nil
+        selectedThreadID = neighbor(of: thread)
         Task { await model.archive(threadID: thread.id) }
+    }
+
+    /// !. Marks the open email as spam and remembers the sender.
+    private func spamSelected() {
+        guard let thread = selectedThreadID.flatMap(model.thread), thread.folder != .spam else { return }
+        selectedThreadID = neighbor(of: thread)
+        Task { await model.markSpam(threadID: thread.id) }
+    }
+
+    private func restoreSelected() {
+        guard let thread = selectedThreadID.flatMap(model.thread) else { return }
+        selectedThreadID = neighbor(of: thread)
+        Task { await model.unarchive(thread) }
+    }
+
+    /// The list the open email sits in: the folder being browsed, or its lane on the board.
+    private func stack(around thread: ThreadSummary) -> [ThreadSummary] {
+        if let mailbox, let list = model.folderThreads[mailbox], list.contains(where: { $0.id == thread.id }) { return list }
+        return model.threads(in: model.column(of: thread))
+    }
+
+    /// The card to open once this one leaves its lane: the next one down, or the one above if
+    /// it was last. `nil` (close the reader) when the lane will be empty or the thread isn't on
+    /// the board.
+    private func neighbor(of thread: ThreadSummary) -> String? {
+        let stack = stack(around: thread)
+        let group = model.members(of: thread.id)
+        guard let index = stack.firstIndex(where: { group.contains($0.id) }) else { return nil }
+        if stack.indices.contains(index + 1) { return stack[index + 1].id }
+        return index > 0 ? stack[index - 1].id : nil
     }
 
     /// J/K, →/←, or a swipe: opens the card after (or before) the open one in the same lane.
@@ -326,19 +416,19 @@ struct BoardView: View {
     /// has no stack, so it doesn't move.
     private func step(_ offset: Int) {
         guard let thread = selectedThreadID.flatMap(model.thread) else { return }
-        let stack = model.threads(in: model.column(of: thread))
+        let stack = stack(around: thread)
         // A merged group shows as one card, which may be a different member than the one open.
         let group = model.members(of: thread.id)
         guard let index = stack.firstIndex(where: { group.contains($0.id) }) else { return }
         let target = index + offset
         guard stack.indices.contains(target) else { return }
-        withAnimation(.snappy) { selectedThreadID = stack[target].id }
+        selectedThreadID = stack[target].id
     }
 
     /// Delete.
     private func trashSelected() {
         guard let id = selectedThreadID else { return }
-        selectedThreadID = nil
+        selectedThreadID = model.thread(id).flatMap(neighbor)
         Task { await model.trash(threadID: id) }
     }
 
@@ -366,18 +456,23 @@ struct BoardView: View {
     /// A mail row: its lane as a chip, plus "Archived" and a way back for archived mail.
     private func paletteItem(for thread: ThreadSummary) -> PaletteItem {
         let lane = ColumnInfo(column: model.column(of: thread), model: model)
-        let archived = thread.folder == .archive
+        let archived = thread.folder != .inbox
         var badges = [PaletteItem.Badge(title: lane.title, color: lane.color)]
-        if archived { badges.append(.init(title: "Archived", color: .indigo)) }
+        switch thread.folder {
+        case .archive: badges.append(.init(title: "Archived", color: .indigo))
+        case .spam: badges.append(.init(title: "Spam", color: .orange))
+        case .trash: badges.append(.init(title: "Trash", color: .red))
+        default: break
+        }
 
         return PaletteItem(
             id: "thread-\(thread.id)",
             title: thread.subject?.isEmpty == false ? thread.subject! : "(no subject)",
-            subtitle: "\(thread.sender?.displayName ?? "Unknown sender") · \(thread.receivedAt.mailboxStyle)",
-            systemImage: archived ? "archivebox" : thread.read ? "envelope.open" : "envelope.badge",
+            subtitle: "\(model.senderName(of: thread)) · \(thread.receivedAt.mailboxStyle)",
+            systemImage: archived ? thread.folder.systemImage : thread.read ? "envelope.open" : "envelope.badge",
             keywords: "\(thread.from ?? "") \(lane.title)",
             badges: badges,
-            secondary: archived ? .init(title: "Move to Inbox", systemImage: "tray.and.arrow.down") {
+            secondary: archived ? .init(title: thread.folder == .spam ? "Not Spam" : "Move to Inbox", systemImage: "tray.and.arrow.down") {
                 Task { await model.unarchive(thread) }
             } : nil
         ) {
@@ -394,16 +489,38 @@ struct BoardView: View {
             }
         }
 
+        ToolbarItem(placement: .navigation) {
+            Picker("Show", selection: $mailbox) {
+                Label("Board", systemImage: "rectangle.split.3x1").tag(Folder?.none)
+                ForEach([Folder.archive, .spam, .trash], id: \.self) { folder in
+                    Label(folder.title, systemImage: folder.systemImage).tag(Folder?.some(folder))
+                }
+            }
+            #if os(macOS)
+            .pickerStyle(.segmented)
+            .labelStyle(.titleOnly)
+            #else
+            .pickerStyle(.menu)
+            #endif
+            .help("Switch between the board and mail that has left it")
+        }
+
         if let progress = model.sortProgress {
             ToolbarItem(placement: .primaryAction) {
                 HStack(spacing: 8) {
+                    // The wand keeps waving for as long as the sorter is reading.
+                    Image(systemName: "wand.and.sparkles")
+                        .foregroundStyle(.tint)
+                        .symbolEffect(.variableColor.iterative.reversing, options: .repeat(.continuous))
+                    Text("Sorting \(min(progress.done + 1, progress.total)) of \(progress.total)…")
+                        .font(.system(.callout, design: .rounded, weight: .medium))
+                        .monospacedDigit()
+                        .contentTransition(.numericText(value: Double(progress.done)))
+                        .animation(.snappy, value: progress.done)
+                        .fixedSize()
                     ProgressView(value: Double(progress.done), total: Double(progress.total))
                         .progressViewStyle(.circular)
                         .controlSize(.small)
-                    Text("Sorting \(min(progress.done + 1, progress.total)) of \(progress.total)…")
-                        .font(.callout)
-                        .monospacedDigit()
-                        .fixedSize()
                 }
                 .padding(.horizontal, 12)
             }
@@ -499,7 +616,8 @@ struct CompactBoard: View {
                 Text("\(model.threads(in: column).count)")
                     .foregroundStyle(.secondary)
             }
-            .font(.subheadline.weight(isCurrent ? .semibold : .regular))
+            .font(.system(.subheadline, design: .rounded, weight: isCurrent ? .bold : .medium))
+            .monospacedDigit()
             .padding(.horizontal, 12)
             .padding(.vertical, 6)
             .background(isCurrent ? AnyShapeStyle(info.color.opacity(0.2)) : AnyShapeStyle(.fill.tertiary), in: Capsule())
@@ -537,7 +655,19 @@ struct CompactBoard: View {
         .listStyle(.plain)
         .overlay {
             if model.threads(in: column).isEmpty {
-                ContentUnavailableView("Nothing here", systemImage: "tray")
+                if column == .inbox {
+                    ContentUnavailableView {
+                        Label {
+                            Text("All sorted").font(.system(.title2, weight: .semibold))
+                        } icon: {
+                            Image(systemName: "sparkles")
+                                .foregroundStyle(.yellow)
+                                .symbolEffect(.bounce, options: .nonRepeating)
+                        }
+                    }
+                } else {
+                    ContentUnavailableView("Nothing here yet", systemImage: "tray", description: Text("Mail you file into this lane shows up here."))
+                }
             }
         }
         .refreshable { await model.refresh() }

@@ -73,6 +73,16 @@ final class AppModel {
     private(set) var decisions: [String: TriageDecision] = [:]
     /// Result of the last sort, shown once.
     var sortSummary: String?
+    /// Archive, Spam and Trash as last loaded, for browsing them. Not saved; loaded on demand.
+    private(set) var folderThreads: [Folder: [ThreadSummary]] = [:]
+    private(set) var loadingFolders: Set<Folder> = []
+    /// How to unsubscribe from the list that sent an email, by email ID, once looked up.
+    private(set) var unsubscribeOptions: [String: UnsubscribeOption] = [:]
+    @ObservationIgnored private var unsubscribeChecked: Set<String> = []
+    /// Senders you unsubscribed from this run, so the button can say so.
+    private(set) var unsubscribedSenders: Set<String> = []
+    /// Threads the sorter filed a moment ago; their cards sparkle as they land.
+    private(set) var justSorted: Set<String> = []
 
     /// Set to a thread ID to make its reader open the note composer (from ⌘K).
     var noteRequest: String?
@@ -86,6 +96,13 @@ final class AppModel {
     private var laneSettings = LaneSettings()
     @ObservationIgnored private var triageMemory = TriageMemory()
     @ObservationIgnored private var client: ResendClient?
+    /// Senders' names by address ("vsco@customer.vsco.co" → "VSCO"). Resend's thread list only
+    /// has the address; the name is on each email, so it's learned as emails load and kept.
+    private(set) var senderNames: [String: String] = [:]
+    /// Messages already read from disk or Resend this run, keyed by inbox and thread, so opening
+    /// an email is instant. Filled ahead of time by `prefetchEmails`.
+    @ObservationIgnored private var emailMemory: [String: CachedThreadEmails] = [:]
+    @ObservationIgnored private var prefetchTask: Task<Void, Never>?
 
     init() {
         let key = Keychain.read(.resendAPIKey)
@@ -108,10 +125,14 @@ final class AppModel {
         labels = snapshot?.labels ?? []
         threads = snapshot?.threads ?? []
         triageMemory = inboxID.map(LocalStore.loadTriageMemory(inboxID:)) ?? TriageMemory()
+        senderNames = inboxID.map(LocalStore.loadSenderNames(inboxID:)) ?? [:]
+        folderThreads = [:]
         decisions = [:]
         offBoard = [:]
         annotations = inboxID.map(AnnotationStore.load(inboxID:)) ?? Annotations()
         mergeFromCloud()
+        // Warm the saved board's messages straight away; the refresh that follows tops it up.
+        if let inboxID { prefetchEmails(inboxID: inboxID) }
     }
 
     /// Folds in what the other device saved to iCloud. Runs when an inbox loads and whenever
@@ -194,7 +215,14 @@ final class AppModel {
     func lane(_ id: String) -> Lane? { lanes.first { $0.id == id } }
 
     /// A thread on the board, or one opened from search that isn't on it (archived mail).
-    func thread(_ id: String) -> ThreadSummary? { threads.first { $0.id == id } ?? offBoard[id] }
+    func thread(_ id: String) -> ThreadSummary? {
+        if let onBoard = threads.first(where: { $0.id == id }) { return onBoard }
+        if let opened = offBoard[id] { return opened }
+        for list in folderThreads.values {
+            if let found = list.first(where: { $0.id == id }) { return found }
+        }
+        return nil
+    }
 
     /// The cards in a column. A merged group shows as one card: its most recently active thread,
     /// unread if any thread in the group is.
@@ -344,6 +372,9 @@ final class AppModel {
         triageMemory = TriageMemory()
         annotations = Annotations()
         offBoard = [:]
+        prefetchTask?.cancel()
+        emailMemory = [:]
+        senderNames = [:]
         LocalStore.removeAll()
     }
 
@@ -411,6 +442,10 @@ final class AppModel {
 
         let loaded = Set(threads.map(\.id))
         offBoard = offBoard.filter { !loaded.contains($0.key) }
+        emailMemory = emailMemory.filter { key, _ in
+            !key.hasPrefix("\(inboxID)/") || loaded.contains(String(key.dropFirst(inboxID.count + 1)))
+        }
+        prefetchEmails(inboxID: inboxID)
         if triageMemory.handled == nil {
             // First refresh on this device: mail already sitting in Inbox is the backlog, not new
             // mail. Leave it for "Sort Inbox" instead of sorting hundreds of threads unasked.
@@ -442,16 +477,84 @@ final class AppModel {
         return all.sorted { $0.receivedAt < $1.receivedAt }
     }
 
+    /// Who a thread is from, as a person would say it: the sender's name when it's known,
+    /// otherwise their address.
+    func senderName(of thread: ThreadSummary) -> String {
+        guard let sender = thread.sender else { return "Unknown sender" }
+        return sender.name ?? senderNames[sender.address.lowercased()] ?? sender.address
+    }
+
+    private func learnSenderNames(from emails: [ThreadEmail], inboxID: String) {
+        guard inboxID == selectedInboxID else { return }
+        var names = senderNames
+        // Oldest first, so the name on the latest email wins if a sender changed theirs.
+        for email in emails where email.direction == "inbound" {
+            if let name = email.sender.name { names[email.sender.address.lowercased()] = name }
+        }
+        guard names != senderNames else { return }
+        senderNames = names
+        LocalStore.saveSenderNames(names, inboxID: inboxID)
+    }
+
+    /// A thread's messages if they're already in memory and current: no waiting, no spinner.
+    func readyEmails(in threadID: String, inboxID: String? = nil) -> [ThreadEmail]? {
+        guard let inboxID = inboxID ?? selectedInboxID, inboxID == selectedInboxID else { return nil }
+        var all: [ThreadEmail] = []
+        for id in members(of: threadID) {
+            guard let summary = thread(id), let held = emailMemory["\(inboxID)/\(id)"], held.matches(summary) else { return nil }
+            all += held.emails
+        }
+        return all.sorted { $0.receivedAt < $1.receivedAt }
+    }
+
+    /// Loads every board thread's messages in the background after a refresh (from disk when
+    /// they're saved, otherwise from Resend), newest first, so nothing waits on the network when
+    /// you open it. Only Resend is contacted: no images are fetched, so no sender sees anything.
+    private func prefetchEmails(inboxID: String) {
+        prefetchTask?.cancel()
+        let ids = threads.map(\.id).filter { emailMemory["\(inboxID)/\($0)"] == nil }
+        guard !ids.isEmpty else { return }
+        prefetchTask = Task { [weak self] in
+            // A few at a time: well under Resend's 10 requests a second, and room for your own clicks.
+            await withTaskGroup(of: Void.self) { group in
+                var next = ids.makeIterator()
+                func start() {
+                    guard let id = next.next() else { return }
+                    group.addTask { [weak self] in
+                        guard !Task.isCancelled, let self, await self.selectedInboxID == inboxID else { return }
+                        _ = try? await self.emailsOfOne(id, inboxID: inboxID)
+                    }
+                }
+                for _ in 0..<3 { start() }
+                while await group.next() != nil {
+                    if Task.isCancelled { break }
+                    start()
+                }
+            }
+        }
+    }
+
     private func emailsOfOne(_ threadID: String, inboxID: String?) async throws -> [ThreadEmail] {
         guard let client, let inboxID = inboxID ?? selectedInboxID else { return [] }
+        let key = "\(inboxID)/\(threadID)"
         let summary = inboxID == selectedInboxID ? thread(threadID) : nil
-        let cached = LocalStore.loadThreadEmails(inboxID: inboxID, threadID: threadID)
-        if let cached, let summary, cached.matches(summary) { return cached.emails }
+        if let held = emailMemory[key], let summary, held.matches(summary) { return held.emails }
+        // Decoding a saved thread can take a moment for long HTML; keep it off the main thread.
+        let cached = await Task.detached(priority: .userInitiated) {
+            LocalStore.loadThreadEmails(inboxID: inboxID, threadID: threadID)
+        }.value
+        if let cached, let summary, cached.matches(summary) {
+            emailMemory[key] = cached
+            learnSenderNames(from: cached.emails, inboxID: inboxID)
+            return cached.emails
+        }
 
         do {
             let emails = try await client.threadEmails(inboxID: inboxID, threadID: threadID)
+            learnSenderNames(from: emails, inboxID: inboxID)
             if let summary {
                 let entry = CachedThreadEmails(emailCount: summary.emailCount, receivedAt: summary.receivedAt, emails: emails)
+                emailMemory[key] = entry
                 Task.detached(priority: .utility) {
                     LocalStore.saveThreadEmails(entry, inboxID: inboxID, threadID: threadID)
                 }
@@ -534,27 +637,87 @@ final class AppModel {
         for id in members(of: threadID) { await takeOffBoard(threadID: id, to: .trash) }
     }
 
-    private func takeOffBoard(threadID: String, to folder: Folder) async {
-        guard let client, let inboxID = selectedInboxID else { return }
-        // Archived mail opened from search isn't on the board; it can still be trashed.
-        if let opened = offBoard[threadID] {
-            guard opened.folder != folder else { return }
-            offBoard[threadID] = nil
-            do {
-                try await client.updateThread(inboxID: inboxID, threadID: threadID, folder: folder)
-            } catch {
-                offBoard[threadID] = opened
-                errorMessage = error.localizedDescription
+    // MARK: Unsubscribe
+
+    /// Looks up an email's List-Unsubscribe header (once) so the reader can offer the button.
+    func findUnsubscribe(for email: ThreadEmail) async {
+        guard let client, email.direction == "inbound", unsubscribeChecked.insert(email.id).inserted else { return }
+        do {
+            if let option = UnsubscribeOption(headers: try await client.receivedHeaders(emailID: email.id)) {
+                unsubscribeOptions[email.id] = option
             }
-            return
+        } catch is CancellationError {
+            unsubscribeChecked.remove(email.id)
+        } catch {
+            // No button is the right result for an email whose headers can't be read.
         }
-        guard let index = threads.firstIndex(where: { $0.id == threadID }) else { return }
-        let removed = threads.remove(at: index)
+    }
+
+    /// Unsubscribes using the sender's own mechanism. Returns an address to open when the
+    /// sender needs you to finish on a web page or by sending an email.
+    func unsubscribe(from email: ThreadEmail) async -> URL? {
+        guard let option = unsubscribeOptions[email.id] else { return nil }
+        do {
+            switch try await option.perform() {
+            case .done:
+                unsubscribedSenders.insert(email.sender.address.lowercased())
+                return nil
+            case .open(let url):
+                return url
+            }
+        } catch {
+            errorMessage = "Couldn't unsubscribe. \(error.localizedDescription)"
+            return nil
+        }
+    }
+
+    /// Marks a thread as spam. When you do it yourself, the sender is remembered: their later
+    /// mail goes straight to Spam. The sorter's own verdicts (`byUser: false`) teach it nothing.
+    func markSpam(threadID: String, byUser: Bool = true) async {
+        if byUser, let sender = thread(threadID)?.sender?.address, sender.lowercased() != selectedInbox?.emailAddress.lowercased() {
+            triageMemory.recordSpam(true, sender: sender)
+            saveTriageMemory()
+        }
+        for id in members(of: threadID) { await takeOffBoard(threadID: id, to: .spam) }
+    }
+
+    /// Loads (or reloads) Archive, Spam or Trash for browsing.
+    func loadFolder(_ folder: Folder) async {
+        guard let client, let inboxID = selectedInboxID, !loadingFolders.contains(folder) else { return }
+        loadingFolders.insert(folder)
+        defer { loadingFolders.remove(folder) }
+        do {
+            let found = try await client.recentThreads(inboxID: inboxID, folders: [folder], maxPages: 2)
+            guard inboxID == selectedInboxID else { return }
+            folderThreads[folder] = found
+        } catch is CancellationError {
+        } catch {
+            errorMessage = "Couldn't load \(folder.title). \(error.localizedDescription)"
+        }
+    }
+
+    private func takeOffBoard(threadID: String, to folder: Folder) async {
+        guard let client, let inboxID = selectedInboxID, var moving = thread(threadID), moving.folder != folder else { return }
+        // Wherever it is now (the board, a folder being browsed, or just open from search), it
+        // leaves at once and shows up in the folder it's going to, if that one is loaded.
+        let boardIndex = threads.firstIndex { $0.id == threadID }
+        let before = (folderThreads, offBoard[threadID])
+        if let boardIndex { threads.remove(at: boardIndex) }
+        for key in Array(folderThreads.keys) { folderThreads[key]?.removeAll { $0.id == threadID } }
+        offBoard[threadID] = nil
+        let removed = moving
+        moving.folder = folder
+        if folderThreads[folder] != nil {
+            let at = folderThreads[folder]!.firstIndex { $0.receivedAt < moving.receivedAt } ?? folderThreads[folder]!.endIndex
+            folderThreads[folder]!.insert(moving, at: at)
+        }
         do {
             try await client.updateThread(inboxID: inboxID, threadID: threadID, folder: folder)
+            guard boardIndex != nil else { return }
             saveBoard()
         } catch {
-            threads.insert(removed, at: min(index, threads.count))
+            if let boardIndex { threads.insert(removed, at: min(boardIndex, threads.count)) }
+            (folderThreads, offBoard[threadID]) = before
             errorMessage = error.localizedDescription
         }
     }
@@ -589,9 +752,11 @@ final class AppModel {
 
         let currentLanes = lanes
         let laneIDs = Set(currentLanes.map(\.id))
+        let catchesSpam = UserDefaults.standard.object(forKey: "aiSpamFilter") as? Bool ?? true
         let engine = TriageEngine(
             lanes: currentLanes.map { TriageLane(id: $0.id, name: $0.name, description: $0.description) },
-            claudeAPIKey: Keychain.read(.anthropicAPIKey)
+            claudeAPIKey: Keychain.read(.anthropicAPIKey),
+            detectsSpam: catchesSpam
         )
         let modelProblem = engine.unavailableReason()
 
@@ -603,6 +768,7 @@ final class AppModel {
 
         var movedByLane: [String: Int] = [:]
         var leftInInbox = 0
+        var movedToSpam = 0
         var needsModel = 0
         var failures: [String] = []
 
@@ -613,8 +779,11 @@ final class AppModel {
             guard let current = self.thread(thread.id), column(of: current) == .inbox else { continue }
 
             do {
-                let decision: TriageDecision
-                if let known = knownHome(for: thread, lanes: currentLanes) {
+                var decision: TriageDecision
+                let threadSender = thread.sender?.address ?? ""
+                if catchesSpam, triageMemory.isSpammer(threadSender) {
+                    decision = .knownSpammer("You marked this sender's mail as spam before.")
+                } else if let known = knownHome(for: thread, lanes: currentLanes) {
                     decision = known
                 } else if modelProblem != nil {
                     needsModel += 1
@@ -636,11 +805,17 @@ final class AppModel {
                     )
                 }
                 guard inboxID == selectedInboxID else { break }
+                // Someone you rescued from Spam is never sent back there by a model.
+                if decision.isSpam, triageMemory.isTrusted(threadSender) { decision = decision.downgraded() }
                 decisions[thread.id] = decision
                 triageMemory.handled?.insert(thread.id)
 
-                if decision.shouldMove, let laneID = decision.laneID {
+                if decision.shouldMarkSpam {
+                    await markSpam(threadID: thread.id, byUser: false)
+                    movedToSpam += 1
+                } else if decision.shouldMove, let laneID = decision.laneID {
                     await move(threadID: thread.id, to: .lane(laneID), byUser: false)
+                    celebrate(thread.id)
                     movedByLane[decision.laneName ?? "a lane", default: 0] += 1
                 } else {
                     leftInInbox += 1
@@ -656,10 +831,19 @@ final class AppModel {
         if !movedByLane.isEmpty {
             lines.append(movedByLane.sorted { $0.key < $1.key }.map { "\($0.value) → \($0.key)" }.joined(separator: ", "))
         }
+        if movedToSpam > 0 { lines.append("\(movedToSpam) moved to Spam. Check the Spam view if something's missing.") }
         if leftInInbox > 0 { lines.append("\(leftInInbox) left in Inbox (no clear match).") }
         if needsModel > 0, let modelProblem { lines.append("\(needsModel) not read. \(modelProblem)") }
         if !failures.isEmpty { lines.append("Couldn't sort \(failures.count):\n" + failures.prefix(3).joined(separator: "\n")) }
         sortSummary = lines.isEmpty ? "Nothing to sort." : lines.joined(separator: "\n")
+    }
+
+    private func celebrate(_ threadID: String) {
+        justSorted.insert(threadID)
+        Task {
+            try? await Task.sleep(for: .seconds(1.6))
+            justSorted.remove(threadID)
+        }
     }
 
     /// Where a sender's mail goes without asking a model: the lane you've filed them into, or
@@ -743,15 +927,22 @@ final class AppModel {
         if !threads.contains(where: { $0.id == thread.id }) { offBoard[thread.id] = thread }
     }
 
-    /// Moves an archived thread back to the board. It keeps its lane label, so it returns to that lane.
+    /// Moves a thread out of Archive, Spam or Trash and back to the board. It keeps its lane
+    /// label, so it returns to that lane. Rescuing mail from Spam also marks its sender as
+    /// trusted, so the sorter never sends them there again.
     func unarchive(_ archived: ThreadSummary) async {
         guard let client, let inboxID = selectedInboxID else { return }
         do {
             try await client.updateThread(inboxID: inboxID, threadID: archived.id, folder: .inbox)
             guard inboxID == selectedInboxID else { return }
-            var thread = offBoard[archived.id] ?? archived
+            var thread = self.thread(archived.id) ?? archived
+            if thread.folder == .spam, let sender = thread.sender?.address {
+                triageMemory.recordSpam(false, sender: sender)
+            }
             thread.folder = .inbox
             offBoard[archived.id] = nil
+            for key in Array(folderThreads.keys) { folderThreads[key]?.removeAll { $0.id == archived.id } }
+            decisions[archived.id] = nil
             if !threads.contains(where: { $0.id == thread.id }) {
                 let index = threads.firstIndex { $0.receivedAt < thread.receivedAt } ?? threads.endIndex
                 threads.insert(thread, at: index)

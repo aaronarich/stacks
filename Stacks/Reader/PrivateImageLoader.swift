@@ -11,7 +11,7 @@ import ImageIO
 /// sender's server sees Cloudflare, not you. Without one, it still sees your IP address and the
 /// time you loaded the images.
 nonisolated enum PrivateImageLoader {
-    struct Outcome: Sendable, Hashable {
+    struct Outcome: Sendable, Hashable, Codable {
         var html: String
         var loaded = 0
         var trackersSkipped = 0
@@ -27,16 +27,48 @@ nonisolated enum PrivateImageLoader {
 
     nonisolated(unsafe) private static let cache: NSCache<NSString, CachedOutcome> = {
         let cache = NSCache<NSString, CachedOutcome>()
-        cache.countLimit = 40
+        cache.countLimit = 60
         return cache
     }()
 
-    /// `key` identifies the email, for reuse within this run of the app.
+    /// An email whose images were loaded earlier in this run, available without waiting.
+    static func remembered(key: String) -> Outcome? {
+        cache.object(forKey: key as NSString)?.outcome
+    }
+
+    /// `key` identifies the email. Finished loads are kept in memory and on disk (in Caches), so
+    /// an email's images are downloaded once, not every time it's opened or the app restarts.
     static func load(_ html: String, key: String) async -> Outcome {
         if let cached = cache.object(forKey: key as NSString) { return cached.outcome }
+        let file = diskFile(for: key)
+        let saved = await Task.detached(priority: .userInitiated) { () -> Outcome? in
+            guard let data = try? Data(contentsOf: file) else { return nil }
+            return try? JSONDecoder().decode(Outcome.self, from: data)
+        }.value
+        if let saved {
+            cache.setObject(CachedOutcome(saved), forKey: key as NSString)
+            return saved
+        }
+
         let outcome = await load(html)
-        if !Task.isCancelled { cache.setObject(CachedOutcome(outcome), forKey: key as NSString) }
+        guard !Task.isCancelled else { return outcome }
+        cache.setObject(CachedOutcome(outcome), forKey: key as NSString)
+        // Only complete loads are kept, so a failed image gets another try next time.
+        if outcome.failed == 0, outcome.html.utf8.count < maxSavedBytes {
+            Task.detached(priority: .utility) {
+                guard let data = try? JSONEncoder().encode(outcome) else { return }
+                try? FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try? data.write(to: file, options: .atomic)
+            }
+        }
         return outcome
+    }
+
+    private static let maxSavedBytes = 12_000_000
+
+    private static func diskFile(for key: String) -> URL {
+        let safe = String(key.map { $0.isLetter || $0.isNumber || $0 == "-" || $0 == "_" ? $0 : "_" })
+        return URL.cachesDirectory.appending(path: "Stacks/images/\(safe).json")
     }
 
     private static let maxImages = 80

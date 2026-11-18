@@ -17,25 +17,56 @@ nonisolated enum EmailDocument {
         case paper
     }
 
+    /// What the reader needs to know about an email before drawing it.
+    struct Facts: Sendable {
+        let appearance: Appearance
+        /// True if the email references remote images, stylesheets, or fonts (trackers, mostly).
+        let hasRemoteContent: Bool
+    }
+
+    private final class CachedFacts: Sendable {
+        let facts: Facts
+        init(_ facts: Facts) { self.facts = facts }
+    }
+
+    nonisolated(unsafe) private static let factsCache: NSCache<NSString, CachedFacts> = {
+        let cache = NSCache<NSString, CachedFacts>()
+        cache.countLimit = 500
+        return cache
+    }()
+
+    /// Scans the email once and remembers the answer. The reader asks on every redraw, and
+    /// scanning a long newsletter each time is what made switching emails lag. `key` is the
+    /// email's ID; always pass the email's own HTML, not a copy with images inlined.
+    static func facts(for html: String, key: String) -> Facts {
+        if let cached = factsCache.object(forKey: key as NSString) { return cached.facts }
+        let facts = Facts(appearance: appearance(of: html), hasRemoteContent: hasRemoteContent(html))
+        factsCache.setObject(CachedFacts(facts), forKey: key as NSString)
+        return facts
+    }
+
+    // NSRegularExpression, not Swift Regex: it's many times faster on documents this size.
+    private static let darkSupport = try! NSRegularExpression(pattern: #"prefers-color-scheme:\s?dark|color-scheme[^;>]*dark"#, options: .caseInsensitive)
+    private static let remoteContent = try! NSRegularExpression(
+        pattern: #"(src|background)\s*=\s*["']?\s*(https?:)?//|url\(\s*["']?\s*(https?:)?//|<link[^>]+href\s*=\s*["']?\s*(https?:)?//"#,
+        options: .caseInsensitive
+    )
+
+    private static func found(_ regex: NSRegularExpression, in html: String) -> Bool {
+        regex.firstMatch(in: html, range: NSRange(html.startIndex..., in: html)) != nil
+    }
+
     static func appearance(of html: String) -> Appearance {
-        let lower = html.lowercased()
-        if lower.contains("prefers-color-scheme: dark") || lower.contains("prefers-color-scheme:dark") {
-            return .adaptive
-        }
-        if lower.firstMatch(of: #/color-scheme[^;>]*dark/#) != nil {
-            return .adaptive
-        }
-        return .paper
+        found(darkSupport, in: html) ? .adaptive : .paper
     }
 
-    /// True if the email references remote images, stylesheets, or fonts (trackers, mostly).
     static func hasRemoteContent(_ html: String) -> Bool {
-        html.firstMatch(of: #/(?i)(src|background)\s*=\s*["']?\s*(https?:)?\/\/|url\(\s*["']?\s*(https?:)?\/\//#) != nil
-            || html.firstMatch(of: #/(?i)<link[^>]+href\s*=\s*["']?\s*(https?:)?\/\//#) != nil
+        found(remoteContent, in: html)
     }
 
-    static func render(_ html: String, allowRemoteContent: Bool, smartDark: Bool) -> String {
-        let appearance = appearance(of: html)
+    /// `appearance` comes from `facts(for:key:)`, so the (possibly image-filled) document isn't
+    /// scanned again here.
+    static func render(_ html: String, appearance: Appearance, allowRemoteContent: Bool, smartDark: Bool) -> String {
         let remote = allowRemoteContent ? " https: http:" : ""
         let csp = [
             "default-src 'none'",
@@ -89,17 +120,20 @@ nonisolated enum EmailDocument {
     /// Put our tags inside the email's <head> when it has one; otherwise before its content,
     /// keeping any <!DOCTYPE> first so the email's layout mode doesn't change.
     private static func insert(_ head: String, into html: String) -> String {
-        if let match = html.firstMatch(of: #/(?i)<head\b[^>]*>/#) {
+        // These tags are at the very top when present. Looking only there keeps an email without
+        // them (and megabytes of inlined images) from being scanned end to end three times.
+        let top = html.prefix(8192)
+        if let match = top.firstMatch(of: #/(?i)<head\b[^>]*>/#) {
             var result = html
             result.insert(contentsOf: head, at: match.range.upperBound)
             return result
         }
-        if let match = html.firstMatch(of: #/(?i)<html\b[^>]*>/#) {
+        if let match = top.firstMatch(of: #/(?i)<html\b[^>]*>/#) {
             var result = html
             result.insert(contentsOf: "<head>\(head)</head>", at: match.range.upperBound)
             return result
         }
-        if let match = html.firstMatch(of: #/(?i)^\s*<!doctype[^>]*>/#) {
+        if let match = top.firstMatch(of: #/(?i)^\s*<!doctype[^>]*>/#) {
             var result = html
             result.insert(contentsOf: head, at: match.range.upperBound)
             return result

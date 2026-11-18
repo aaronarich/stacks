@@ -215,7 +215,13 @@ struct CommandPalette: View {
                 if let status {
                     Divider()
                     HStack(spacing: 8) {
-                        if status.busy { ProgressView().controlSize(.small) }
+                        if smartStatus == .thinking {
+                            Image(systemName: "sparkles")
+                                .foregroundStyle(.tint)
+                                .symbolEffect(.variableColor.iterative, options: .repeat(.continuous))
+                        } else if status.busy {
+                            ProgressView().controlSize(.small)
+                        }
                         Text(status.text).lineLimit(2)
                         Spacer(minLength: 0)
                     }
@@ -255,6 +261,7 @@ struct CommandPalette: View {
     private func row(_ item: PaletteItem, isHighlighted: Bool) -> some View {
         HStack(spacing: 10) {
             Image(systemName: item.systemImage)
+                .symbolEffect(.bounce, value: isHighlighted && item.id == "smart-search")
                 .frame(width: 22)
                 .foregroundStyle(isHighlighted ? .primary : .secondary)
             VStack(alignment: .leading, spacing: 1) {
@@ -262,7 +269,7 @@ struct CommandPalette: View {
                     Text(item.title).lineLimit(1)
                     ForEach(item.badges, id: \.self) { badge in
                         Text(badge.title)
-                            .font(.caption2.weight(.medium))
+                            .font(.system(.caption2, design: .rounded, weight: .semibold))
                             .lineLimit(1)
                             .fixedSize()
                             .padding(.horizontal, 6)

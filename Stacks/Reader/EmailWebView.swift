@@ -1,10 +1,13 @@
 import SwiftUI
 import WebKit
 
-/// Renders email HTML with JavaScript off, a fresh non-persistent data store (no cookies),
-/// and every navigation blocked. Tapped links open in the default browser.
+/// Renders email HTML with JavaScript off, an in-memory data store (nothing is written to disk,
+/// and with all loading blocked no cookie can be set), and every navigation blocked. Tapped
+/// links open in the default browser.
 struct EmailWebView {
     let html: String
+    /// From `EmailDocument.facts`, worked out once per email.
+    let appearance: EmailDocument.Appearance
     let allowRemoteContent: Bool
     var smartDark = false
     var zoom = 1.0
@@ -15,10 +18,28 @@ struct EmailWebView {
 
     func makeCoordinator() -> Coordinator { Coordinator() }
 
-    private func makeWebView(_ coordinator: Coordinator) -> WKWebView {
+    /// One in-memory store for every email view. A new store per view made WebKit start its
+    /// helper processes from cold each time an email was opened, which was most of the wait.
+    private static let dataStore = WKWebsiteDataStore.nonPersistent()
+    private static var warmView: WKWebView?
+
+    private static func makeConfiguration() -> WKWebViewConfiguration {
         let configuration = WKWebViewConfiguration()
         configuration.defaultWebpagePreferences.allowsContentJavaScript = false
-        configuration.websiteDataStore = .nonPersistent()
+        configuration.websiteDataStore = dataStore
+        return configuration
+    }
+
+    /// Starts WebKit's processes before the first email is opened. Call once, early.
+    static func warmUp() {
+        guard warmView == nil else { return }
+        let view = WKWebView(frame: .zero, configuration: makeConfiguration())
+        view.loadHTMLString("<html><body></body></html>", baseURL: nil)
+        warmView = view
+    }
+
+    private func makeWebView(_ coordinator: Coordinator) -> WKWebView {
+        let configuration = Self.makeConfiguration()
         let webView = FittingWebView(frame: .zero, configuration: configuration)
         webView.navigationDelegate = coordinator
         webView.onWidthChange = { [weak coordinator] in coordinator?.measure() }
@@ -46,14 +67,26 @@ struct EmailWebView {
             webView.pageZoom = zoom
             coordinator.measure()
         }
-        let document = EmailDocument.render(html, allowRemoteContent: allowRemoteContent, smartDark: smartDark)
-        guard document != coordinator.loadedDocument else { return }
-        coordinator.loadedDocument = document
-        webView.loadHTMLString(document, baseURL: nil)
+        // Only build and load the document when something that affects it changed; this runs on
+        // every SwiftUI update.
+        let source = Coordinator.Source(html: html, adaptive: appearance == .adaptive, allowRemoteContent: allowRemoteContent, smartDark: smartDark)
+        guard source != coordinator.loaded else { return }
+        coordinator.loaded = source
+        webView.loadHTMLString(
+            EmailDocument.render(html, appearance: appearance, allowRemoteContent: allowRemoteContent, smartDark: smartDark),
+            baseURL: nil
+        )
     }
 
     final class Coordinator: NSObject, WKNavigationDelegate {
-        var loadedDocument: String?
+        struct Source: Equatable {
+            let html: String
+            let adaptive: Bool
+            let allowRemoteContent: Bool
+            let smartDark: Bool
+        }
+
+        var loaded: Source?
         var openURL: OpenURLAction?
         var onHeight: ((CGFloat) -> Void)?
         var zoom = 1.0

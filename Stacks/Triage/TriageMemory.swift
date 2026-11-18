@@ -20,11 +20,37 @@ nonisolated struct TriageMemory: Codable, Hashable, Sendable {
     var handled: Set<String>?
     /// Your own filing, oldest first. The AI's moves are never recorded here.
     var examples: [FilingExample] = []
+    /// Senders whose mail you marked as spam: their mail goes to Spam without asking a model.
+    /// Optional so memory saved before this existed still loads.
+    var spamSenders: Set<String>?
+    /// Senders you rescued from Spam: nothing from them is ever marked as spam automatically.
+    var trustedSenders: Set<String>?
+
+    func isSpammer(_ sender: String) -> Bool { spamSenders?.contains(sender.lowercased()) ?? false }
+    func isTrusted(_ sender: String) -> Bool { trustedSenders?.contains(sender.lowercased()) ?? false }
+
+    /// Your latest word on a sender wins.
+    mutating func recordSpam(_ isSpam: Bool, sender: String) {
+        let sender = sender.lowercased()
+        guard !sender.isEmpty else { return }
+        if isSpam {
+            spamSenders = (spamSenders ?? []).union([sender])
+            trustedSenders?.remove(sender)
+        } else {
+            trustedSenders = (trustedSenders ?? []).union([sender])
+            spamSenders?.remove(sender)
+        }
+    }
 
     /// Combines this device's memory with iCloud's: everything either one knows.
     func merged(with remote: TriageMemory) -> TriageMemory {
         var result = self
         if let theirs = remote.handled { result.handled = (handled ?? []).union(theirs) }
+        // If the two devices disagree about a sender, trusting them is the safer reading.
+        let trusted = (trustedSenders ?? []).union(remote.trustedSenders ?? [])
+        let spammers = (spamSenders ?? []).union(remote.spamSenders ?? []).subtracting(trusted)
+        result.trustedSenders = trusted.isEmpty ? nil : trusted
+        result.spamSenders = spammers.isEmpty ? nil : spammers
         let known = Set(examples)
         result.examples = Array(
             (examples + remote.examples.filter { !known.contains($0) })
