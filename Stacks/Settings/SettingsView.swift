@@ -175,6 +175,13 @@ struct SettingsView: View {
                     } else {
                         Button("Import Mail") { archive.startImport() }
                             .disabled(archiveAppleID.isEmpty || !hasAppPassword)
+                        // Forgets how far each folder got. Without it, a run that wrongly thought a
+                        // folder was done could only be undone by deleting an archive that's empty.
+                        Button("Import Everything Again") {
+                            archive.resetCheckpoints()
+                            archive.startImport()
+                        }
+                        .disabled(archiveAppleID.isEmpty || !hasAppPassword)
                     }
                     if let count = archive.messageCount, count > 0 {
                         Text("\(count) messages · \(archive.sizeOnDisk.formatted(.byteCount(style: .file))) on this device")

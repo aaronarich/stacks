@@ -637,6 +637,46 @@ final class AppModel {
         for id in members(of: threadID) { await takeOffBoard(threadID: id, to: .trash) }
     }
 
+    // MARK: Bulk actions
+
+    // Each one is the single-thread action run over a selection, so merged groups, optimistic
+    // updates, rollback and sorting memory all behave exactly as they do one card at a time.
+
+    func move(threadIDs: [String], to column: Column) async {
+        await forEach(threadIDs) { await self.move(threadID: $0, to: column) }
+    }
+
+    func setRead(_ read: Bool, threadIDs: [String]) async {
+        await forEach(threadIDs) { await self.setRead(read, threadID: $0) }
+    }
+
+    func archive(threadIDs: [String]) async {
+        await forEach(threadIDs) { await self.archive(threadID: $0) }
+    }
+
+    func trash(threadIDs: [String]) async {
+        await forEach(threadIDs) { await self.trash(threadID: $0) }
+    }
+
+    func markSpam(threadIDs: [String]) async {
+        await forEach(threadIDs) { await self.markSpam(threadID: $0) }
+    }
+
+    /// A few at a time: cards leave in a quick wave instead of one by one, and Resend's
+    /// 10 requests a second limit (the client backs off if it's hit) is never tested.
+    private func forEach(_ ids: [String], _ work: @escaping @MainActor (String) async -> Void) async {
+        await withTaskGroup(of: Void.self) { group in
+            var remaining = ids.makeIterator()
+            for _ in 0..<4 {
+                guard let id = remaining.next() else { break }
+                group.addTask { await work(id) }
+            }
+            while await group.next() != nil {
+                if let id = remaining.next() { group.addTask { await work(id) } }
+            }
+        }
+    }
+
     // MARK: Unsubscribe
 
     /// Looks up an email's List-Unsubscribe header (once) so the reader can offer the button.
@@ -768,6 +808,9 @@ final class AppModel {
 
         var movedByLane: [String: Int] = [:]
         var leftInInbox = 0
+        /// Why each message that stayed put did, and who decided, for the summary.
+        var leftNotes: [String] = []
+        var claudeErrors: [String] = []
         var movedToSpam = 0
         var needsModel = 0
         var failures: [String] = []
@@ -819,7 +862,11 @@ final class AppModel {
                     movedByLane[decision.laneName ?? "a lane", default: 0] += 1
                 } else {
                     leftInInbox += 1
+                    let subject = thread.subject?.isEmpty == false ? thread.subject! : "(no subject)"
+                    let why = decision.reason.isEmpty ? "no reason given" : decision.reason
+                    leftNotes.append("• \(subject.prefix(40)): \(why) (\(decision.source.rawValue))")
                 }
+                if let problem = decision.claudeError { claudeErrors.append(problem) }
             } catch {
                 // Not marked as handled, so the next refresh tries again.
                 failures.append("\(thread.subject ?? "A message"): \(error.localizedDescription)")
@@ -832,7 +879,12 @@ final class AppModel {
             lines.append(movedByLane.sorted { $0.key < $1.key }.map { "\($0.value) → \($0.key)" }.joined(separator: ", "))
         }
         if movedToSpam > 0 { lines.append("\(movedToSpam) moved to Spam. Check the Spam view if something's missing.") }
-        if leftInInbox > 0 { lines.append("\(leftInInbox) left in Inbox (no clear match).") }
+        if leftInInbox > 0 {
+            lines.append(([ "\(leftInInbox) left in Inbox (no clear match)." ] + leftNotes.prefix(5)).joined(separator: "\n"))
+        }
+        if let problem = claudeErrors.first {
+            lines.append("Claude couldn't check \(claudeErrors.count), so the on-device answer was used. \(problem)")
+        }
         if needsModel > 0, let modelProblem { lines.append("\(needsModel) not read. \(modelProblem)") }
         if !failures.isEmpty { lines.append("Couldn't sort \(failures.count):\n" + failures.prefix(3).joined(separator: "\n")) }
         sortSummary = lines.isEmpty ? "Nothing to sort." : lines.joined(separator: "\n")

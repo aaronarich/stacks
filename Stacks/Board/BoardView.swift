@@ -30,8 +30,8 @@ struct BoardView: View {
     private var openItem: ReaderItem? {
         if let selectedArchiveID { .archive(selectedArchiveID) } else { selectedThreadID.map(ReaderItem.thread) }
     }
-    /// Cards ticked for merging (⌘-click, or "Select to Merge").
-    @State private var mergeSelection: Set<String> = []
+    /// Cards picked for bulk actions (⌘-click, ⇧-click for a range, or "Select" in a card's menu).
+    @State private var selection: Set<String> = []
     #if os(macOS)
     @Environment(\.openWindow) private var openWindow
     @Environment(\.openSettings) private var openSettings
@@ -52,10 +52,13 @@ struct BoardView: View {
                 .toolbar(removing: model.inboxes.count > 1 ? .title : nil)
                 #endif
                 .toolbar { toolbar }
-                .onChange(of: mailbox) { closeReader() }
+                .onChange(of: mailbox) {
+                    closeReader()
+                    selection = []
+                }
                 .onChange(of: model.selectedInboxID) {
                     selectedThreadID = nil
-                    mergeSelection = []
+                    selection = []
                 }
                 .onChange(of: selectedThreadID) { _, id in
                     if id != nil { selectedArchiveID = nil }
@@ -69,7 +72,7 @@ struct BoardView: View {
                     await archive.refreshCount()
                 }
                 .mailShortcuts(
-                    isEnabled: selectedThreadID != nil && !showingPalette && laneEditor == nil,
+                    isEnabled: (selectedThreadID != nil || !selection.isEmpty) && !showingPalette && laneEditor == nil,
                     archive: archiveSelected,
                     trash: trashSelected,
                     spam: spamSelected,
@@ -77,7 +80,7 @@ struct BoardView: View {
                     previous: { step(-1) }
                 )
                 .safeAreaInset(edge: .bottom) {
-                    if !mergeSelection.isEmpty { mergeBar }
+                    softlyAppearing(selectionBar, when: !selection.isEmpty)
                 }
                 .inspector(isPresented: Binding(
                     get: { readerOpen },
@@ -115,9 +118,10 @@ struct BoardView: View {
                     commands: paletteCommands,
                     threads: model.threads.map(paletteItem(for:)),
                     searchMail: { text in
-                        // Live mail and the archive together; the archive never fails the search.
+                        // Live mail and the archive together. Neither fails the other: if Resend's
+                        // search errors, what the archive found still shows.
                         async let archived = archive.search(text)
-                        let live = try await model.searchMail(text).map(paletteItem(for:))
+                        let live = (try? await model.searchMail(text))?.map(paletteItem(for:)) ?? []
                         return live + (await archived).map(paletteItem(for:))
                     },
                     smartSearch: { description in
@@ -131,10 +135,11 @@ struct BoardView: View {
                     },
                     onDismiss: { showingPalette = false }
                 )
-                .transition(.opacity.combined(with: .scale(scale: 0.97, anchor: .top)))
+                // The palette animates its own entrance (panel and dimming move differently); it leaves by fading.
+                .transition(.asymmetric(insertion: .identity, removal: .opacity))
             }
         }
-        .animation(.snappy(duration: 0.18), value: showingPalette)
+        .animation(.smooth(duration: 0.25), value: showingPalette)
         #if os(macOS)
         .focusedSceneValue(\.showCommandPalette) { showingPalette.toggle() }
         #else
@@ -170,7 +175,11 @@ struct BoardView: View {
         .task { await model.refresh() }
         // Look for due dates and events in new mail after each refresh (and in the saved board at launch).
         .task(id: model.lastRefreshed) { await actions.scan(app: model) }
-        .onChange(of: model.threads) { Task { await actions.applyAutomatic(app: model) } }
+        .onChange(of: model.threads) {
+            // Mail that left the board some other way (a refresh, another device) can't be acted on.
+            if !selection.isEmpty { selection.formIntersection(model.threads.map(\.id)) }
+            Task { await actions.applyAutomatic(app: model) }
+        }
         .onChange(of: actions.requestedThread) { _, ref in
             guard let ref else { return }
             actions.requestedThread = nil
@@ -203,6 +212,12 @@ struct BoardView: View {
         } message: {
             Text(model.sortSummary ?? "")
         }
+        .alertDismissesWithKeys(isShowing: actions.errorMessage != nil || model.errorMessage != nil || model.sortSummary != nil) {
+            // Only one shows at a time; clear whichever is up.
+            if actions.errorMessage != nil { actions.errorMessage = nil }
+            else if model.errorMessage != nil { model.errorMessage = nil }
+            else { model.sortSummary = nil }
+        }
     }
 
     @ViewBuilder
@@ -218,7 +233,7 @@ struct BoardView: View {
     private var board: some View {
         #if os(iOS)
         if sizeClass == .compact {
-            CompactBoard(selectedThreadID: $selectedThreadID, laneEditor: $laneEditor, mergeSelection: $mergeSelection)
+            CompactBoard(selectedThreadID: $selectedThreadID, laneEditor: $laneEditor, selection: $selection)
         } else {
             columns
         }
@@ -231,7 +246,8 @@ struct BoardView: View {
         ScrollView(.horizontal) {
             HStack(alignment: .top, spacing: 14) {
                 ForEach(model.columns) { column in
-                    LaneColumn(column: column, selectedThreadID: $selectedThreadID, laneEditor: $laneEditor, mergeSelection: $mergeSelection)
+                    LaneColumn(column: column, selectedThreadID: $selectedThreadID, laneEditor: $laneEditor, selection: $selection)
+                        .reportsLaneFrame(column)
                 }
                 Button {
                     laneEditor = .create
@@ -242,43 +258,81 @@ struct BoardView: View {
                 .buttonStyle(.bordered)
             }
             .padding(16)
+            .coordinateSpace(.named("board"))
         }
+        // A glow on the edge where lanes with unread mail are scrolled out of view.
+        .unreadEdgeGlow(unread: unreadColumns)
         .background(Color.columnBackground.opacity(0.4))
         // Clicking empty board space closes the open email. Cards and buttons handle their own clicks.
         .contentShape(Rectangle())
         .onTapGesture { closeReader() }
         .background {
             // Esc closes the open email (the palette handles Esc itself while it's up).
-            // It cancels a merge selection first, if there is one.
+            // It clears picked cards first, if there are any.
             Button("Close Email") {
-                if mergeSelection.isEmpty { closeReader() } else { mergeSelection = [] }
+                if selection.isEmpty { closeReader() } else { selection = [] }
             }
             .keyboardShortcut(.cancelAction)
-            .disabled((selectedThreadID == nil && selectedArchiveID == nil && mergeSelection.isEmpty) || showingPalette)
+            .disabled((selectedThreadID == nil && selectedArchiveID == nil && selection.isEmpty) || showingPalette)
             .hidden()
         }
         .refreshable { await model.refresh() }
     }
 
-    /// Shown while cards are ticked for merging.
-    private var mergeBar: some View {
+    /// Slides a bar up from the bottom edge and fades it, rather than popping it in.
+    private func softlyAppearing(_ bar: some View, when shown: Bool) -> some View {
+        ZStack {
+            if shown { bar.transition(.move(edge: .bottom).combined(with: .opacity)) }
+        }
+        .animation(.smooth(duration: 0.3), value: shown)
+    }
+
+    /// Lanes holding mail you haven't read.
+    private var unreadColumns: Set<Column> {
+        Set(model.columns.filter { column in model.threads(in: column).contains { !$0.read } })
+    }
+
+    /// Shown while cards are picked. Labels collapse to icons when the window is too narrow for them.
+    private var selectionBar: some View {
         HStack(spacing: 12) {
-            Image(systemName: "arrow.triangle.merge")
-            Text(mergeSelection.count == 1 ? "1 thread selected. Pick another to merge with it." : "\(mergeSelection.count) threads selected")
-            Spacer()
-            Button("Cancel") { mergeSelection = [] }
-            Button("Merge") {
-                let ids = Array(mergeSelection)
-                mergeSelection = []
-                Task { await model.merge(threadIDs: ids) }
+            Text("\(selection.count) selected")
+                .font(.system(.callout, design: .rounded, weight: .semibold))
+                .monospacedDigit()
+                .contentTransition(.numericText(value: Double(selection.count)))
+                .animation(.snappy, value: selection.count)
+                .fixedSize()
+            Spacer(minLength: 8)
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 8) { SelectionActions(selection: $selection, onRemove: closeReaderIfOpen) }
+                    .labelStyle(.titleAndIcon)
+                HStack(spacing: 8) { SelectionActions(selection: $selection, onRemove: closeReaderIfOpen) }
+                    .labelStyle(.iconOnly)
             }
-            .buttonStyle(.borderedProminent)
-            .disabled(mergeSelection.count < 2)
+            .buttonStyle(.bordered)
+            .menuStyle(.button)
+            Button("Cancel") { selection = [] }
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 10)
         .background(.bar)
         .overlay(alignment: .top) { Divider() }
+    }
+
+    /// The reader closes when the open email is one of the cards leaving the board.
+    private func closeReaderIfOpen(among ids: [String]) {
+        guard let open = selectedThreadID, ids.contains(where: { model.members(of: $0).contains(open) }) else { return }
+        selectedThreadID = nil
+    }
+
+    /// With cards picked, E, ! and Delete act on them rather than on the open email. Returns
+    /// whether it did.
+    private func actOnSelection(_ work: @escaping ([String]) async -> Void) -> Bool {
+        guard !selection.isEmpty else { return false }
+        let ids = Array(selection)
+        selection = []
+        closeReaderIfOpen(among: ids)
+        Task { await work(ids) }
+        return true
     }
 
     // MARK: Command palette
@@ -376,6 +430,7 @@ struct BoardView: View {
 
     /// E. Already-archived mail stays put.
     private func archiveSelected() {
+        if actOnSelection({ await model.archive(threadIDs: $0) }) { return }
         guard let thread = selectedThreadID.flatMap(model.thread), thread.folder != .archive else { return }
         selectedThreadID = neighbor(of: thread)
         Task { await model.archive(threadID: thread.id) }
@@ -383,6 +438,7 @@ struct BoardView: View {
 
     /// !. Marks the open email as spam and remembers the sender.
     private func spamSelected() {
+        if actOnSelection({ await model.markSpam(threadIDs: $0) }) { return }
         guard let thread = selectedThreadID.flatMap(model.thread), thread.folder != .spam else { return }
         selectedThreadID = neighbor(of: thread)
         Task { await model.markSpam(threadID: thread.id) }
@@ -427,6 +483,7 @@ struct BoardView: View {
 
     /// Delete.
     private func trashSelected() {
+        if actOnSelection({ await model.trash(threadIDs: $0) }) { return }
         guard let id = selectedThreadID else { return }
         selectedThreadID = model.thread(id).flatMap(neighbor)
         Task { await model.trash(threadID: id) }
@@ -508,16 +565,17 @@ struct BoardView: View {
         if let progress = model.sortProgress {
             ToolbarItem(placement: .primaryAction) {
                 HStack(spacing: 8) {
-                    // The wand keeps waving for as long as the sorter is reading.
                     Image(systemName: "wand.and.sparkles")
                         .foregroundStyle(.tint)
-                        .symbolEffect(.variableColor.iterative.reversing, options: .repeat(.continuous))
                     Text("Sorting \(min(progress.done + 1, progress.total)) of \(progress.total)…")
                         .font(.system(.callout, design: .rounded, weight: .medium))
                         .monospacedDigit()
                         .contentTransition(.numericText(value: Double(progress.done)))
                         .animation(.snappy, value: progress.done)
                         .fixedSize()
+                        // Light passes through the words for as long as the sorter is reading.
+                        // The pill sits in the toolbar's own capsule, so it gets no border.
+                        .shimmers()
                     ProgressView(value: Double(progress.done), total: Double(progress.total))
                         .progressViewStyle(.circular)
                         .controlSize(.small)
@@ -572,7 +630,7 @@ struct CompactBoard: View {
     @Environment(AppModel.self) private var model
     @Binding var selectedThreadID: String?
     @Binding var laneEditor: LaneEditor.Mode?
-    @Binding var mergeSelection: Set<String>
+    @Binding var selection: Set<String>
     @State private var current: Column = .inbox
 
     var body: some View {
@@ -627,16 +685,16 @@ struct CompactBoard: View {
 
     private func list(for column: Column) -> some View {
         List(model.threads(in: column)) { thread in
-            ThreadCard(thread: thread, isSelected: thread.id == selectedThreadID, decision: model.decisions[thread.id], isMarked: mergeSelection.contains(thread.id))
+            ThreadCard(thread: thread, isSelected: thread.id == selectedThreadID, decision: model.decisions[thread.id], isMarked: selection.contains(thread.id))
                 .contentShape(Rectangle())
                 .onTapGesture {
-                    if mergeSelection.isEmpty {
+                    if selection.isEmpty {
                         selectedThreadID = thread.id
                     } else {
-                        mergeSelection.formSymmetricDifference([thread.id])
+                        selection.formSymmetricDifference([thread.id])
                     }
                 }
-                .contextMenu { ThreadMenu(thread: thread, mergeSelection: $mergeSelection) { selectedThreadID = $0 } }
+                .contextMenu { ThreadMenu(thread: thread, selection: $selection) { selectedThreadID = $0 } }
                 .swipeActions(edge: .trailing) {
                     Button("Archive", systemImage: "archivebox") {
                         Task { await model.archive(threadID: thread.id) }
@@ -663,6 +721,7 @@ struct CompactBoard: View {
                             Image(systemName: "sparkles")
                                 .foregroundStyle(.yellow)
                                 .symbolEffect(.bounce, options: .nonRepeating)
+                                .breathingGlow(.yellow)
                         }
                     }
                 } else {

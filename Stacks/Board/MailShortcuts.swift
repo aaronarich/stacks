@@ -122,3 +122,45 @@ private struct KeyMonitor: NSViewRepresentable {
     }
 }
 #endif
+
+extension View {
+    /// Return, Enter or Escape dismisses a one-button alert. On the Mac a lone "OK" doesn't
+    /// reliably answer to both keys, so while the alert is up they're caught here.
+    func alertDismissesWithKeys(isShowing: Bool, dismiss: @escaping () -> Void) -> some View {
+        modifier(AlertKeys(isShowing: isShowing, dismiss: dismiss))
+    }
+}
+
+private struct AlertKeys: ViewModifier {
+    let isShowing: Bool
+    let dismiss: () -> Void
+    #if os(macOS)
+    @State private var monitor: Any?
+    #endif
+
+    func body(content: Content) -> some View {
+        #if os(macOS)
+        content
+            .onChange(of: isShowing, initial: true) { _, showing in
+                stopWatching()
+                guard showing else { return }
+                monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
+                    // Return, keypad Enter, Escape.
+                    guard [36, 76, 53].contains(event.keyCode) else { return event }
+                    dismiss()
+                    return nil
+                }
+            }
+            .onDisappear(perform: stopWatching)
+        #else
+        content
+        #endif
+    }
+
+    #if os(macOS)
+    private func stopWatching() {
+        if let monitor { NSEvent.removeMonitor(monitor) }
+        monitor = nil
+    }
+    #endif
+}

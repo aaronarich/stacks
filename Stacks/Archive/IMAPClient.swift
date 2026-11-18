@@ -110,14 +110,20 @@ actor IMAPClient {
     }
 
     /// Message numbers (UIDs) in the open folder above `after`, skipping messages over `maxBytes`.
-    func uids(after: UInt32, maxBytes: Int) async throws -> [UInt32] {
-        let lines = try await command("UID SEARCH UID \(after + 1):* SMALLER \(maxBytes)")
-        return lines
-            .filter { $0.text.hasPrefix("* SEARCH") }
-            .flatMap { $0.text.dropFirst(8).split(separator: " ").compactMap { UInt32($0) } }
+    /// `sample` is the start of the server's reply, for reporting when nothing could be read from it.
+    ///
+    /// This lists with FETCH rather than SEARCH: iCloud answered a combined
+    /// `UID SEARCH UID n:* SMALLER x` with no matches for folders holding thousands of messages.
+    func uids(after: UInt32, maxBytes: Int) async throws -> (uids: [UInt32], sample: String) {
+        let lines = try await command("UID FETCH \(after + 1):* (UID RFC822.SIZE)")
+        var found: [UInt32] = []
+        for line in lines where line.text.contains("FETCH") {
+            guard let uid = line.text.firstMatch(of: #/\bUID (\d+)/#).flatMap({ UInt32($0.output.1) }) else { continue }
+            let size = line.text.firstMatch(of: #/RFC822\.SIZE (\d+)/#).flatMap { Int($0.output.1) } ?? 0
             // "n:*" always includes the newest message, even when it's not above `after`.
-            .filter { $0 > after }
-            .sorted()
+            if uid > after, size <= maxBytes { found.append(uid) }
+        }
+        return (found.sorted(), String((lines.first?.text ?? "(no reply lines)").prefix(100)))
     }
 
     /// One whole message, without marking it read. `nil` if it has gone since it was listed.

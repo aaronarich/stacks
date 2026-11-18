@@ -8,6 +8,9 @@ nonisolated struct ImportProgress: Sendable, Equatable {
     /// Messages that couldn't be read or stored and were left out.
     var skipped = 0
     var attachmentsSkipped = 0
+    /// One line per folder that has mail: how many messages iCloud reports, how many were new.
+    /// Shown when the import ends, so "nothing new" can be told apart from "nothing found".
+    var folders: [String] = []
 }
 
 /// How far a folder has been imported, so the next run only fetches what's new.
@@ -49,12 +52,19 @@ nonisolated enum ArchiveImporter {
                 try Task.checkCancellation()
                 status.mailbox = mailbox.name
                 await progress(status)
-                let (validity, _) = try await imap.examine(mailbox.name)
+                let (validity, onServer) = try await imap.examine(mailbox.name)
                 let saved = checkpoints[mailbox.name]
                 let after = saved?.uidValidity == validity ? saved!.lastUID : 0
-                let uids = try await imap.uids(after: after, maxBytes: maxMessageBytes)
+                let (uids, sample) = try await imap.uids(after: after, maxBytes: maxMessageBytes)
                 if !uids.isEmpty { plan.append((mailbox, validity, uids)) }
                 status.total += uids.count
+                if onServer > 0 {
+                    var line = "\(mailbox.name): \(onServer) on iCloud, \(uids.count) new"
+                    if after > 0 { line += " (already imported up to message \(after))" }
+                    // A folder with mail that lists nothing from the start means the reply wasn't understood.
+                    if uids.isEmpty, after == 0 { line += ". Server replied: \(sample)" }
+                    status.folders.append(line)
+                }
             }
 
             for (mailbox, validity, uids) in plan {
@@ -65,6 +75,9 @@ nonisolated enum ArchiveImporter {
                 var batch: [ArchiveImportItem] = []
                 var batchSize = 0
                 func flush(through uid: UInt32) async throws {
+                    // A batch where every message was skipped stored nothing, so it must not
+                    // mark the folder as done: the next import would never try those again.
+                    guard !batch.isEmpty else { return }
                     try await archive.add(batch)
                     batch = []
                     batchSize = 0

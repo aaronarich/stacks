@@ -13,7 +13,6 @@ struct ThreadDetailView: View {
     #endif
 
     @State private var emails: [ThreadEmail] = []
-    @State private var expandedID: String?
     @State private var isLoading = true
     @State private var loadError: String?
     @State private var addingNote = false
@@ -193,42 +192,25 @@ struct ThreadDetailView: View {
 
     @ViewBuilder
     private var messages: some View {
-        let earlier = emails.filter { $0.id != expandedID }
-        let expanded = emails.first { $0.id == expandedID }
+        let merged = model.mergeCount(for: threadID) > 1
         // Merged threads (or a thread whose subject changed) need each email's subject shown.
-        let showSubjects = model.mergeCount(for: threadID) > 1 || Set(emails.map { Self.baseSubject($0.subject) }).count > 1
+        let showSubjects = merged || Set(emails.map { Self.baseSubject($0.subject) }).count > 1
 
-        if model.mergeCount(for: threadID) > 1, emails.count > 1 {
-            // A merged conversation: every email in full, newest first, in one scrolling list.
+        if emails.count > 1 {
+            // A conversation: every email in full, newest first, in one scrolling list. Nothing
+            // is folded away behind a row you have to click.
             ScrollView {
                 VStack(spacing: 0) {
                     ForEach(emails.reversed()) { email in
-                        MessageView(email: email, stacked: true, showSubject: true)
+                        MessageView(email: email, stacked: true, showSubject: showSubjects)
                         Divider()
                     }
                 }
             }
-        } else if !earlier.isEmpty {
-            ScrollView {
-                VStack(spacing: 0) {
-                    ForEach(earlier) { email in
-                        Button {
-                            expandedID = email.id
-                        } label: {
-                            CollapsedMessageRow(email: email, showSubject: showSubjects)
-                        }
-                        .buttonStyle(.plain)
-                        Divider()
-                    }
-                }
-            }
-            .frame(maxHeight: min(CGFloat(earlier.count) * 64, 200))
-        }
-
-        if let expanded, !(model.mergeCount(for: threadID) > 1 && emails.count > 1) {
+        } else if let email = emails.first {
             // No `.id`: the same web view is reused from one email to the next, which is far
             // quicker than building a new one. `MessageView` keys its own state by email.
-            MessageView(email: expanded, showSubject: showSubjects)
+            MessageView(email: email, showSubject: showSubjects)
         }
     }
 
@@ -246,7 +228,6 @@ struct ThreadDetailView: View {
         // email appears at once with no spinner.
         if let ready = model.readyEmails(in: threadID, inboxID: inboxID) {
             emails = ready
-            expandedID = ready.last?.id
             isLoading = false
             await model.setRead(true, threadID: threadID)
             return
@@ -254,7 +235,6 @@ struct ThreadDetailView: View {
         isLoading = true
         do {
             emails = try await model.emails(in: threadID, inboxID: inboxID)
-            expandedID = emails.last?.id
             isLoading = false
             await model.setRead(true, threadID: threadID)
         } catch is CancellationError {
@@ -288,33 +268,6 @@ private struct LaneLabelStyle: LabelStyle {
             Circle().fill(color).frame(width: 8, height: 8)
             configuration.title
         }
-    }
-}
-
-private struct CollapsedMessageRow: View {
-    let email: ThreadEmail
-    var showSubject = false
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 2) {
-            if showSubject {
-                Text(email.subject?.isEmpty == false ? email.subject! : "(no subject)")
-                    .font(.system(.subheadline, weight: .semibold))
-                    .lineLimit(1)
-            }
-            HStack {
-                Text(email.sender.displayName).font(.system(.subheadline, design: .rounded, weight: .semibold))
-                Spacer()
-                Text(email.receivedAt.mailboxStyle).font(.caption).foregroundStyle(.secondary)
-            }
-            Text(email.snippet)
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
-        }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 10)
-        .contentShape(Rectangle())
     }
 }
 

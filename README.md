@@ -72,8 +72,17 @@ wrangler deploy
 openssl rand -hex 32 | tee /dev/tty | wrangler secret put PROXY_TOKEN   # prints the token; paste it into Settings
 ```
 
-**Merged threads.** Resend has no merge, so it lives in Stacks (`Annotations`). ⌘-click cards (or
-right-click → *Select to Merge*), then *Merge*. The group shows as one card and one conversation,
+**Selecting several cards.** ⌘-click picks cards without opening them; ⇧-click picks everything from
+the last-clicked card (or the open email) to the one you click, within a lane. On iPhone and iPad,
+right-click or long-press → *Select*. While anything is picked, plain clicks keep picking, and a bar
+at the bottom offers *Move to*, *Mark as Read/Unread*, *Archive*, *Mark as Spam*, *Move to Trash*, and
+*Merge*. Right-clicking a picked card shows the same actions, dragging one drags them all into a
+lane, and E, ! and Delete act on the picked cards. Esc clears the selection. Bulk actions are the
+single-card actions run a few at a time (`AppModel` "Bulk actions"), so merged groups, rollback on
+failure, and sorting memory work the same.
+
+**Merged threads.** Resend has no merge, so it lives in Stacks (`Annotations`). Pick the cards (above),
+then *Merge*. The group shows as one card and one conversation,
 with every thread's emails in date order; moving, archiving, and read state apply to all of them.
 Merging pulls the threads into the most recent one's lane. In Resend they stay separate threads.
 *Unmerge* is in the card menu, the reader, and ⌘K.

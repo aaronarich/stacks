@@ -33,9 +33,13 @@ the owner running it in Xcode; say plainly when something is compiled but not ru
 - **Sans-serif only** (the owner tried a serif and rejected it). Mail text is plain San
   Francisco; rounded (`design: .rounded`) is for what Stacks says about it: lane names, counts,
   chips. Board text goes through `Font.scaled(_:_:weight:design:)`.
-- **Motion answers an action** (a card filed, a lane targeted, the palette opening). The one
-  flourish is `SparkleBurst` on cards the sorter just filed (`AppModel.justSorted`). Decorative
-  motion must respect Reduce Motion.
+- **Motion answers an action** (a card filed, a lane targeted, the palette opening) and is soft:
+  glows and blurs rather than hard outlines and snaps (the owner asked for this). The shared
+  pieces are in `Support/Glow.swift` (`softGlow`, `auroraBorder`, `shimmers`, `breathingGlow`) and
+  `Board/UnreadEdgeGlow.swift`; use them rather than inventing new effects. Continuous motion
+  only runs while something is happening (sorting, a search out, unread mail off-screen), plus
+  the empty Inbox's quiet breath. `SparkleBurst` plays on cards the sorter just filed
+  (`AppModel.justSorted`). All of it must respect Reduce Motion.
 - Optimistic updates: change local state, call Resend, roll back and set `errorMessage` on failure.
 
 ## Things that are easy to get wrong
