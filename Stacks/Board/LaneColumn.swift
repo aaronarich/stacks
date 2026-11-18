@@ -160,6 +160,9 @@ struct ThreadMenu: View {
                 Task { await model.archive(threadID: thread.id) }
             }
         }
+        Button("Move to Trash", systemImage: "trash") {
+            Task { await model.trash(threadID: thread.id) }
+        }
 
         Button("Add Note…", systemImage: "note.text.badge.plus") {
             model.noteRequest = thread.id

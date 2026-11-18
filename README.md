@@ -20,6 +20,7 @@ Requires macOS 27 / iOS 27 (Foundation Models' server-model API and Claude for F
 | `Board/` | Board columns (Mac/iPad), one-lane-at-a-time pager (iPhone), cards, lane editor, ⌘K palette |
 | `Triage/` | `TriageEngine` (on-device model, then Claude) and `TriageMemory` (what you've filed where) |
 | `Annotations/` | Merged threads and notes: the model, on-device storage, attachment files |
+| `Archive/` | iCloud Mail archive: IMAP reader, MIME parser, importer, local SQLite store, reader view |
 | `Reader/` | Thread view (inspector or its own window on the Mac), the locked-down `EmailWebView`, image loading, `PrivacyProxy` client |
 | `Proxy/` | The Cloudflare Worker behind the privacy proxy (not part of the app build) |
 
@@ -83,6 +84,16 @@ through iCloud key-value storage; attachment files go in the app's iCloud Drive 
 there is one, otherwise they stay on the device (`NoteFiles`). Both need the iCloud entitlements
 described below. Disconnecting Resend does not delete notes.
 
+**iCloud Mail archive.** Old iCloud mail, copied onto the device so Stacks can search it
+(`Archive/`). *Settings → iCloud Mail Archive* takes an iCloud address and an app-specific
+password; **Import Mail** then reads every folder over IMAP (read-only: `EXAMINE` and `BODY.PEEK`,
+skipping Junk, Trash and Drafts), parses each message (`MIMEParser`), and stores it in a local
+SQLite database with a full-text index, attachments as files beside it (`ArchiveStore`, in
+Application Support). ⌘K searches the archive alongside live mail; results carry an "iCloud" chip
+and open in the normal reader. The archive is read-only (no lanes, sorting, or read state) and
+stays on the device that imported it. Imports resume per folder and skip messages already stored,
+so stopping and re-running is safe.
+
 **Search (⌘K).** Three layers, each adding to the list: board threads matched instantly by subject
 and sender; Resend's full-text search over Inbox and Archive (every word typed must be in the
 email); and AI search, where a model (`SearchPlanner`) turns a description into a few keyword
@@ -91,7 +102,11 @@ words as typed match nothing. Archived results show their lane and an "Archived"
 *Move to Inbox* on the row, in the reader, and in the thread menu.
 
 **Shortcuts.** ⌘K command palette (search mail, move/archive the open thread, switch inbox…),
-⇧⌘O open the current email in its own window (Mac), ⇧⌘S Sort Inbox, ⌘R refresh.
+⇧⌘O open the current email in its own window (Mac), ⇧⌘S Sort Inbox, ⌘R refresh. Gmail-style
+single keys act on the open email: **E** archives, **Delete** moves it to Resend's trash (deleted for
+good after 30 days), **J/→** and **K/←** open the next and previous email in the same lane. On
+iPhone, swipe left or right on an open email to do the same. The keys are ignored while a text
+field has focus (`Board/MailShortcuts.swift`).
 
 **iCloud.** Lane descriptions, lane order, the filing memory, merges, and notes sync between your devices through
 iCloud key-value storage (`CloudStore`). **Not switched on yet:** it needs a paid developer team. Once the

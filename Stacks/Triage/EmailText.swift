@@ -4,10 +4,14 @@ import Foundation
 /// with styles, scripts, and tags stripped.
 nonisolated enum EmailText {
     static func plain(_ email: ThreadEmail) -> String {
-        if let text = email.text, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        plain(text: email.text, html: email.html)
+    }
+
+    static func plain(text: String?, html: String?) -> String {
+        if let text, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             return tidy(text)
         }
-        guard let html = email.html else { return "" }
+        guard let html else { return "" }
 
         var text = html
             .replacing(#/(?is)<(style|script|head|title)\b.*?</\1\s*>/#, with: " ")

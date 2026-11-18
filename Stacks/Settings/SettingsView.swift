@@ -2,6 +2,12 @@ import SwiftUI
 
 struct SettingsView: View {
     @Environment(AppModel.self) private var model
+    @Environment(ArchiveModel.self) private var archive
+    @AppStorage(ArchiveModel.appleIDKey) private var archiveAppleID = ""
+    @AppStorage(ArchiveModel.includeAttachmentsKey) private var archiveAttachments = true
+    @State private var appPassword = ""
+    @State private var hasAppPassword = Keychain.read(.icloudAppPassword) != nil
+    @State private var confirmingArchiveDelete = false
     @AppStorage("refreshInterval") private var interval: RefreshInterval = .fifteenMinutes
     @AppStorage("boardTextScale") private var boardTextScale = 1.0
     @AppStorage("readerTextScale") private var readerTextScale = 1.0
@@ -136,6 +142,79 @@ struct SettingsView: View {
             } footer: {
                 Text("Stacks downloads images itself, with no cookies, and skips tracking pixels. With a privacy proxy (your own Cloudflare Worker, in the project's Proxy folder), images are fetched by the proxy and tracking links are unwrapped by it, so senders don't see your IP address. Without one, senders can see your IP address when images load.")
             }
+
+            Section {
+                TextField("iCloud Mail address", text: $archiveAppleID, prompt: Text("you@icloud.com"))
+                    .autocorrectionDisabled()
+                    #if os(iOS)
+                    .textInputAutocapitalization(.never)
+                    .keyboardType(.emailAddress)
+                    #endif
+                SecureField(hasAppPassword ? "Password saved. Enter a new one to replace it" : "App-specific password", text: $appPassword)
+                HStack {
+                    Button("Save password") {
+                        Keychain.save(appPassword.trimmingCharacters(in: .whitespacesAndNewlines), for: .icloudAppPassword)
+                        appPassword = ""
+                        hasAppPassword = true
+                    }
+                    .disabled(appPassword.isEmpty)
+                    if hasAppPassword {
+                        Button("Remove", role: .destructive) {
+                            Keychain.delete(.icloudAppPassword)
+                            hasAppPassword = false
+                        }
+                    }
+                }
+                Toggle("Include attachments", isOn: $archiveAttachments)
+
+                HStack {
+                    if archive.isImporting {
+                        Button("Stop") { archive.stopImport() }
+                    } else {
+                        Button("Import Mail") { archive.startImport() }
+                            .disabled(archiveAppleID.isEmpty || !hasAppPassword)
+                    }
+                    if let count = archive.messageCount, count > 0 {
+                        Text("\(count) messages · \(archive.sizeOnDisk.formatted(.byteCount(style: .file))) on this device")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Button("Delete Archive…", role: .destructive) { confirmingArchiveDelete = true }
+                            .disabled(archive.isImporting)
+                    }
+                }
+                .confirmationDialog("Delete the mail archive from this device?", isPresented: $confirmingArchiveDelete) {
+                    Button("Delete Archive", role: .destructive) {
+                        Task { await archive.deleteArchive() }
+                    }
+                } message: {
+                    Text("Your iCloud mailbox isn't affected. You can import it again later.")
+                }
+                switch archive.importState {
+                case .idle:
+                    EmptyView()
+                case .running(let progress):
+                    VStack(alignment: .leading, spacing: 4) {
+                        if progress.total > 0 {
+                            ProgressView(value: Double(progress.done), total: Double(progress.total))
+                            Text("\(progress.done) of \(progress.total) · \(progress.mailbox)")
+                        } else {
+                            Text("Counting messages… \(progress.mailbox)")
+                        }
+                    }
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                case .finished(let summary):
+                    Text(summary).font(.caption).foregroundStyle(.secondary)
+                case .failed(let message):
+                    Text(message).font(.caption).foregroundStyle(.red)
+                }
+            } header: {
+                Text("iCloud Mail Archive")
+            } footer: {
+                Text("Copies your iCloud mail onto this device so ⌘K can search it and Stacks can open it. The copy stays on this device; your iCloud mailbox is only read, never changed. Create the password at account.apple.com → Sign-In and Security → App-Specific Passwords. A large mailbox takes a while; keep Stacks open, and if it stops, Import Mail carries on where it left off.")
+            }
+            .task { await archive.refreshCount() }
 
             Section {
                 Picker("Appearance", selection: $appearance) {

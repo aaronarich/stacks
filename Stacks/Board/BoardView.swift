@@ -11,6 +11,9 @@ struct BoardView: View {
     @State private var laneEditor: LaneEditor.Mode?
     @State private var showingSettings = false
     @State private var showingPalette = false
+    @Environment(ArchiveModel.self) private var archive
+    /// An archived (iCloud) message open in the reader, instead of a thread.
+    @State private var selectedArchiveID: String?
     /// Cards ticked for merging (⌘-click, or "Select to Merge").
     @State private var mergeSelection: Set<String> = []
     #if os(macOS)
@@ -37,17 +40,42 @@ struct BoardView: View {
                     selectedThreadID = nil
                     mergeSelection = []
                 }
+                .onChange(of: selectedThreadID) { _, id in
+                    if id != nil { selectedArchiveID = nil }
+                }
+                .task { await archive.refreshCount() }
+                .mailShortcuts(
+                    isEnabled: selectedThreadID != nil && !showingPalette && laneEditor == nil,
+                    archive: archiveSelected,
+                    trash: trashSelected,
+                    next: { step(1) },
+                    previous: { step(-1) }
+                )
                 .safeAreaInset(edge: .bottom) {
                     if !mergeSelection.isEmpty { mergeBar }
                 }
                 .inspector(isPresented: Binding(
-                    get: { selectedThreadID != nil },
-                    set: { if !$0 { selectedThreadID = nil } }
+                    get: { selectedThreadID != nil || selectedArchiveID != nil },
+                    set: { if !$0 { closeReader() } }
                 )) {
-                    if let selectedThreadID {
+                    if let selectedArchiveID {
+                        ArchiveMessageView(id: selectedArchiveID) { closeReader() }
+                            .inspectorColumnWidth(min: 800, ideal: 860, max: 1400)
+                    } else if let selectedThreadID {
                         ThreadDetailView(threadID: selectedThreadID) {
                             self.selectedThreadID = nil
                         }
+                        #if os(iOS)
+                        // Swipe left for the next email in the stack, right for the previous one,
+                        // like turning pages. Mostly-vertical drags are scrolling and are ignored.
+                        .simultaneousGesture(
+                            DragGesture(minimumDistance: 30).onEnded { drag in
+                                let dx = drag.translation.width, dy = drag.translation.height
+                                guard abs(dx) > 80, abs(dx) > abs(dy) * 2 else { return }
+                                step(dx < 0 ? 1 : -1)
+                            }
+                        )
+                        #endif
                         .inspectorColumnWidth(min: 800, ideal: 860, max: 1400)
                     }
                 }
@@ -57,10 +85,20 @@ struct BoardView: View {
                 CommandPalette(
                     commands: paletteCommands,
                     threads: model.threads.map(paletteItem(for:)),
-                    searchMail: { text in try await model.searchMail(text).map(paletteItem(for:)) },
+                    searchMail: { text in
+                        // Live mail and the archive together; the archive never fails the search.
+                        async let archived = archive.search(text)
+                        let live = try await model.searchMail(text).map(paletteItem(for:))
+                        return live + (await archived).map(paletteItem(for:))
+                    },
                     smartSearch: { description in
                         let result = try await model.smartSearch(description)
-                        return (result.threads.map(paletteItem(for:)), result.note)
+                        var archived: [ArchiveHit] = []
+                        for keywords in result.plan.keywordSets {
+                            let found = await archive.search(keywords, sender: result.plan.sender, startDate: result.plan.startDate, endDate: result.plan.endDate)
+                            archived += found.filter { hit in !archived.contains { $0.id == hit.id } }
+                        }
+                        return (result.threads.map(paletteItem(for:)) + archived.map(paletteItem(for:)), result.note)
                     },
                     onDismiss: { showingPalette = false }
                 )
@@ -161,15 +199,15 @@ struct BoardView: View {
         .background(Color.columnBackground.opacity(0.4))
         // Clicking empty board space closes the open email. Cards and buttons handle their own clicks.
         .contentShape(Rectangle())
-        .onTapGesture { selectedThreadID = nil }
+        .onTapGesture { closeReader() }
         .background {
             // Esc closes the open email (the palette handles Esc itself while it's up).
             // It cancels a merge selection first, if there is one.
             Button("Close Email") {
-                if mergeSelection.isEmpty { selectedThreadID = nil } else { mergeSelection = [] }
+                if mergeSelection.isEmpty { closeReader() } else { mergeSelection = [] }
             }
             .keyboardShortcut(.cancelAction)
-            .disabled((selectedThreadID == nil && mergeSelection.isEmpty) || showingPalette)
+            .disabled((selectedThreadID == nil && selectedArchiveID == nil && mergeSelection.isEmpty) || showingPalette)
             .hidden()
         }
         .refreshable { await model.refresh() }
@@ -216,11 +254,13 @@ struct BoardView: View {
                     Task { await model.unarchive(thread) }
                 })
             } else {
-                items.append(PaletteItem(id: "archive", title: "Archive", subtitle: subject, systemImage: "archivebox", keywords: "done remove") {
-                    selectedThreadID = nil
-                    Task { await model.archive(threadID: thread.id) }
+                items.append(PaletteItem(id: "archive", title: "Archive", subtitle: subject, systemImage: "archivebox", keywords: "done remove e") {
+                    archiveSelected()
                 })
             }
+            items.append(PaletteItem(id: "trash", title: "Move to Trash", subtitle: subject, systemImage: "trash", keywords: "delete remove bin") {
+                trashSelected()
+            })
             items.append(PaletteItem(id: "read", title: thread.read ? "Mark as Unread" : "Mark as Read", subtitle: subject, systemImage: thread.read ? "envelope.badge" : "envelope.open") {
                 Task { await model.setRead(!thread.read, threadID: thread.id) }
             })
@@ -272,6 +312,55 @@ struct BoardView: View {
             #endif
         })
         return items
+    }
+
+    /// E. Already-archived mail stays put.
+    private func archiveSelected() {
+        guard let thread = selectedThreadID.flatMap(model.thread), thread.folder != .archive else { return }
+        selectedThreadID = nil
+        Task { await model.archive(threadID: thread.id) }
+    }
+
+    /// J/K, →/←, or a swipe: opens the card after (or before) the open one in the same lane.
+    /// Stops at either end rather than wrapping. Mail opened from search that isn't on the board
+    /// has no stack, so it doesn't move.
+    private func step(_ offset: Int) {
+        guard let thread = selectedThreadID.flatMap(model.thread) else { return }
+        let stack = model.threads(in: model.column(of: thread))
+        // A merged group shows as one card, which may be a different member than the one open.
+        let group = model.members(of: thread.id)
+        guard let index = stack.firstIndex(where: { group.contains($0.id) }) else { return }
+        let target = index + offset
+        guard stack.indices.contains(target) else { return }
+        withAnimation(.snappy) { selectedThreadID = stack[target].id }
+    }
+
+    /// Delete.
+    private func trashSelected() {
+        guard let id = selectedThreadID else { return }
+        selectedThreadID = nil
+        Task { await model.trash(threadID: id) }
+    }
+
+    private func closeReader() {
+        selectedThreadID = nil
+        selectedArchiveID = nil
+    }
+
+    /// A row for a message in the iCloud archive.
+    private func paletteItem(for hit: ArchiveHit) -> PaletteItem {
+        let sender = EmailAddress(parsing: hit.sender).displayName
+        return PaletteItem(
+            id: "archive-\(hit.id)",
+            title: hit.subject.isEmpty ? "(no subject)" : hit.subject,
+            subtitle: "\(sender.isEmpty ? "Unknown sender" : sender) · \(hit.date.formatted(date: .abbreviated, time: .omitted)) · \(hit.snippet)",
+            systemImage: hit.hasAttachment ? "paperclip" : "archivebox",
+            keywords: "\(hit.sender) \(hit.mailbox) icloud archive",
+            badges: [.init(title: "iCloud", color: .blue), .init(title: hit.mailbox, color: .secondary)]
+        ) {
+            selectedThreadID = nil
+            selectedArchiveID = hit.id
+        }
     }
 
     /// A mail row: its lane as a chip, plus "Archived" and a way back for archived mail.

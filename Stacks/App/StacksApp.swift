@@ -4,6 +4,7 @@ import SwiftUI
 struct StacksApp: App {
     @State private var model = AppModel()
     @State private var actions = ActionsModel()
+    @State private var archive = ArchiveModel()
     @AppStorage("readerTextScale") private var readerTextScale = 1.0
 
     var body: some Scene {
@@ -13,6 +14,7 @@ struct StacksApp: App {
                 .modifier(DeepLinkHandler())
                 .environment(model)
                 .environment(actions)
+                .environment(archive)
         }
         #if os(macOS)
         .defaultSize(width: 1320, height: 840)
@@ -60,6 +62,7 @@ struct StacksApp: App {
             SettingsView()
                 .environment(model)
                 .environment(actions)
+                .environment(archive)
                 .frame(width: 520)
         }
         #endif

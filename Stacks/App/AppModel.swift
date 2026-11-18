@@ -525,14 +525,33 @@ final class AppModel {
 
     /// Archiving takes a thread off the board (it stays in Resend's archive folder).
     func archive(threadID: String) async {
-        for id in members(of: threadID) { await archiveOne(threadID: id) }
+        for id in members(of: threadID) { await takeOffBoard(threadID: id, to: .archive) }
     }
 
-    private func archiveOne(threadID: String) async {
-        guard let client, let inboxID = selectedInboxID, let index = threads.firstIndex(where: { $0.id == threadID }) else { return }
+    /// Moves a thread to Resend's trash, which deletes it for good after 30 days. Until then it
+    /// can be restored from Resend.
+    func trash(threadID: String) async {
+        for id in members(of: threadID) { await takeOffBoard(threadID: id, to: .trash) }
+    }
+
+    private func takeOffBoard(threadID: String, to folder: Folder) async {
+        guard let client, let inboxID = selectedInboxID else { return }
+        // Archived mail opened from search isn't on the board; it can still be trashed.
+        if let opened = offBoard[threadID] {
+            guard opened.folder != folder else { return }
+            offBoard[threadID] = nil
+            do {
+                try await client.updateThread(inboxID: inboxID, threadID: threadID, folder: folder)
+            } catch {
+                offBoard[threadID] = opened
+                errorMessage = error.localizedDescription
+            }
+            return
+        }
+        guard let index = threads.firstIndex(where: { $0.id == threadID }) else { return }
         let removed = threads.remove(at: index)
         do {
-            try await client.updateThread(inboxID: inboxID, threadID: threadID, folder: .archive)
+            try await client.updateThread(inboxID: inboxID, threadID: threadID, folder: folder)
             saveBoard()
         } catch {
             threads.insert(removed, at: min(index, threads.count))
@@ -691,7 +710,7 @@ final class AppModel {
 
     /// Finds mail from a description: a model picks the words (and sender or dates) to search
     /// for, then each search runs against Inbox and Archive. `note` says what was searched.
-    func smartSearch(_ description: String) async throws -> (threads: [ThreadSummary], note: String) {
+    func smartSearch(_ description: String) async throws -> (threads: [ThreadSummary], note: String, plan: SearchPlan) {
         let plan = try await SearchPlanner(claudeAPIKey: Keychain.read(.anthropicAPIKey)).plan(for: description)
 
         func run(filtered: Bool) async throws -> [ThreadSummary] {
@@ -716,7 +735,7 @@ final class AppModel {
             results = try await run(filtered: false)
             if !results.isEmpty { note = plan.keywordSets.map { "“\($0)”" }.joined(separator: ", ") + " (any sender, any date)" }
         }
-        return (results, note)
+        return (results, note, plan)
     }
 
     /// Call before showing a thread from search, so the reader can find it if it isn't on the board.

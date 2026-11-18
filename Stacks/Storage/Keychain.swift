@@ -12,6 +12,7 @@ nonisolated enum Keychain {
         case resendAPIKey = "resend-api-key"
         case anthropicAPIKey = "anthropic-api-key"
         case proxyToken = "privacy-proxy-token"
+        case icloudAppPassword = "icloud-app-password"
     }
 
     private static let service = "com.aaronrich.Stacks"

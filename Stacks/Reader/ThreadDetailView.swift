@@ -243,7 +243,7 @@ private struct CollapsedMessageRow: View {
     }
 }
 
-private struct MessageView: View {
+struct MessageView: View {
     let email: ThreadEmail
     /// One of several emails shown in full in a scrolling list: sized to its content, with its
     /// own subject shown (merged threads have different subjects).

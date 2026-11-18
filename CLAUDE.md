@@ -56,12 +56,24 @@ Set these up on each machine; none of it is committed.
 
 - **Resend API key** (Full access) and optional **Claude API key**: pasted into the app's Settings,
   stored in the Keychain.
-- **Privacy proxy**: `Proxy/worker.js` is written and unit-checked but **not deployed**. Deploy
-  with the two commands in the README, then put the address and token in Settings → Privacy.
+- **Privacy proxy**: the Worker's address and token go in Settings → Privacy.
+- **iCloud Mail archive**: the address and app-specific password go in Settings → iCloud Mail
+  Archive. The imported archive itself is per device and is not synced or committed.
 - **Mail cache, sorting memory, merges, notes**: on each device (see `LocalStore`,
   `AnnotationStore`, `NoteFiles`). Nothing syncs between devices yet.
 
-## Pending: iCloud
+## Pending: first real runs
+
+- **Privacy proxy** (`Proxy/worker.js`: images and link unwrapping). Checked in Node, **never
+  deployed** as of 2026-11-17. Deploy from `Proxy/` with the commands in the README.
+- **iCloud Mail archive** (`Archive/`). Entirely on-device: `IMAPClient` → `MIMEParser` →
+  `ArchiveStore` (SQLite + FTS5 in Application Support). It deliberately does not use Cloudflare.
+  **Never run against real iCloud.** What has been checked: `MIMEParser` on sample messages,
+  `IMAPClient` against a local stand-in server (`IMAPClient(host:port:tls: false)` talks plain
+  TCP for that), and `ArchiveStore` end to end. Each compiles standalone with `swiftc` alongside
+  the model files it uses, which is how to re-test them.
+
+## Pending: iCloud sync
 
 The sync code is written (`CloudStore` for lane settings, sorting memory, merges, note text;
 `NoteFiles` for note attachments in an iCloud Drive container) but **switched off**, because the
