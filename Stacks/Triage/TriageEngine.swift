@@ -38,6 +38,9 @@ nonisolated struct TriageDecision: Sendable, Hashable {
     let source: Source
     /// The verdict is "this is junk" rather than a lane.
     var isSpam = false
+    /// Set when Claude was asked and couldn't answer, so this is the on-device model's guess
+    /// by default. Surfaced in the sort summary instead of being swallowed.
+    var claudeError: String?
 
     /// Only confident picks move mail; low-confidence ones stay in Inbox as suggestions.
     var shouldMove: Bool { laneID != nil && confidence != .low }
@@ -49,7 +52,7 @@ nonisolated struct TriageDecision: Sendable, Hashable {
 nonisolated extension TriageDecision {
     /// The same verdict, held as a suggestion only.
     func downgraded() -> TriageDecision {
-        TriageDecision(laneID: laneID, laneName: laneName, confidence: .low, reason: reason, source: source, isSpam: isSpam)
+        TriageDecision(laneID: laneID, laneName: laneName, confidence: .low, reason: reason, source: source, isSpam: isSpam, claudeError: claudeError)
     }
 
     static func knownSpammer(_ reason: String) -> TriageDecision {
@@ -102,14 +105,15 @@ nonisolated struct TriageEngine: Sendable {
     func classify(_ candidate: TriageCandidate, precedents: [TriagePrecedent] = []) async throws -> TriageDecision {
         var onDeviceResult: TriageDecision?
         var onDeviceError: Error?
+        var claudeError: String?
 
         if onDeviceAvailable {
             do {
                 let decision = try await run(SystemLanguageModel.default, candidate, precedents.prefix(4), bodyLimit: 3_000, source: .onDevice)
-                // The small model is quick to call things spam; when Claude is available it
-                // gets the final say on those.
-                let needsSecondOpinion = decision.isSpam && claudeAPIKey != nil
-                if decision.confidence != .low, !needsSecondOpinion { return decision }
+                // The on-device model's answer stands only if it moves the mail: a lane it's fairly
+                // sure of. "Leave in Inbox", a low-confidence guess, and spam (it's quick to
+                // call things spam) all get Claude's opinion when there's a key.
+                if decision.shouldMove || claudeAPIKey == nil { return decision }
                 onDeviceResult = decision
             } catch {
                 onDeviceError = error
@@ -118,7 +122,7 @@ nonisolated struct TriageEngine: Sendable {
 
         if let claudeAPIKey {
             let claude = ClaudeLanguageModel(
-                name: .opus5_5,
+                name: .sonnet5_5,
                 auth: .apiKey(claudeAPIKey),
                 fixedEffort: .low,
                 fallbacks: .serverDefault
@@ -126,14 +130,16 @@ nonisolated struct TriageEngine: Sendable {
             do {
                 return try await run(claude, candidate, precedents.prefix(12), bodyLimit: 20_000, source: .claude)
             } catch {
-                // Fall through to whatever the on-device model managed.
+                // Fall through to whatever the on-device model managed, but remember why.
                 if onDeviceResult == nil { throw error }
+                claudeError = error.localizedDescription
             }
         }
 
         if var onDeviceResult {
             // A spam verdict Claude couldn't confirm stays a suggestion.
             if onDeviceResult.isSpam, claudeAPIKey != nil { onDeviceResult = onDeviceResult.downgraded() }
+            onDeviceResult.claudeError = claudeError
             return onDeviceResult
         }
         throw onDeviceError ?? TriageError.noModelAvailable(unavailableReason() ?? "No model available.")

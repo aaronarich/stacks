@@ -42,9 +42,9 @@ final class ArchiveModel {
     }
 
     /// Archive messages matching the words typed. Quietly empty if the archive is empty or
-    /// unreadable: search over live mail shouldn't fail because of it.
+    /// unreadable: search over live mail shouldn't fail because of it. It always asks the
+    /// store (not the cached count), so mail is findable while an import is still running.
     func search(_ text: String, sender: String? = nil, startDate: String? = nil, endDate: String? = nil) async -> [ArchiveHit] {
-        guard messageCount != 0 else { return [] }
         return (try? await ArchiveStore.shared.search(text, sender: sender, startDate: startDate, endDate: endDate)) ?? []
     }
 
@@ -79,6 +79,7 @@ final class ArchiveModel {
                 var summary = result.total == 0 ? "Nothing new to import." : "Imported \(result.done - result.skipped) messages."
                 if result.skipped > 0 { summary += " \(result.skipped) had gone by the time they were fetched." }
                 if result.attachmentsSkipped > 0 { summary += " \(result.attachmentsSkipped) attachments were too large or couldn't be stored." }
+                if !result.folders.isEmpty { summary += "\n" + result.folders.prefix(12).joined(separator: "\n") }
                 importState = .finished(summary)
             } catch is CancellationError {
                 importState = .finished("Stopped. Import again to carry on where it left off.")
@@ -111,6 +112,8 @@ final class ArchiveModel {
         if let data = try? JSONEncoder().encode(all) {
             UserDefaults.standard.set(data, forKey: Self.checkpointsKey + "." + appleID.lowercased())
         }
+        // A batch was just stored: keep the count in Settings moving during a long import.
+        Task { messageCount = try? await ArchiveStore.shared.count() }
     }
 
     /// Forgets how far each folder got, so the next import walks the whole mailbox again.

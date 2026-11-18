@@ -175,11 +175,16 @@ struct SettingsView: View {
                     } else {
                         Button("Import Mail") { archive.startImport() }
                             .disabled(archiveAppleID.isEmpty || !hasAppPassword)
+                        // Forgets how far each folder got. Without it, a run that wrongly thought a
+                        // folder was done could only be undone by deleting an archive that's empty.
+                        Button("Import Everything Again") {
+                            archive.resetCheckpoints()
+                            archive.startImport()
+                        }
+                        .disabled(archiveAppleID.isEmpty || !hasAppPassword)
+                        .fixedSize()
                     }
                     if let count = archive.messageCount, count > 0 {
-                        Text("\(count) messages · \(archive.sizeOnDisk.formatted(.byteCount(style: .file))) on this device")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
                         Spacer()
                         Button("Delete Archive…", role: .destructive) { confirmingArchiveDelete = true }
                             .disabled(archive.isImporting)
@@ -191,6 +196,12 @@ struct SettingsView: View {
                     }
                 } message: {
                     Text("Your iCloud mailbox isn't affected. You can import it again later.")
+                }
+                // On its own line: beside the buttons it squeezed their titles into "Import Everythi…".
+                if let count = archive.messageCount, count > 0 {
+                    Text("\(count.formatted()) messages · \(archive.sizeOnDisk.formatted(.byteCount(style: .file))) on this device")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                 }
                 switch archive.importState {
                 case .idle:

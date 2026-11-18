@@ -23,6 +23,13 @@ struct LaneEditor: View {
     @State private var description = ""
     @State private var isSaving = false
     @State private var automaticActions = false
+    @State private var isSuggesting = false
+    /// What the description said before a suggestion replaced it, for Undo.
+    @State private var descriptionBeforeSuggestion: String?
+    @State private var suggestionProblem: String?
+    /// 0 means never.
+    @State private var expiryDays = 0
+    @State private var expiryUnreadOnly = false
 
     var body: some View {
         NavigationStack {
@@ -66,10 +73,52 @@ struct LaneEditor: View {
                     .lineLimit(3...6)
                     .labelsHidden()
                     .multilineTextAlignment(.leading)
+
+                    if case .edit(let lane) = mode {
+                        HStack(spacing: 12) {
+                            Button {
+                                suggest(for: lane)
+                            } label: {
+                                Label(isSuggesting ? "Reading this lane's mail…" : "Suggest from This Lane's Mail", systemImage: "sparkles")
+                                    .shimmers(isSuggesting)
+                            }
+                            .disabled(isSuggesting)
+                            if let previous = descriptionBeforeSuggestion, !isSuggesting {
+                                Button("Undo") {
+                                    description = previous
+                                    descriptionBeforeSuggestion = nil
+                                }
+                                .foregroundStyle(.secondary)
+                            }
+                            Spacer(minLength: 0)
+                        }
+                        .buttonStyle(.borderless)
+                        if let suggestionProblem {
+                            Text(suggestionProblem).font(.caption).foregroundStyle(.red)
+                        }
+                    }
                 } header: {
                     Text("Description")
                 } footer: {
-                    Text("Stacks uses this to decide which mail lands in this lane.")
+                    Text(isCreating
+                         ? "Stacks uses this to decide which mail lands in this lane."
+                         : "Stacks uses this to decide which mail lands in this lane. Suggest writes one from the mail you've filed here; it isn't kept until you save.")
+                }
+
+                Section {
+                    Picker("Delete mail older than", selection: $expiryDays) {
+                        Text("Never").tag(0)
+                        ForEach(LaneExpiry.choices, id: \.self) { days in
+                            Text("\(days) days").tag(days)
+                        }
+                    }
+                    if expiryDays > 0 {
+                        Toggle("Only mail I haven't read", isOn: $expiryUnreadOnly)
+                    }
+                } header: {
+                    Text("Clean Up")
+                } footer: {
+                    Text(expiryFooter)
                 }
 
                 Section {
@@ -103,12 +152,48 @@ struct LaneEditor: View {
                 colorHex = lane.colorHex.uppercased()
                 description = lane.description
                 automaticActions = actions.isAutomatic(laneID: lane.id)
+                if let rule = model.expiry(forLane: lane.id) {
+                    expiryDays = rule.days
+                    expiryUnreadOnly = rule.unreadOnly
+                }
             }
         }
     }
 
     private var isCreating: Bool { mode == .create }
+
+    private var expiryRule: LaneExpiry? {
+        expiryDays > 0 ? LaneExpiry(days: expiryDays, unreadOnly: expiryUnreadOnly) : nil
+    }
+
+    /// Says what the rule does, and how much mail it will clear the moment it's saved.
+    private var expiryFooter: String {
+        guard let rule = expiryRule else { return "Mail stays in this lane until you move it." }
+        var text = "Mail that has sat here more than \(rule.days) days\(rule.unreadOnly ? " without being opened" : "") moves to Trash, where it's kept for 30 days. Mail with a note is never cleared."
+        if case .edit(let lane) = mode {
+            let count = model.expiring(inLane: lane.id, rule: rule).count
+            if count > 0 { text += " Saving will move \(count) email\(count == 1 ? "" : "s") to Trash now." }
+        }
+        return text
+    }
     private var trimmedName: String { name.trimmingCharacters(in: .whitespacesAndNewlines) }
+
+    private func suggest(for lane: Lane) {
+        isSuggesting = true
+        suggestionProblem = nil
+        Task {
+            defer { isSuggesting = false }
+            do {
+                let suggestion = try await model.suggestDescription(for: lane)
+                guard !suggestion.isEmpty else { return }
+                // The first description (yours) is the one Undo goes back to, however many tries.
+                if descriptionBeforeSuggestion == nil { descriptionBeforeSuggestion = description }
+                description = suggestion
+            } catch {
+                suggestionProblem = "Couldn't suggest a description. \(error.localizedDescription)"
+            }
+        }
+    }
 
     private func save() {
         isSaving = true
@@ -120,10 +205,14 @@ struct LaneEditor: View {
                 ok = await model.createLane(name: trimmedName, colorHex: colorHex, description: trimmedDescription)
                 if ok, let created = model.lanes.first(where: { $0.name.caseInsensitiveCompare(trimmedName) == .orderedSame }) {
                     actions.setAutomatic(automaticActions, laneID: created.id)
+                    await model.setExpiry(expiryRule, laneID: created.id)
                 }
             case .edit(let lane):
                 ok = await model.updateLane(lane, name: trimmedName, colorHex: colorHex, description: trimmedDescription)
-                if ok { actions.setAutomatic(automaticActions, laneID: lane.id) }
+                if ok {
+                    actions.setAutomatic(automaticActions, laneID: lane.id)
+                    await model.setExpiry(expiryRule, laneID: lane.id)
+                }
             }
             if ok { await actions.applyAutomatic(app: model) }
             isSaving = false

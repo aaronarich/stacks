@@ -22,6 +22,7 @@ struct SparkleBurst: View {
                     Image(systemName: "sparkle")
                         .font(.system(size: spark.size, weight: .bold))
                         .foregroundStyle(index.isMultiple(of: 2) ? color : .yellow)
+                        .shadow(color: (index.isMultiple(of: 2) ? color : .yellow).opacity(0.8), radius: 4)
                         .offset(
                             x: flown ? cos(radians) * spark.distance : 0,
                             y: flown ? sin(radians) * spark.distance : 0
@@ -29,7 +30,7 @@ struct SparkleBurst: View {
                         .scaleEffect(flown ? 1 : 0.2)
                         .rotationEffect(.degrees(flown ? 90 : 0))
                         .opacity(flown ? 0 : 1)
-                        .animation(.easeOut(duration: 0.9).delay(spark.delay), value: flown)
+                        .animation(.easeOut(duration: 1.1).delay(spark.delay), value: flown)
                 }
             }
             .allowsHitTesting(false)
@@ -52,7 +53,7 @@ private struct HoverLift: ViewModifier {
         content
             .shadow(color: .black.opacity(hovering ? 0.16 : 0.05), radius: hovering ? 7 : 1.5, y: hovering ? 4 : 1)
             .offset(y: hovering && !reduceMotion ? -1.5 : 0)
-            .animation(.snappy(duration: 0.18), value: hovering)
+            .animation(.smooth(duration: 0.28), value: hovering)
             .onHover { hovering = $0 }
     }
 }

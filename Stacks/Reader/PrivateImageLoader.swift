@@ -10,6 +10,11 @@ import ImageIO
 /// With a privacy proxy set up (`PrivacyProxy`), every image is fetched by the proxy, so the
 /// sender's server sees Cloudflare, not you. Without one, it still sees your IP address and the
 /// time you loaded the images.
+///
+/// The loading functions are `@concurrent` on purpose. This project builds with approachable
+/// concurrency, where a plain `async` function runs on its caller's actor, and the caller is a
+/// view: scanning the HTML, decoding and base64-encoding every image on the main thread froze
+/// scrolling until the last image was in.
 nonisolated enum PrivateImageLoader {
     struct Outcome: Sendable, Hashable, Codable {
         var html: String
@@ -38,6 +43,7 @@ nonisolated enum PrivateImageLoader {
 
     /// `key` identifies the email. Finished loads are kept in memory and on disk (in Caches), so
     /// an email's images are downloaded once, not every time it's opened or the app restarts.
+    @concurrent
     static func load(_ html: String, key: String) async -> Outcome {
         if let cached = cache.object(forKey: key as NSString) { return cached.outcome }
         let file = diskFile(for: key)
@@ -73,14 +79,14 @@ nonisolated enum PrivateImageLoader {
 
     private static let maxImages = 80
     private static let maxBytes = 5_000_000
-    private static let concurrency = 6
+    private static let concurrency = 10
 
     private static let session: URLSession = {
         let config = URLSessionConfiguration.ephemeral
         config.httpCookieAcceptPolicy = .never
         config.httpShouldSetCookies = false
         config.urlCache = nil
-        config.timeoutIntervalForRequest = 15
+        config.timeoutIntervalForRequest = 10
         config.httpAdditionalHeaders = [
             "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko)",
             "Accept": "image/*",
@@ -88,6 +94,7 @@ nonisolated enum PrivateImageLoader {
         return URLSession(configuration: config)
     }()
 
+    @concurrent
     static func load(_ html: String) async -> Outcome {
         let proxy = PrivacyProxy.config
         var outcome = Outcome(html: html, viaProxy: proxy != nil)
@@ -115,19 +122,23 @@ nonisolated enum PrivateImageLoader {
         }
         outcome.trackersSkipped = skipped.count
 
-        // Fetch in small batches.
+        // A fixed number in flight at once, each slot refilled as soon as its image is in, so
+        // one slow image doesn't hold up the nine behind it (as fixed batches did).
         var inlined: [String: String] = [:]
-        for batch in stride(from: 0, to: toFetch.count, by: concurrency).map({ Array(toFetch[$0..<min($0 + concurrency, toFetch.count)]) }) {
-            await withTaskGroup(of: (String, FetchResult).self) { group in
-                for raw in batch {
-                    group.addTask { (raw, await fetch(raw, proxy: proxy)) }
+        await withTaskGroup(of: (String, FetchResult).self) { group in
+            var waiting = toFetch.makeIterator()
+            for _ in 0..<concurrency {
+                guard let raw = waiting.next() else { break }
+                group.addTask { (raw, await fetch(raw, proxy: proxy)) }
+            }
+            for await (raw, result) in group {
+                switch result {
+                case .image(let dataURI): inlined[raw] = dataURI; outcome.loaded += 1
+                case .tracker: outcome.trackersSkipped += 1
+                case .failed: outcome.failed += 1
                 }
-                for await (raw, result) in group {
-                    switch result {
-                    case .image(let dataURI): inlined[raw] = dataURI; outcome.loaded += 1
-                    case .tracker: outcome.trackersSkipped += 1
-                    case .failed: outcome.failed += 1
-                    }
+                if let raw = waiting.next() {
+                    group.addTask { (raw, await fetch(raw, proxy: proxy)) }
                 }
             }
         }
@@ -150,6 +161,7 @@ nonisolated enum PrivateImageLoader {
         case failed
     }
 
+    @concurrent
     private static func fetch(_ raw: String, proxy: PrivacyProxy.Config?) async -> FetchResult {
         guard let url = url(from: raw) else { return .failed }
         do {

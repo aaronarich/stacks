@@ -5,7 +5,7 @@ struct LaneColumn: View {
     let column: Column
     @Binding var selectedThreadID: String?
     @Binding var laneEditor: LaneEditor.Mode?
-    @Binding var mergeSelection: Set<String>
+    @Binding var selection: Set<String>
 
     @Environment(\.boardTextScale) private var scale
     @State private var isDropTarget = false
@@ -13,6 +13,33 @@ struct LaneColumn: View {
     @Environment(\.openWindow) private var openWindow
     #endif
     @State private var confirmingDelete = false
+    /// The card a ⇧-click extends from: the last one clicked in this lane.
+    @State private var anchorID: String?
+
+    /// Plain click opens a card. ⌘-click picks it without opening; ⇧-click picks everything
+    /// from the last-clicked card to this one. While anything is picked, plain clicks keep picking.
+    private func tap(_ thread: ThreadSummary, in threads: [ThreadSummary]) {
+        if SelectionKeys.shiftDown {
+            // Extends from the last click here, or from the open email if it's in this lane.
+            let anchor = [anchorID, selectedThreadID].lazy.compactMap { $0 }.first { id in threads.contains { $0.id == id } }
+            if let anchor,
+               let from = threads.firstIndex(where: { $0.id == anchor }),
+               let to = threads.firstIndex(where: { $0.id == thread.id }) {
+                selection.formUnion(threads[min(from, to)...max(from, to)].map(\.id))
+                return
+            }
+        }
+        anchorID = thread.id
+        if SelectionKeys.extending || !selection.isEmpty {
+            selection.formSymmetricDifference([thread.id])
+        } else {
+            selectedThreadID = thread.id
+        }
+    }
+
+    private func dragPayload(for thread: ThreadSummary) -> String {
+        selection.contains(thread.id) ? selection.sorted().joined(separator: "\n") : thread.id
+    }
 
     var body: some View {
         let info = ColumnInfo(column: column, model: model)
@@ -28,30 +55,24 @@ struct LaneColumn: View {
                             thread: thread,
                             isSelected: thread.id == selectedThreadID,
                             decision: model.decisions[thread.id],
-                            isMarked: mergeSelection.contains(thread.id)
+                            isMarked: selection.contains(thread.id)
                         )
-                        .onTapGesture {
-                            // ⌘-click starts picking threads to merge; while picking, clicks keep picking.
-                            if MergePicking.commandKeyDown || !mergeSelection.isEmpty {
-                                mergeSelection.formSymmetricDifference([thread.id])
-                            } else {
-                                selectedThreadID = thread.id
-                            }
-                        }
+                        .onTapGesture { tap(thread, in: threads) }
                         #if os(macOS)
                         // Double-click pops the email out into its own window. Simultaneous, so a
                         // single click still opens it at once instead of waiting to see if a
                         // second click follows.
                         .simultaneousGesture(TapGesture(count: 2).onEnded {
-                            guard mergeSelection.isEmpty, !MergePicking.commandKeyDown, let inboxID = model.selectedInboxID else { return }
+                            guard selection.isEmpty, !SelectionKeys.extending, let inboxID = model.selectedInboxID else { return }
                             openWindow(value: ThreadRef(inboxID: inboxID, threadID: thread.id))
                             selectedThreadID = nil
                         })
                         #endif
-                        .draggable(thread.id)
-                        .contextMenu { ThreadMenu(thread: thread, mergeSelection: $mergeSelection) { selectedThreadID = $0 } }
+                        // Dragging a selected card carries the whole selection with it.
+                        .draggable(dragPayload(for: thread))
+                        .contextMenu { ThreadMenu(thread: thread, selection: $selection) { selectedThreadID = $0 } }
                         // Cards shrink away when filed or archived and settle in where they land.
-                        .transition(.scale(scale: 0.88).combined(with: .opacity))
+                        .transition(.blurReplace.combined(with: .scale(0.94)))
                     }
                 }
                 .padding(.horizontal, 10)
@@ -81,15 +102,25 @@ struct LaneColumn: View {
                 }
         }
         .overlay {
+            // A lane you're holding mail over lights up at its rim.
+            if isDropTarget {
+                RoundedRectangle(cornerRadius: 14)
+                    .strokeBorder(info.color, lineWidth: 4)
+                    .blur(radius: 8)
+                    .opacity(0.6)
+                    .allowsHitTesting(false)
+                    .transition(.opacity)
+            }
             RoundedRectangle(cornerRadius: 14)
-                .strokeBorder(info.color.opacity(isDropTarget ? 0.9 : 0), lineWidth: 2)
+                .strokeBorder(info.color.opacity(isDropTarget ? 0.6 : 0), lineWidth: 1.5)
         }
         .scaleEffect(isDropTarget ? 1.012 : 1)
-        .animation(.snappy(duration: 0.22), value: isDropTarget)
-        .dropDestination(for: String.self) { ids, _ in
-            for id in ids {
-                Task { await model.move(threadID: id, to: column) }
-            }
+        .animation(.smooth(duration: 0.3), value: isDropTarget)
+        .dropDestination(for: String.self) { payloads, _ in
+            let ids = payloads.flatMap { $0.split(separator: "\n").map(String.init) }
+            // The cards that were picked have been filed; no need to keep them picked.
+            if !selection.isDisjoint(with: ids) { selection = [] }
+            Task { await model.move(threadIDs: ids, to: column) }
             return !ids.isEmpty
         } isTargeted: { isDropTarget = $0 }
         .confirmationDialog("Delete \(info.title)?", isPresented: $confirmingDelete) {
@@ -122,6 +153,13 @@ struct LaneColumn: View {
                     .background(info.color.opacity(0.2), in: Capsule())
             }
             Spacer()
+            if let lane = info.lane, let rule = model.expiry(forLane: lane.id) {
+                // A quiet mark that this lane clears itself out.
+                Image(systemName: "clock.arrow.circlepath")
+                    .font(.scaled(.caption, scale))
+                    .foregroundStyle(.tertiary)
+                    .help("\(rule.unreadOnly ? "Unread mail" : "Mail") older than \(rule.days) days moves to Trash")
+            }
             if let lane = info.lane {
                 Menu {
                     Button("Edit Lane…", systemImage: "pencil") { laneEditor = .edit(lane) }
@@ -153,6 +191,7 @@ extension LaneColumn {
                     .font(.system(size: 30))
                     .foregroundStyle(.yellow)
                     .symbolEffect(.bounce, options: .nonRepeating)
+                    .breathingGlow(.yellow)
                 Text("All sorted")
                     .font(.scaled(.title3, scale, weight: .semibold))
                     .foregroundStyle(.secondary)
@@ -168,21 +207,43 @@ extension LaneColumn {
     }
 }
 
-enum MergePicking {
-    static var commandKeyDown: Bool {
+/// Modifier keys held during a click. Only the Mac has them; iPhone and iPad pick from the
+/// card's menu.
+enum SelectionKeys {
+    #if os(macOS)
+    /// The keys held for the click being handled. The click's own event is the reliable source
+    /// (the live keyboard state can already have changed by the time the tap is delivered), so
+    /// a ⌘-click always picks and never opens.
+    private static var held: NSEvent.ModifierFlags {
+        (NSApp.currentEvent?.modifierFlags ?? []).union(NSEvent.modifierFlags)
+    }
+    #endif
+
+    static var commandDown: Bool {
         #if os(macOS)
-        NSEvent.modifierFlags.contains(.command)
+        held.contains(.command)
         #else
         false
         #endif
     }
+
+    static var shiftDown: Bool {
+        #if os(macOS)
+        held.contains(.shift)
+        #else
+        false
+        #endif
+    }
+
+    /// A click that picks instead of opens.
+    static var extending: Bool { commandDown || shiftDown }
 }
 
 struct ThreadMenu: View {
     @Environment(AppModel.self) private var model
     let thread: ThreadSummary
-    /// Present on board cards, where threads can be picked for merging.
-    var mergeSelection: Binding<Set<String>>? = nil
+    /// Present on board cards, where threads can be picked for bulk actions.
+    var selection: Binding<Set<String>>? = nil
     /// Opens a thread in the reader. Present on board cards (the reader's own menu is already there).
     var openThread: ((String) -> Void)? = nil
     #if os(macOS)
@@ -190,6 +251,20 @@ struct ThreadMenu: View {
     #endif
 
     var body: some View {
+        if let selection, selection.wrappedValue.count > 1, selection.wrappedValue.contains(thread.id) {
+            // Right-clicking a picked card acts on everything picked, like Finder.
+            SelectionActions(selection: selection)
+            Divider()
+            Button("Deselect", systemImage: "circle") {
+                selection.wrappedValue.remove(thread.id)
+            }
+        } else {
+            single
+        }
+    }
+
+    @ViewBuilder
+    private var single: some View {
         let current = model.column(of: thread)
         #if os(macOS)
         if let inboxID = model.selectedInboxID {
@@ -236,16 +311,10 @@ struct ThreadMenu: View {
         }
 
         Divider()
-        if let mergeSelection {
-            let picked = mergeSelection.wrappedValue
-            if picked.contains(thread.id), picked.count >= 2 {
-                Button("Merge \(picked.count) Threads", systemImage: "arrow.triangle.merge") {
-                    mergeSelection.wrappedValue = []
-                    Task { await model.merge(threadIDs: Array(picked)) }
-                }
-            }
-            Button(picked.contains(thread.id) ? "Deselect" : "Select to Merge", systemImage: picked.contains(thread.id) ? "circle" : "checkmark.circle") {
-                mergeSelection.wrappedValue.formSymmetricDifference([thread.id])
+        if let selection {
+            let picked = selection.wrappedValue.contains(thread.id)
+            Button(picked ? "Deselect" : "Select", systemImage: picked ? "circle" : "checkmark.circle") {
+                selection.wrappedValue.formSymmetricDifference([thread.id])
             }
         }
         if model.mergeCount(for: thread.id) > 1 {
@@ -253,5 +322,54 @@ struct ThreadMenu: View {
                 model.unmerge(threadID: thread.id)
             }
         }
+    }
+}
+
+/// What can be done to a set of picked cards. The board's bottom bar and a picked card's
+/// context menu both show it.
+struct SelectionActions: View {
+    @Environment(AppModel.self) private var model
+    @Binding var selection: Set<String>
+    /// Called with the cards that are leaving the board (archived, spam, trash), so the board
+    /// can close the reader if one of them is open.
+    var onRemove: ([String]) -> Void = { _ in }
+
+    var body: some View {
+        let ids = Array(selection)
+        let anyUnread = ids.contains { model.thread($0)?.read == false }
+
+        Menu("Move to", systemImage: "arrow.right.square") {
+            ForEach(model.columns) { column in
+                Button(ColumnInfo(column: column, model: model).title) {
+                    act { await model.move(threadIDs: ids, to: column) }
+                }
+            }
+        }
+        Button(anyUnread ? "Mark as Read" : "Mark as Unread", systemImage: anyUnread ? "envelope.open" : "envelope.badge") {
+            act { await model.setRead(anyUnread, threadIDs: ids) }
+        }
+        Button("Archive", systemImage: "archivebox") {
+            onRemove(ids)
+            act { await model.archive(threadIDs: ids) }
+        }
+        Button("Mark as Spam", systemImage: "xmark.bin") {
+            onRemove(ids)
+            act { await model.markSpam(threadIDs: ids) }
+        }
+        Button("Move to Trash", systemImage: "trash") {
+            onRemove(ids)
+            act { await model.trash(threadIDs: ids) }
+        }
+        if ids.count >= 2 {
+            Button("Merge", systemImage: "arrow.triangle.merge") {
+                act { await model.merge(threadIDs: ids) }
+            }
+        }
+    }
+
+    /// The selection is done with once an action starts; the cards animate away on their own.
+    private func act(_ work: @escaping () async -> Void) {
+        selection = []
+        Task { await work() }
     }
 }

@@ -33,8 +33,15 @@ nonisolated enum PrivacyProxy {
         if let target { url.append(queryItems: [URLQueryItem(name: "url", value: target.absoluteString)]) }
         var request = URLRequest(url: url)
         request.setValue("Bearer \(config.token)", forHTTPHeaderField: "Authorization")
+        // The proxy's firewall rule lets through only requests that say they're Stacks (and
+        // carry a token); this must win over the browser-like User-Agent the image loader's
+        // session sends to senders. The Worker never forwards it.
+        request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
         return request
     }
+
+    /// "Stacks/1.0". The firewall rule matches on the "Stacks/" prefix.
+    static let userAgent = "Stacks/" + (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0")
 
     private static let session: URLSession = {
         let config = URLSessionConfiguration.ephemeral

@@ -36,8 +36,20 @@ extension Font {
         let resolvedWeight = weight ?? (style == .headline ? .bold : .regular)
         return .system(size: base * scale, weight: resolvedWeight, design: design)
         #else
-        // iOS: Dynamic Type already handles text size.
-        return .system(style, design: design, weight: weight)
+        // iOS: Dynamic Type handles text size, but its styles run large for a board of cards,
+        // so each is stepped down one size (a subject in "callout" is drawn as "subheadline").
+        let smaller: Font.TextStyle = switch style {
+        case .largeTitle: .title
+        case .title: .title2
+        case .title2: .title3
+        case .title3: .headline
+        case .headline, .body: .callout
+        case .callout: .subheadline
+        case .subheadline: .footnote
+        case .footnote: .caption
+        default: style
+        }
+        return .system(smaller, design: design, weight: weight)
         #endif
     }
 }

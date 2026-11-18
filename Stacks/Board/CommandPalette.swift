@@ -88,6 +88,9 @@ struct CommandPalette: View {
     private var trimmedQuery: String { query.trimmingCharacters(in: .whitespacesAndNewlines) }
     @State private var highlighted: String?
     @FocusState private var searchFocused: Bool
+    /// Drives the entrance: the panel settles into place while the dimming fades up behind it.
+    @State private var appeared = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var results: [PaletteItem] {
         let words = query.lowercased().split(whereSeparator: \.isWhitespace).map(String.init)
@@ -159,9 +162,25 @@ struct CommandPalette: View {
         let results = results
 
         ZStack(alignment: .top) {
-            Color.black.opacity(0.25)
+            // Dimming that's deepest behind the panel and feathers out to nothing, so there's no
+            // dark rectangle with edges anywhere. The clear layer under it catches clicks.
+            Color.clear
+                .contentShape(Rectangle())
                 .ignoresSafeArea()
                 .onTapGesture(perform: onDismiss)
+            EllipticalGradient(
+                stops: [
+                    .init(color: .black.opacity(0.3), location: 0),
+                    .init(color: .black.opacity(0.14), location: 0.5),
+                    .init(color: .black.opacity(0), location: 1),
+                ],
+                center: UnitPoint(x: 0.5, y: 0.22),
+                startRadiusFraction: 0,
+                endRadiusFraction: 0.85
+            )
+            .ignoresSafeArea()
+            .allowsHitTesting(false)
+            .opacity(appeared ? 1 : 0)
 
             VStack(spacing: 0) {
                 HStack(spacing: 10) {
@@ -234,12 +253,28 @@ struct CommandPalette: View {
             .frame(maxWidth: 560)
             .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14))
             .overlay { RoundedRectangle(cornerRadius: 14).strokeBorder(.separator) }
-            .shadow(color: .black.opacity(0.3), radius: 30, y: 12)
+            // A highlight travels round the palette's rim while a search is out.
+            .auroraBorder(RoundedRectangle(cornerRadius: 14), isActive: smartStatus == .thinking || status?.busy == true)
+            .shadow(color: .black.opacity(0.22), radius: 36, y: 14)
             .padding(.horizontal, 16)
             .padding(.top, 60)
+            // The panel comes into focus as it settles: a small drop, a touch of scale, blur clearing.
+            .opacity(appeared ? 1 : 0)
+            .scaleEffect(appeared || reduceMotion ? 1 : 0.965, anchor: .top)
+            .offset(y: appeared || reduceMotion ? 0 : -10)
+            .blur(radius: appeared || reduceMotion ? 0 : 6)
         }
         .onAppear {
+            withAnimation(.spring(duration: 0.38, bounce: 0.14)) { appeared = true }
             searchFocused = true
+            // Focus asked for before the field is in the window is dropped on the Mac, so ask
+            // again once it's there. ⌘K must always land in the search field.
+            Task {
+                for delay in [30, 120, 300] where !searchFocused {
+                    try? await Task.sleep(for: .milliseconds(delay))
+                    searchFocused = true
+                }
+            }
             highlighted = results.first?.id
         }
         .onChange(of: query) {
@@ -256,6 +291,12 @@ struct CommandPalette: View {
         #if os(macOS)
         .onExitCommand(perform: onDismiss)
         #endif
+        // Escape closes the palette wherever the focus is, not only from the search field.
+        .background {
+            Button("Close", action: onDismiss)
+                .keyboardShortcut(.cancelAction)
+                .hidden()
+        }
     }
 
     private func row(_ item: PaletteItem, isHighlighted: Bool) -> some View {
@@ -299,7 +340,9 @@ struct CommandPalette: View {
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 7)
-        .background(isHighlighted ? AnyShapeStyle(.tint.opacity(0.2)) : AnyShapeStyle(.clear), in: RoundedRectangle(cornerRadius: 8))
+        .background(.tint.opacity(isHighlighted ? 0.2 : 0), in: RoundedRectangle(cornerRadius: 8))
+        // The highlight glides between rows instead of jumping.
+        .animation(.smooth(duration: 0.16), value: isHighlighted)
         .contentShape(Rectangle())
     }
 

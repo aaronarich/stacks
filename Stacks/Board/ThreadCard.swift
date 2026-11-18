@@ -16,6 +16,8 @@ struct ThreadCard: View {
                     Circle()
                         .fill(.tint)
                         .frame(width: 7, height: 7)
+                        // Unread mail carries a little light of its own.
+                        .shadow(color: Color.accentColor.opacity(0.7), radius: 3)
                         .accessibilityLabel("Unread")
                 }
                 Text(model.senderName(of: thread))
@@ -72,22 +74,31 @@ struct ThreadCard: View {
         .background(Color.cardBackground, in: RoundedRectangle(cornerRadius: 10))
         .overlay {
             RoundedRectangle(cornerRadius: 10)
-                .strokeBorder(isSelected ? AnyShapeStyle(.tint) : AnyShapeStyle(.separator.opacity(0.5)), lineWidth: isSelected ? 2 : 0.5)
+                .strokeBorder(isSelected ? AnyShapeStyle(.tint.opacity(0.9)) : AnyShapeStyle(.separator.opacity(0.5)), lineWidth: isSelected ? 1.5 : 0.5)
         }
+        // The open card and picked cards glow softly instead of wearing a heavy outline.
+        .softGlow(.accentColor, opacity: isSelected ? 0.4 : isMarked ? 0.28 : 0)
         .background { paperEdges }
         .liftsOnHover()
         .padding(.bottom, CGFloat(sheetsBeneath) * Self.edgeStep)
         .overlay {
             if justSorted {
+                // A bloom of the lane's color that fades, rather than a hard outline.
                 RoundedRectangle(cornerRadius: 10)
-                    .strokeBorder(laneColor, lineWidth: 2)
+                    .strokeBorder(laneColor, lineWidth: 3)
+                    .blur(radius: 6)
+                    .allowsHitTesting(false)
+                    .transition(.opacity)
+                RoundedRectangle(cornerRadius: 10)
+                    .strokeBorder(laneColor.opacity(0.7), lineWidth: 1)
+                    .allowsHitTesting(false)
                     .transition(.opacity)
                 SparkleBurst(color: laneColor)
             }
         }
-        .animation(.easeOut(duration: 0.5), value: justSorted)
-        .animation(.snappy(duration: 0.2), value: isSelected)
-        .animation(.snappy(duration: 0.2), value: isMarked)
+        .animation(.easeInOut(duration: 0.8), value: justSorted)
+        .animation(.smooth(duration: 0.3), value: isSelected)
+        .animation(.smooth(duration: 0.3), value: isMarked)
         .overlay(alignment: .topTrailing) {
             if isMarked {
                 Image(systemName: "checkmark.circle.fill")
@@ -95,7 +106,7 @@ struct ThreadCard: View {
                     .font(.title3)
                     .padding(-6)
                     .transition(.scale.combined(with: .opacity))
-                    .accessibilityLabel("Selected to merge")
+                    .accessibilityLabel("Selected")
             }
         }
         .contentShape(RoundedRectangle(cornerRadius: 10))

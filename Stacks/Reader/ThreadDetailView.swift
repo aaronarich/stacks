@@ -5,6 +5,12 @@ struct ThreadDetailView: View {
     let threadID: String
     /// Set for a popped-out window, which outlives the board's inbox selection.
     var inboxID: String? = nil
+    /// False for a page that's only peeking in from the side while you swipe between emails:
+    /// it shows the email but doesn't mark it read until you land on it.
+    var isActive = true
+    /// The note, reminder, spam and trash buttons live in a floating bar (`ThreadPager`) instead
+    /// of the header, which then only carries the subject and the lane.
+    var actionsInIsland = false
     /// On the board, archiving moves on to the next email instead of closing the reader.
     var onArchive: (() -> Void)? = nil
     var onClose: () -> Void
@@ -13,7 +19,6 @@ struct ThreadDetailView: View {
     #endif
 
     @State private var emails: [ThreadEmail] = []
-    @State private var expandedID: String?
     @State private var isLoading = true
     @State private var loadError: String?
     @State private var addingNote = false
@@ -21,27 +26,50 @@ struct ThreadDetailView: View {
     @State private var confirmingUnsubscribe = false
     @State private var isUnsubscribing = false
     @Environment(\.openURL) private var openURL
+    #if os(iOS)
+    private static let topID = "top"
 
-    var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            header
-            Divider()
-            if inboxID == nil || inboxID == model.selectedInboxID {
-                NotesPanel(threadID: threadID, isAdding: $addingNote)
-            }
-            if let actionInbox = inboxID ?? model.selectedInboxID {
-                ActionPanel(threadID: threadID, inboxID: actionInbox, isAdding: $addingReminder)
-            }
-
-            if isLoading {
-                ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else if let loadError {
-                ContentUnavailableView("Couldn't load this thread", systemImage: "exclamationmark.triangle", description: Text(loadError))
-            } else {
-                messages
+    private func showTop(_ proxy: ScrollViewProxy) {
+        Task {
+            for delay in [0, 250, 600] {
+                try? await Task.sleep(for: .milliseconds(delay))
+                withAnimation(.smooth(duration: 0.3)) { proxy.scrollTo(Self.topID, anchor: .top) }
             }
         }
+    }
+    #endif
+
+    var body: some View {
+        Group {
+            #if os(iOS)
+            // On a phone the subject, buttons and notes scroll away with the email, so the
+            // email gets the whole screen instead of what's left under a fixed header.
+            ScrollViewReader { proxy in
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 0) { everything }
+                        .id(Self.topID)
+                }
+                // Room for the floating action bar, so the end of the email isn't under it.
+                .contentMargins(.bottom, actionsInIsland ? 88 : 0, for: .scrollContent)
+                .scrollDismissesKeyboard(.interactively)
+                // The note and reminder editors open at the top, wherever you've scrolled to.
+                // Go there once the editor is in place; before that, the keyboard coming up
+                // can leave the view parked halfway down the email.
+                .onChange(of: addingNote) { _, adding in
+                    if adding { showTop(proxy) }
+                }
+                .onChange(of: addingReminder) { _, adding in
+                    if adding { showTop(proxy) }
+                }
+            }
+            #else
+            VStack(alignment: .leading, spacing: 0) { everything }
+            #endif
+        }
         .task(id: threadID) { await load() }
+        .onChange(of: isActive) { _, active in
+            if active, !isLoading { Task { await model.setRead(true, threadID: threadID) } }
+        }
         .task(id: listEmail?.id) {
             if let listEmail { await model.findUnsubscribe(for: listEmail) }
         }
@@ -66,9 +94,49 @@ struct ThreadDetailView: View {
                 model.noteRequest = nil
             }
         }
+        .onChange(of: model.reminderRequest, initial: true) { _, request in
+            if request == threadID {
+                addingReminder = true
+                model.reminderRequest = nil
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var everything: some View {
+        header
+        Divider()
+        if inboxID == nil || inboxID == model.selectedInboxID {
+            NotesPanel(threadID: threadID, isAdding: $addingNote)
+        }
+        if let actionInbox = inboxID ?? model.selectedInboxID {
+            ActionPanel(threadID: threadID, inboxID: actionInbox, isAdding: $addingReminder)
+        }
+
+        if isLoading {
+            ProgressView().frame(maxWidth: .infinity, minHeight: 240, maxHeight: .infinity)
+        } else if let loadError {
+            ContentUnavailableView("Couldn't load this thread", systemImage: "exclamationmark.triangle", description: Text(loadError))
+        } else {
+            messages
+        }
     }
 
     private var thread: ThreadSummary? { model.thread(threadID) }
+
+    /// After trashing or marking as spam from the reader's own buttons, there's nothing left to show.
+    private func leave(_ work: @escaping () async -> Void) {
+        Task { await work() }
+        onClose()
+    }
+
+    private func archiveThis() {
+        if let onArchive {
+            onArchive()
+        } else {
+            leave { await model.archive(threadID: threadID) }
+        }
+    }
 
     /// The email whose mailing list the Unsubscribe button acts on: the latest one received.
     private var listEmail: ThreadEmail? { emails.last { $0.direction == "inbound" } }
@@ -109,7 +177,11 @@ struct ThreadDetailView: View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(alignment: .top) {
                 Text(thread?.subject ?? emails.last?.subject ?? "(no subject)")
+                    #if os(iOS)
+                    .font(.system(.headline, weight: .semibold))
+                    #else
                     .font(.system(.title2, weight: .semibold))
+                    #endif
                     .textSelection(.enabled)
                 Spacer()
                 Button("Close", systemImage: "xmark", action: onClose)
@@ -119,7 +191,7 @@ struct ThreadDetailView: View {
             }
 
             if let thread {
-                HStack {
+                HStack(spacing: Self.buttonSpacing) {
                     Menu {
                         ThreadMenu(thread: thread)
                     } label: {
@@ -136,6 +208,8 @@ struct ThreadDetailView: View {
                         } label: {
                             Label("\(merged) merged", systemImage: "arrow.triangle.merge")
                                 .font(.system(.caption, design: .rounded, weight: .semibold))
+                                // Keeps its count where the row's other buttons shrink to icons.
+                                .labelStyle(.titleAndIcon)
                         }
                         .fixedSize()
                         .help("\(merged) threads shown as one conversation")
@@ -147,9 +221,11 @@ struct ThreadDetailView: View {
                             .padding(.horizontal, 8)
                             .padding(.vertical, 3)
                             .background((thread.folder == .archive ? Color.indigo : thread.folder == .spam ? .orange : .red).opacity(0.22), in: Capsule())
+                            .fixedSize()
                         if thread.folder == .spam, model.decisions[threadID]?.isSpam == true {
                             Text("Moved here by the sorter")
                                 .font(.caption)
+                                .lineLimit(1)
                                 .foregroundStyle(.secondary)
                                 .help(model.decisions[threadID]?.reason ?? "")
                         }
@@ -157,12 +233,14 @@ struct ThreadDetailView: View {
 
                     Spacer()
 
-                    Button("Add Note", systemImage: "note.text.badge.plus") { addingNote = true }
-                        .help("Add a private note, with files if you like")
+                    if !actionsInIsland {
+                        Button("Add Note", systemImage: "note.text.badge.plus") { addingNote = true }
+                            .help("Add a private note, with files if you like")
 
-                    if (inboxID ?? model.selectedInboxID) != nil {
-                        Button("Add Reminder", systemImage: "bell.badge") { addingReminder = true }
-                            .help("Set a reminder or calendar event for this email")
+                        if (inboxID ?? model.selectedInboxID) != nil {
+                            Button("Add Reminder", systemImage: "bell.badge") { addingReminder = true }
+                                .help("Set a reminder or calendar event for this email")
+                        }
                     }
 
                     unsubscribeButton
@@ -174,62 +252,86 @@ struct ThreadDetailView: View {
                         .help(thread.folder == .spam
                               ? "Put this back on the board and never treat this sender as spam"
                               : "Put this back on the board")
-                    } else {
-                        Button("Archive", systemImage: "archivebox") {
-                            if let onArchive {
-                                onArchive()
-                            } else {
-                                Task { await model.archive(threadID: threadID) }
-                                onClose()
-                            }
+                    } else if !actionsInIsland {
+                        Button("Mark as Spam", systemImage: "xmark.bin") {
+                            leave { await model.markSpam(threadID: threadID) }
                         }
-                        .help("Archive (E)")
+                        .labelStyle(.iconOnly)
+                        .help("Mark as Spam (!)")
+
+                        #if os(iOS)
+                        // Tap archives; touch and hold offers Delete.
+                        Menu {
+                            Button("Move to Trash", systemImage: "trash", role: .destructive) {
+                                leave { await model.trash(threadID: threadID) }
+                            }
+                        } label: {
+                            Label("Archive", systemImage: "archivebox")
+                        } primaryAction: {
+                            archiveThis()
+                        }
+                        #else
+                        Button("Archive", systemImage: "archivebox", action: archiveThis)
+                            .help("Archive (E). Right-click to delete instead.")
+                            .contextMenu {
+                                Button("Move to Trash", systemImage: "trash", role: .destructive) {
+                                    leave { await model.trash(threadID: threadID) }
+                                }
+                            }
+                        #endif
                     }
                 }
+                #if os(iOS)
+                // A phone has no room for five labelled buttons in a row; the icons are standard ones.
+                .labelStyle(.iconOnly)
+                .font(.body)
+                #endif
             }
         }
-        .padding(16)
+        .padding(.horizontal, 16)
+        .padding(.vertical, Self.headerPadding)
     }
+
+    #if os(iOS)
+    private static let buttonSpacing: CGFloat = 20
+    private static let headerPadding: CGFloat = 12
+    #else
+    private static let buttonSpacing: CGFloat? = nil
+    private static let headerPadding: CGFloat = 16
+    #endif
 
     @ViewBuilder
     private var messages: some View {
-        let earlier = emails.filter { $0.id != expandedID }
-        let expanded = emails.first { $0.id == expandedID }
+        let merged = model.mergeCount(for: threadID) > 1
         // Merged threads (or a thread whose subject changed) need each email's subject shown.
-        let showSubjects = model.mergeCount(for: threadID) > 1 || Set(emails.map { Self.baseSubject($0.subject) }).count > 1
+        let showSubjects = merged || Set(emails.map { Self.baseSubject($0.subject) }).count > 1
 
-        if model.mergeCount(for: threadID) > 1, emails.count > 1 {
-            // A merged conversation: every email in full, newest first, in one scrolling list.
+        #if os(iOS)
+        // The reader itself scrolls here, so each email is laid out at its full height.
+        VStack(spacing: 0) {
+            ForEach(emails.reversed()) { email in
+                MessageView(email: email, stacked: true, showSubject: showSubjects && emails.count > 1)
+                if emails.count > 1 { Divider() }
+            }
+        }
+        #else
+        if emails.count > 1 {
+            // A conversation: every email in full, newest first, in one scrolling list. Nothing
+            // is folded away behind a row you have to click.
             ScrollView {
                 VStack(spacing: 0) {
                     ForEach(emails.reversed()) { email in
-                        MessageView(email: email, stacked: true, showSubject: true)
+                        MessageView(email: email, stacked: true, showSubject: showSubjects)
                         Divider()
                     }
                 }
             }
-        } else if !earlier.isEmpty {
-            ScrollView {
-                VStack(spacing: 0) {
-                    ForEach(earlier) { email in
-                        Button {
-                            expandedID = email.id
-                        } label: {
-                            CollapsedMessageRow(email: email, showSubject: showSubjects)
-                        }
-                        .buttonStyle(.plain)
-                        Divider()
-                    }
-                }
-            }
-            .frame(maxHeight: min(CGFloat(earlier.count) * 64, 200))
-        }
-
-        if let expanded, !(model.mergeCount(for: threadID) > 1 && emails.count > 1) {
+        } else if let email = emails.first {
             // No `.id`: the same web view is reused from one email to the next, which is far
             // quicker than building a new one. `MessageView` keys its own state by email.
-            MessageView(email: expanded, showSubject: showSubjects)
+            MessageView(email: email, showSubject: showSubjects)
         }
+        #endif
     }
 
     /// The subject without reply/forward prefixes, so "Re: Lunch" and "Lunch" count as the same.
@@ -246,17 +348,15 @@ struct ThreadDetailView: View {
         // email appears at once with no spinner.
         if let ready = model.readyEmails(in: threadID, inboxID: inboxID) {
             emails = ready
-            expandedID = ready.last?.id
             isLoading = false
-            await model.setRead(true, threadID: threadID)
+            if isActive { await model.setRead(true, threadID: threadID) }
             return
         }
         isLoading = true
         do {
             emails = try await model.emails(in: threadID, inboxID: inboxID)
-            expandedID = emails.last?.id
             isLoading = false
-            await model.setRead(true, threadID: threadID)
+            if isActive { await model.setRead(true, threadID: threadID) }
         } catch is CancellationError {
             return
         } catch {
@@ -288,33 +388,6 @@ private struct LaneLabelStyle: LabelStyle {
             Circle().fill(color).frame(width: 8, height: 8)
             configuration.title
         }
-    }
-}
-
-private struct CollapsedMessageRow: View {
-    let email: ThreadEmail
-    var showSubject = false
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 2) {
-            if showSubject {
-                Text(email.subject?.isEmpty == false ? email.subject! : "(no subject)")
-                    .font(.system(.subheadline, weight: .semibold))
-                    .lineLimit(1)
-            }
-            HStack {
-                Text(email.sender.displayName).font(.system(.subheadline, design: .rounded, weight: .semibold))
-                Spacer()
-                Text(email.receivedAt.mailboxStyle).font(.caption).foregroundStyle(.secondary)
-            }
-            Text(email.snippet)
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
-        }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 10)
-        .contentShape(Rectangle())
     }
 }
 
@@ -350,6 +423,15 @@ struct MessageView: View {
                         .padding(.bottom, 2)
                 }
                 HStack(alignment: .firstTextBaseline) {
+                    #if os(iOS)
+                    // One line for who and when; the address goes underneath, where it has room.
+                    Text(email.sender.displayName).font(.system(.subheadline, design: .rounded, weight: .semibold)).lineLimit(1)
+                    Spacer()
+                    Text(email.receivedAt.mailboxStyle)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize()
+                    #else
                     Text(email.sender.displayName).font(.system(.headline, design: .rounded))
                     if email.sender.name != nil {
                         Text(email.sender.address).font(.caption).foregroundStyle(.secondary)
@@ -358,6 +440,7 @@ struct MessageView: View {
                     Text(email.receivedAt.formatted(date: .abbreviated, time: .shortened))
                         .font(.caption)
                         .foregroundStyle(.secondary)
+                    #endif
                     if let imageLoad {
                         Image(systemName: imageLoad.viaProxy ? "checkmark.shield" : "photo")
                             .foregroundStyle(.secondary)
@@ -373,6 +456,11 @@ struct MessageView: View {
                         .help(smartDark ? "Show this email's original colors" : "Recolor this email for Dark Mode")
                     }
                 }
+                #if os(iOS)
+                if email.sender.name != nil {
+                    Text(email.sender.address).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                }
+                #endif
                 if !email.to.isEmpty {
                     Text("To: \(email.to.joined(separator: ", "))")
                         .font(.caption)

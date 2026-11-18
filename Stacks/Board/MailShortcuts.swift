@@ -16,9 +16,10 @@ extension View {
         trash: @escaping () -> Void,
         spam: @escaping () -> Void,
         next: @escaping () -> Void,
-        previous: @escaping () -> Void
+        previous: @escaping () -> Void,
+        selectAll: (() -> Void)? = nil
     ) -> some View {
-        modifier(MailShortcuts(isEnabled: isEnabled, archive: archive, trash: trash, spam: spam, next: next, previous: previous))
+        modifier(MailShortcuts(isEnabled: isEnabled, archive: archive, trash: trash, spam: spam, next: next, previous: previous, selectAll: selectAll))
     }
 }
 
@@ -29,11 +30,21 @@ private struct MailShortcuts: ViewModifier {
     let spam: () -> Void
     let next: () -> Void
     let previous: () -> Void
+    /// ⌘A on the board. `nil` where there are no cards to pick (a folder, the palette up).
+    let selectAll: (() -> Void)?
 
     func body(content: Content) -> some View {
         #if os(macOS)
         content.background {
             KeyMonitor { event in
+                // ⌘A picks cards. Text fields never get here (the monitor skips them), and an
+                // email being read keeps ⌘A for selecting its own text.
+                if let selectAll, event.charactersIgnoringModifiers?.lowercased() == "a",
+                   event.modifierFlags.intersection(.deviceIndependentFlagsMask).subtracting([.function, .numericPad, .capsLock]) == .command,
+                   !String(describing: type(of: event.window?.firstResponder as Any)).contains("WK") {
+                    selectAll()
+                    return true
+                }
                 guard isEnabled else { return false }
                 // Any modifier other than Fn (which Forward Delete on laptops uses) means it's
                 // someone else's shortcut.
@@ -76,6 +87,9 @@ private struct MailShortcuts: ViewModifier {
             }
             .disabled(!isEnabled)
             .hidden()
+            if let selectAll {
+                Button("Select All", action: selectAll).keyboardShortcut("a", modifiers: .command).hidden()
+            }
         }
         #endif
     }
@@ -122,3 +136,45 @@ private struct KeyMonitor: NSViewRepresentable {
     }
 }
 #endif
+
+extension View {
+    /// Return, Enter or Escape dismisses a one-button alert. On the Mac a lone "OK" doesn't
+    /// reliably answer to both keys, so while the alert is up they're caught here.
+    func alertDismissesWithKeys(isShowing: Bool, dismiss: @escaping () -> Void) -> some View {
+        modifier(AlertKeys(isShowing: isShowing, dismiss: dismiss))
+    }
+}
+
+private struct AlertKeys: ViewModifier {
+    let isShowing: Bool
+    let dismiss: () -> Void
+    #if os(macOS)
+    @State private var monitor: Any?
+    #endif
+
+    func body(content: Content) -> some View {
+        #if os(macOS)
+        content
+            .onChange(of: isShowing, initial: true) { _, showing in
+                stopWatching()
+                guard showing else { return }
+                monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
+                    // Return, keypad Enter, Escape.
+                    guard [36, 76, 53].contains(event.keyCode) else { return event }
+                    dismiss()
+                    return nil
+                }
+            }
+            .onDisappear(perform: stopWatching)
+        #else
+        content
+        #endif
+    }
+
+    #if os(macOS)
+    private func stopWatching() {
+        if let monitor { NSEvent.removeMonitor(monitor) }
+        monitor = nil
+    }
+    #endif
+}

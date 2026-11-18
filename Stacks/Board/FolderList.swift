@@ -29,26 +29,28 @@ struct FolderList: View {
             if loaded == nil {
                 ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if shown.isEmpty {
-                ContentUnavailableView {
-                    Label(filter.isEmpty ? emptyTitle : "No matches", systemImage: filter.isEmpty ? folder.systemImage : "magnifyingglass")
-                } description: {
-                    Text(filter.isEmpty ? emptyDetail : "Nothing loaded here matches. Press ⌘K to search the full text of all mail, \(folder.title) included.")
-                }
+                QuietEmptyState(
+                    title: filter.isEmpty ? emptyTitle : "No matches",
+                    detail: filter.isEmpty ? emptyDetail : "Nothing loaded here matches. Press ⌘K to search the full text of all mail, \(folder.title) included.",
+                    systemImage: filter.isEmpty ? folder.systemImage : "magnifyingglass"
+                )
             } else {
                 ScrollView {
                     LazyVStack(spacing: 0) {
                         ForEach(shown) { thread in
                             row(thread)
-                                .transition(.opacity.combined(with: .scale(scale: 0.96)))
+                                .transition(.blurReplace.combined(with: .scale(0.97)))
                             Divider().padding(.leading, 30)
                         }
                     }
                     .frame(maxWidth: 820)
                     .frame(maxWidth: .infinity)
-                    .animation(.snappy(duration: 0.25), value: shown.map(\.id))
+                    .animation(.smooth(duration: 0.3), value: shown.map(\.id))
                 }
             }
         }
+        // The header stays at the top whatever is (or isn't) below it.
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .background(Color.columnBackground.opacity(0.4))
         // Reloads each time the folder is shown, so it reflects what just happened on the board.
         .task(id: "\(folder.rawValue) \(model.selectedInboxID ?? "")") { await model.loadFolder(folder) }
@@ -74,7 +76,7 @@ struct FolderList: View {
         HStack(spacing: 10) {
             Image(systemName: folder.systemImage).foregroundStyle(.secondary)
             Text(folder.title).font(.system(.title2, design: .rounded, weight: .bold))
-            if let count {
+            if let count, count > 0 {
                 Text(count >= 200 ? "200+" : "\(count)")
                     .font(.system(.subheadline, design: .rounded, weight: .medium))
                     .monospacedDigit()
@@ -82,6 +84,8 @@ struct FolderList: View {
             }
             if model.loadingFolders.contains(folder), count != nil { ProgressView().controlSize(.small) }
             Spacer()
+            // Nothing to filter in an empty folder.
+            if (count ?? 0) > 0 || !filter.isEmpty {
             HStack(spacing: 6) {
                 Image(systemName: "line.3.horizontal.decrease").foregroundStyle(.secondary)
                 TextField("Filter by sender or subject", text: $filter)
@@ -97,6 +101,7 @@ struct FolderList: View {
             .padding(.vertical, 6)
             .background(.fill.tertiary, in: Capsule())
             .frame(maxWidth: 280)
+            }
         }
         .padding(.horizontal, 20)
         .padding(.vertical, 12)

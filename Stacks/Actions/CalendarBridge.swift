@@ -5,13 +5,14 @@ import Foundation
 /// devices through iCloud, with Apple's own notifications.
 final class CalendarBridge {
     enum BridgeError: LocalizedError {
-        case remindersDenied, calendarDenied, noCalendar
+        case remindersDenied, calendarDenied, noCalendar, reminderMissing
 
         var errorDescription: String? {
             switch self {
             case .remindersDenied: "Stacks doesn't have access to Reminders. Allow it in System Settings → Privacy & Security → Reminders."
             case .calendarDenied: "Stacks can't add to Calendar. Allow it in System Settings → Privacy & Security → Calendars."
             case .noCalendar: "There's no default calendar to add events to."
+            case .reminderMissing: "That reminder isn't in the Reminders app any more."
             }
         }
     }
@@ -69,6 +70,43 @@ final class CalendarBridge {
 
         try store.save(event, span: .thisEvent, commit: true)
         return event.eventIdentifier ?? event.calendarItemIdentifier
+    }
+
+    /// A reminder as the Reminders app has it now.
+    nonisolated struct ReminderState: Sendable {
+        let id: String
+        /// The thread its "Open in Stacks" link points at, which survives the reminder being
+        /// moved to another list or given a new identifier by a sync.
+        let threadID: String?
+        let isCompleted: Bool
+        let completedAt: Date?
+    }
+
+    /// Every reminder's state, or `nil` if Stacks hasn't been given access to Reminders (this
+    /// never asks; access is requested the first time you add a reminder).
+    nonisolated static func reminderStates() async -> [ReminderState]? {
+        guard EKEventStore.authorizationStatus(for: .reminder) == .fullAccess else { return nil }
+        let store = EKEventStore()
+        let predicate = store.predicateForReminders(in: nil)
+        return await withCheckedContinuation { continuation in
+            store.fetchReminders(matching: predicate) { reminders in
+                continuation.resume(returning: reminders?.map { reminder in
+                    ReminderState(
+                        id: reminder.calendarItemIdentifier,
+                        threadID: reminder.url.flatMap(DeepLink.parse)?.threadID,
+                        isCompleted: reminder.isCompleted,
+                        completedAt: reminder.completionDate
+                    )
+                })
+            }
+        }
+    }
+
+    /// Ticks a reminder off (or back on) in the Reminders app.
+    func setReminder(id: String, completed: Bool) throws {
+        guard let reminder = store.calendarItem(withIdentifier: id) as? EKReminder else { throw BridgeError.reminderMissing }
+        reminder.isCompleted = completed
+        try store.save(reminder, commit: true)
     }
 
     /// The "Stacks" list in Reminders, created next to your default list the first time.

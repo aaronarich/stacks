@@ -33,9 +33,13 @@ the owner running it in Xcode; say plainly when something is compiled but not ru
 - **Sans-serif only** (the owner tried a serif and rejected it). Mail text is plain San
   Francisco; rounded (`design: .rounded`) is for what Stacks says about it: lane names, counts,
   chips. Board text goes through `Font.scaled(_:_:weight:design:)`.
-- **Motion answers an action** (a card filed, a lane targeted, the palette opening). The one
-  flourish is `SparkleBurst` on cards the sorter just filed (`AppModel.justSorted`). Decorative
-  motion must respect Reduce Motion.
+- **Motion answers an action** (a card filed, a lane targeted, the palette opening) and is soft:
+  glows and blurs rather than hard outlines and snaps (the owner asked for this). The shared
+  pieces are in `Support/Glow.swift` (`softGlow`, `auroraBorder`, `shimmers`, `breathingGlow`) and
+  `Board/UnreadEdgeGlow.swift`; use them rather than inventing new effects. Continuous motion
+  only runs while something is happening (sorting, a search out, unread mail off-screen), plus
+  the empty Inbox's quiet breath. `SparkleBurst` plays on cards the sorter just filed
+  (`AppModel.justSorted`). All of it must respect Reduce Motion.
 - Optimistic updates: change local state, call Resend, roll back and set `errorMessage` on failure.
 
 ## Things that are easy to get wrong
@@ -53,6 +57,13 @@ the owner running it in Xcode; say plainly when something is compiled but not ru
   `AppModel` methods so it applies to every member of a merged group.
 - **Sorting memory**: only moves the user makes (`byUser: true`) are recorded as filing examples.
   Automatic moves must pass `byUser: false`.
+- **`async` runs on the caller's actor here** (approachable concurrency is on). A `nonisolated`
+  async function called from a view or `AppModel` still runs on the main thread. Heavy work
+  (parsing, image decoding, big string edits) must be marked `@concurrent`, as in
+  `PrivateImageLoader` and `ArchiveImporter`; forgetting it froze scrolling while images loaded.
+- **iPhone reader**: `ThreadPager` (in `BoardView.swift`) pages between a stack's emails and owns
+  the floating action bar; `ThreadDetailView` scrolls as a whole there. Trash is the bar's tap,
+  Archive its long-press. The pager ignores the keyboard on purpose.
 - **Foundation Models / ClaudeForFoundationModels** are new APIs; copy the calling pattern in
   `TriageEngine` and `SearchPlanner` (dynamic schema with string properties) rather than guessing.
 
@@ -62,7 +73,8 @@ Set these up on each machine; none of it is committed.
 
 - **Resend API key** (Full access) and optional **Claude API key**: pasted into the app's Settings,
   stored in the Keychain.
-- **Privacy proxy**: the Worker's address and token go in Settings → Privacy.
+- **Privacy proxy**: the Worker's address (`https://stacks-proxy.aarich.dev`) and token go in
+  Settings → Privacy. The WAF rule that guards it is in Cloudflare, not this repo (see the README).
 - **iCloud Mail archive**: the address and app-specific password go in Settings → iCloud Mail
   Archive. The imported archive itself is per device and is not synced or committed.
 - **Mail cache, sorting memory, merges, notes**: on each device (see `LocalStore`,
@@ -70,14 +82,16 @@ Set these up on each machine; none of it is committed.
 
 ## Pending: first real runs
 
-- **Privacy proxy** (`Proxy/worker.js`: images and link unwrapping). Checked in Node, **never
-  deployed** as of 2026-11-17. Deploy from `Proxy/` with the commands in the README.
+- **Privacy proxy** (`Proxy/worker.js`: images and link unwrapping). Deployed and in use since
+  2026-11-18 at `stacks-proxy.aarich.dev`; no longer pending. Proxy requests must send the
+  `Stacks/` User-Agent (`PrivacyProxy.userAgent`) or the WAF rule blocks them.
 - **iCloud Mail archive** (`Archive/`). Entirely on-device: `IMAPClient` → `MIMEParser` →
   `ArchiveStore` (SQLite + FTS5 in Application Support). It deliberately does not use Cloudflare.
-  **Never run against real iCloud.** What has been checked: `MIMEParser` on sample messages,
-  `IMAPClient` against a local stand-in server (`IMAPClient(host:port:tls: false)` talks plain
-  TCP for that), and `ArchiveStore` end to end. Each compiles standalone with `swiftc` alongside
-  the model files it uses, which is how to re-test them.
+  First real import done on the Mac on 2026-11-18 (19,988 messages, 2.2 GB); no longer pending
+  there, not yet run on the iPhone. iCloud quirk found then: list a folder with `UID FETCH`, not
+  a combined `UID SEARCH` (iCloud answered that with no matches). To re-test the pieces without
+  iCloud: `IMAPClient(host:port:tls: false)` talks plain TCP to a local stand-in server, and each
+  file compiles standalone with `swiftc` alongside the model files it uses.
 
 ## Pending: iCloud sync
 

@@ -2,9 +2,20 @@ import Foundation
 
 /// Lane details that Resend labels can't hold: the description the AI sorts by, and column order.
 /// Keyed by label ID. Saved on this device and mirrored through iCloud (`CloudStore`).
+/// A lane's clean-up rule: mail that has sat there longer than `days` is moved to Trash.
+nonisolated struct LaneExpiry: Codable, Hashable, Sendable {
+    static let choices = [3, 7, 14, 30, 60, 90]
+
+    var days: Int
+    /// Only clear out mail that was never opened; anything you've read stays.
+    var unreadOnly = false
+}
+
 nonisolated struct LaneSettings: Codable, Hashable, Sendable {
     var descriptions: [String: String] = [:]
     var order: [String] = []
+    /// Lanes that clean themselves up. Optional so settings saved before this existed still load.
+    var expiry: [String: LaneExpiry]?
     /// When you last changed these. The newer copy wins between devices. `nil` for settings
     /// saved before syncing existed.
     var modifiedAt: Date?
@@ -21,6 +32,7 @@ nonisolated struct LaneSettings: Codable, Hashable, Sendable {
             result.descriptions[id] = text
         }
         result.order += order.filter { !result.order.contains($0) }
+        result.expiry = (expiry ?? [:]).merging(result.expiry ?? [:]) { _, theirs in theirs }
         if result != remote || remote.modifiedAt == nil { result.modifiedAt = .now }
         return result
     }

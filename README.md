@@ -72,11 +72,49 @@ wrangler deploy
 openssl rand -hex 32 | tee /dev/tty | wrangler secret put PROXY_TOKEN   # prints the token; paste it into Settings
 ```
 
-**Merged threads.** Resend has no merge, so it lives in Stacks (`Annotations`). ⌘-click cards (or
-right-click → *Select to Merge*), then *Merge*. The group shows as one card and one conversation,
+It's served only from the custom domain in `Proxy/wrangler.jsonc` (`workers.dev` is off), behind a
+WAF custom rule on that zone that blocks any request to the hostname that doesn't have a `Stacks/`
+User-Agent and a bearer token of the right length; the Worker then checks the token itself. The rule
+is not in this repo: it lives in the zone's custom firewall ruleset. To use your own domain, change
+the route and create the same rule for your hostname:
+
+```
+(http.host eq "stacks-proxy.aarich.dev" and not (starts_with(http.user_agent, "Stacks/") and len(http.request.headers["authorization"][0]) eq 71))
+```
+
+**Selecting several cards.** ⌘-click picks cards without opening them; ⇧-click picks everything from
+the last-clicked card (or the open email) to the one you click, within a lane. On iPhone and iPad,
+right-click or long-press → *Select*. ⌘A picks every card in the lane you're working in, and the whole board if pressed again. While anything is picked, plain clicks keep picking, and a bar
+at the bottom offers *Move to*, *Mark as Read/Unread*, *Archive*, *Mark as Spam*, *Move to Trash*, and
+*Merge*. Right-clicking a picked card shows the same actions, dragging one drags them all into a
+lane, and E, ! and Delete act on the picked cards. Esc clears the selection. Bulk actions are the
+single-card actions run a few at a time (`AppModel` "Bulk actions"), so merged groups, rollback on
+failure, and sorting memory work the same.
+
+**Merged threads.** Resend has no merge, so it lives in Stacks (`Annotations`). Pick the cards (above),
+then *Merge*. The group shows as one card and one conversation,
 with every thread's emails in date order; moving, archiving, and read state apply to all of them.
 Merging pulls the threads into the most recent one's lane. In Resend they stay separate threads.
 *Unmerge* is in the card menu, the reader, and ⌘K.
+
+**Suggested lane descriptions.** *Edit Lane → Suggest from This Lane's Mail* has Claude (the
+on-device model if there's no key) read what you've filed in the lane, and how your other lanes are
+described, and write a description that will get similar mail sorted there (`Triage/LaneDescriber`).
+It fills in the field; nothing is kept until you save, and *Undo* brings your own text back.
+
+**Lane clean-up.** A lane can clear itself out: *Edit Lane → Clean Up → Delete mail older than*
+3 to 90 days, optionally only mail you never opened. After each refresh, mail past the limit moves
+to Trash (Resend keeps it 30 days). Age counts from the newest email in the thread; mail with a note
+is never cleared. The rule is kept in `LaneSettings.expiry`; the work is `AppModel.expireOldMail`.
+
+**Notes and To-Dos tabs.** Next to Board in the toolbar. *Notes* (`Board/NotesList.swift`) lists every
+note in the inbox, newest first; click one to open its email. *To-Dos* (`Board/TodoBoard.swift`) lays
+out mail with something to do as four stacks: *Suggested* (found, not added), *To-Dos* (in Reminders,
+open), *Events* (in Calendar, still ahead) and *Completed*. Reminders decide what's done: tick one off
+in the Reminders app and it moves to Completed here; tick it here and it's completed there
+(`ActionsModel.syncReminders`, which runs on refresh, when the tab opens, and when Reminders reports
+a change). A reminder deleted in Reminders drops out of the tab. Calendar access is add-only, so an
+event counts as completed once its date has passed.
 
 **Notes.** Private notes on a thread, with file attachments (up to 50 MB each), from the note
 button in the reader or ⌘K → *Add Note*. Note text and merges are saved on the device and mirrored

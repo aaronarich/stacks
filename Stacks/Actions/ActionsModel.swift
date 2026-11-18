@@ -1,3 +1,4 @@
+import EventKit
 import Foundation
 import Observation
 
@@ -22,6 +23,7 @@ final class ActionsModel {
 
     @ObservationIgnored private let bridge = CalendarBridge()
     @ObservationIgnored private var isScanning = false
+    @ObservationIgnored private var isSyncing = false
     /// Automatic adds that failed this session (e.g. permission denied); not retried until relaunch.
     @ObservationIgnored private var autoFailed: Set<String> = []
 
@@ -30,6 +32,10 @@ final class ActionsModel {
         if let data = try? Data(contentsOf: Self.fileURL),
            let saved = try? JSONDecoder().decode([String: ActionRecord].self, from: data) {
             records = saved
+        }
+        // The Reminders app (or another device, through iCloud) changed something: catch up.
+        NotificationCenter.default.addObserver(forName: .EKEventStoreChanged, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor in await self?.syncReminders() }
         }
     }
 
@@ -49,6 +55,7 @@ final class ActionsModel {
     /// Reads recent threads that haven't been read since their last message, one at a time,
     /// pausing while sorting runs (both use the on-device model). Then applies automatic lanes.
     func scan(app: AppModel) async {
+        await syncReminders()
         guard !isScanning, let inboxID = app.selectedInboxID else { return }
         isScanning = true
         defer { isScanning = false }
@@ -92,6 +99,9 @@ final class ActionsModel {
             record.suggestion = suggestion
             record.dismissed = false
             record.threadStamp = thread.receivedAt
+            record.inboxID = inboxID
+            record.subject = thread.subject
+            record.sender = app.senderName(of: thread)
             records[thread.id] = record
             save()
         } catch {
@@ -126,6 +136,13 @@ final class ActionsModel {
             record.suggestion = suggestion
             record.addedAt = .now
             record.dismissed = false
+            record.completedAt = nil
+            record.reminderGone = nil
+            record.inboxID = inboxID
+            if let thread {
+                record.subject = thread.subject
+                record.sender = app.senderName(of: thread)
+            }
             records[threadID] = record
             save()
         } catch {
@@ -153,6 +170,69 @@ final class ActionsModel {
         record.dismissed = true
         records[threadID] = record
         save()
+    }
+
+    // MARK: The To-Dos tab
+
+    /// The cards for one stack of the To-Dos tab. Open ones are soonest first; completed ones
+    /// are most recently finished first, capped so years of history don't pile up.
+    func items(in stage: ActionStage, inboxID: String?) -> [ActionItem] {
+        let found = records.compactMap { threadID, record -> ActionItem? in
+            guard record.stage == stage, let suggestion = record.suggestion else { return nil }
+            // Records from before inboxes were noted show everywhere.
+            guard record.inboxID == nil || record.inboxID == inboxID else { return nil }
+            return ActionItem(id: threadID, record: record, suggestion: suggestion)
+        }
+        if stage == .completed {
+            let finished: (ActionItem) -> Date = { $0.record.completedAt ?? $0.suggestion.start }
+            return Array(found.sorted { (finished($0), $0.id) > (finished($1), $1.id) }.prefix(60))
+        }
+        return found.sorted { ($0.suggestion.start, $0.id) < ($1.suggestion.start, $1.id) }
+    }
+
+    /// Brings each to-do in line with the Reminders app: done there is done here, un-done
+    /// there is open again here, deleted there drops out of the tab. Does nothing (and never
+    /// prompts) if Stacks has no reminders or no access to Reminders.
+    func syncReminders() async {
+        guard !isSyncing, records.values.contains(where: { $0.reminderID != nil }) else { return }
+        isSyncing = true
+        defer { isSyncing = false }
+        guard let states = await CalendarBridge.reminderStates() else { return }
+
+        let byID = Dictionary(states.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        let byThread = Dictionary(states.compactMap { state in state.threadID.map { ($0, state) } }, uniquingKeysWith: { first, _ in first })
+
+        var changed = false
+        for (threadID, old) in records {
+            guard let reminderID = old.reminderID else { continue }
+            var record = old
+            if let state = byID[reminderID] ?? byThread[threadID] {
+                record.reminderID = state.id
+                record.reminderGone = nil
+                record.completedAt = state.isCompleted ? (state.completedAt ?? old.completedAt ?? .now) : nil
+            } else {
+                record.reminderGone = true
+            }
+            if record != old {
+                records[threadID] = record
+                changed = true
+            }
+        }
+        if changed { save() }
+    }
+
+    /// Ticks a to-do off (or back on) from Stacks, in the Reminders app too.
+    func setCompleted(_ done: Bool, threadID: String) {
+        guard var record = records[threadID], let reminderID = record.reminderID else { return }
+        do {
+            try bridge.setReminder(id: reminderID, completed: done)
+            record.completedAt = done ? .now : nil
+            records[threadID] = record
+            save()
+        } catch {
+            errorMessage = error.localizedDescription
+            Task { await syncReminders() }
+        }
     }
 
     // MARK: Storage

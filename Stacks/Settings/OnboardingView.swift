@@ -54,6 +54,7 @@ struct OnboardingView: View {
         } message: {
             Text(model.errorMessage ?? "")
         }
+        .alertDismissesWithKeys(isShowing: model.errorMessage != nil) { model.errorMessage = nil }
     }
 
     private func connect() {
