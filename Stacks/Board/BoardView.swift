@@ -19,15 +19,16 @@ struct BoardView: View {
 
     /// What the window is showing: the board, one of the collected views, or a folder.
     private enum Place: Hashable {
-        case board, notes, todos, folder(Folder)
+        case board, notes, todos, analytics, folder(Folder)
 
-        static let all: [Place] = [.board, .notes, .todos, .folder(.archive), .folder(.spam), .folder(.trash)]
+        static let all: [Place] = [.board, .notes, .todos, .analytics, .folder(.archive), .folder(.spam), .folder(.trash)]
 
         var title: String {
             switch self {
             case .board: "Board"
             case .notes: "Notes"
             case .todos: "To-Dos"
+            case .analytics: "Analytics"
             case .folder(let folder): folder.title
             }
         }
@@ -37,6 +38,7 @@ struct BoardView: View {
             case .board: "rectangle.split.3x1"
             case .notes: "note.text"
             case .todos: "checklist"
+            case .analytics: "chart.bar.xaxis"
             case .folder(let folder): folder.systemImage
             }
         }
@@ -247,6 +249,7 @@ struct BoardView: View {
         case .board: board
         case .notes: NotesList(selectedThreadID: $selectedThreadID)
         case .todos: TodoBoard(selectedThreadID: $selectedThreadID)
+        case .analytics: AnalyticsView()
         case .folder(let folder): FolderList(folder: folder, selectedThreadID: $selectedThreadID)
         }
     }
@@ -633,7 +636,7 @@ struct BoardView: View {
             #else
             .pickerStyle(.menu)
             #endif
-            .help("Switch between the board, your notes and to-dos, and mail that has left the board")
+            .help("Switch between the board, your notes and to-dos, analytics, and mail that has left the board")
         }
 
         if let progress = model.sortProgress {

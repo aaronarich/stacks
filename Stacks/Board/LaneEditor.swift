@@ -208,11 +208,8 @@ struct LaneEditor: View {
                     await model.setExpiry(expiryRule, laneID: created.id)
                 }
             case .edit(let lane):
-                ok = await model.updateLane(lane, name: trimmedName, colorHex: colorHex, description: trimmedDescription)
-                if ok {
-                    actions.setAutomatic(automaticActions, laneID: lane.id)
-                    await model.setExpiry(expiryRule, laneID: lane.id)
-                }
+                ok = await model.editLane(lane, name: trimmedName, colorHex: colorHex, description: trimmedDescription, expiry: expiryRule)
+                if ok { actions.setAutomatic(automaticActions, laneID: lane.id) }
             }
             if ok { await actions.applyAutomatic(app: model) }
             isSaving = false

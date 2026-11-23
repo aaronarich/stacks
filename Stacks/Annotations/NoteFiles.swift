@@ -12,11 +12,15 @@ nonisolated enum NoteFiles {
 
     private static let localRoot = AnnotationStore.root.appending(path: "files")
     private static let cloudRoot = OSAllocatedUnfairLock<URL?>(initialState: nil)
+    /// Files of deleted notes, kept so Undo can bring them back. On this device only, and
+    /// emptied at launch: the undo history doesn't outlive the app, so nothing can need them then.
+    private static let stashRoot = AnnotationStore.root.appending(path: "files-deleted")
 
     /// Looks for the iCloud container (off the main thread; the lookup can block) and moves any
     /// device-only files into it. Call once at launch.
     static func start() {
         Task.detached(priority: .utility) {
+            try? FileManager.default.removeItem(at: stashRoot)
             guard let container = FileManager.default.url(forUbiquityContainerIdentifier: nil) else { return }
             let root = container.appending(path: "Documents/NoteFiles")
             try? FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
@@ -56,10 +60,34 @@ nonisolated enum NoteFiles {
         return url
     }
 
-    static func delete(_ attachment: NoteAttachment) {
-        try? FileManager.default.removeItem(at: localRoot.appending(path: attachment.storedName))
-        if let cloud = cloudRoot.withLock({ $0 }) {
-            try? FileManager.default.removeItem(at: cloud.appending(path: attachment.storedName))
+    /// Moves a deleted note's file aside (see `stashRoot`). Call off the main thread.
+    static func stash(_ attachment: NoteAttachment) {
+        let fileManager = FileManager.default
+        try? fileManager.createDirectory(at: stashRoot, withIntermediateDirectories: true)
+        let stashed = stashRoot.appending(path: attachment.storedName)
+        let local = localRoot.appending(path: attachment.storedName)
+        if fileManager.fileExists(atPath: local.path) {
+            try? fileManager.moveItem(at: local, to: stashed)
+        } else if let cloud = cloudRoot.withLock({ $0 }) {
+            let url = cloud.appending(path: attachment.storedName)
+            // A file that's only in iCloud so far can't be moved down; it's just deleted.
+            if (try? fileManager.setUbiquitous(false, itemAt: url, destinationURL: stashed)) == nil {
+                try? fileManager.removeItem(at: url)
+            }
+        }
+    }
+
+    /// Puts a stashed file back where note files live. Call off the main thread.
+    static func unstash(_ attachment: NoteAttachment) {
+        let fileManager = FileManager.default
+        let stashed = stashRoot.appending(path: attachment.storedName)
+        guard fileManager.fileExists(atPath: stashed.path) else { return }
+        try? fileManager.createDirectory(at: root, withIntermediateDirectories: true)
+        let destination = root.appending(path: attachment.storedName)
+        if cloudRoot.withLock({ $0 }) != nil {
+            try? fileManager.setUbiquitous(true, itemAt: stashed, destinationURL: destination)
+        } else {
+            try? fileManager.moveItem(at: stashed, to: destination)
         }
     }
 }

@@ -79,6 +79,16 @@ nonisolated enum LocalStore {
         write(memory, to: supportRoot.appending(path: "\(safe(inboxID))/triage.json"))
     }
 
+    // MARK: Analytics
+
+    static func loadStats(inboxID: String) -> MailStats? {
+        read(MailStats.self, from: supportRoot.appending(path: "\(safe(inboxID))/stats.json"))
+    }
+
+    static func saveStats(_ stats: MailStats, inboxID: String) {
+        writer.async { write(stats, to: supportRoot.appending(path: "\(safe(inboxID))/stats.json")) }
+    }
+
     /// Removes everything Stacks stored on this device (used when disconnecting).
     static func removeAll() {
         try? FileManager.default.removeItem(at: cacheRoot)

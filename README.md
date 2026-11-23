@@ -116,6 +116,27 @@ in the Reminders app and it moves to Completed here; tick it here and it's compl
 a change). A reminder deleted in Reminders drops out of the tab. Calendar access is add-only, so an
 event counts as completed once its date has passed.
 
+**Undo (⌘Z) and Redo (⇧⌘Z).** Edit → Undo takes back your last action, and the menu names it
+("Undo Archive"): moving cards (one, a selection, or a drag), Mark as Read/Unread, Archive, Trash,
+Spam and Not Spam, Move to Inbox, Merge and Unmerge, adding or deleting a note, moving a lane left
+or right, saving a lane's edits (including mail its new clean-up rule cleared), and a whole
+*Sort Inbox* run. Undoing a filing also takes it out of the sorting memory, and undoing Mark as
+Spam forgets the sender. While a text field has focus, ⌘Z undoes your typing instead. What's not
+undoable: what the sorter and lane clean-up do by themselves, marking an email read by opening
+it, creating or deleting a lane, unsubscribing, and reminders and calendar events. The history is
+per inbox and lasts until you quit (`App/UndoHistory.swift`; each action in `AppModel` hands it
+the step that reverses it). A deleted note's files wait in `StacksUserData/files-deleted` until
+the next launch, so undoing the delete can bring them back.
+
+**Analytics tab.** Next to To-Dos. How much new mail came in, how much the sorter moved into lanes or
+Spam, how much it left for you, and who made each call: *Known sender* (no model: the sender's
+mail already has a home), the *On-device AI*, or *Claude*. The chart shows each day (each week past
+two months): bars for mail sorted, split by who sorted it, and a line for new mail. Hover or drag
+over it for the numbers. Counting starts the first time a device opens the inbox, so there's no
+history before that, and each device counts on its own (`Triage/MailStats.swift`, saved in
+Application Support). New mail counts conversations, not each reply. Mail you file yourself isn't
+counted as sorted. Undoing a *Sort Inbox* takes its moves back out of the counts.
+
 **Notes.** Private notes on a thread, with file attachments (up to 50 MB each), from the note
 button in the reader or ⌘K → *Add Note*. Note text and merges are saved on the device and mirrored
 through iCloud key-value storage; attachment files go in the app's iCloud Drive container when

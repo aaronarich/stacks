@@ -42,6 +42,21 @@ nonisolated struct TriageMemory: Codable, Hashable, Sendable {
         }
     }
 
+    /// Where a sender stands: `true` for spam, `false` for trusted, `nil` for neither.
+    func spamStatus(of sender: String) -> Bool? {
+        isSpammer(sender) ? true : isTrusted(sender) ? false : nil
+    }
+
+    /// Puts a sender back where they stood, for Undo.
+    mutating func setSpamStatus(_ status: Bool?, sender: String) {
+        if let status {
+            recordSpam(status, sender: sender)
+        } else {
+            spamSenders?.remove(sender.lowercased())
+            trustedSenders?.remove(sender.lowercased())
+        }
+    }
+
     /// Combines this device's memory with iCloud's: everything either one knows.
     func merged(with remote: TriageMemory) -> TriageMemory {
         var result = self
@@ -60,9 +75,17 @@ nonisolated struct TriageMemory: Codable, Hashable, Sendable {
         return result
     }
 
-    mutating func record(sender: String, subject: String, laneID: String?) {
-        examples.append(FilingExample(sender: sender.lowercased(), subject: String(subject.prefix(120)), laneID: laneID, date: .now))
+    @discardableResult
+    mutating func record(sender: String, subject: String, laneID: String?) -> FilingExample {
+        let example = FilingExample(sender: sender.lowercased(), subject: String(subject.prefix(120)), laneID: laneID, date: .now)
+        examples.append(example)
         if examples.count > Self.maxExamples { examples.removeFirst(examples.count - Self.maxExamples) }
+        return example
+    }
+
+    /// Takes back a filing that was undone, so the sorter doesn't learn from it.
+    mutating func forget(_ example: FilingExample) {
+        if let index = examples.lastIndex(of: example) { examples.remove(at: index) }
     }
 
     func hasHistory(sender: String) -> Bool {

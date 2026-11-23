@@ -19,6 +19,7 @@ struct StacksApp: App {
         #if os(macOS)
         .defaultSize(width: 1320, height: 840)
         .commands {
+            UndoCommands(model: model)
             PaletteCommands()
             CommandGroup(after: .toolbar) {
                 Button("Refresh") { Task { await model.refresh() } }
@@ -45,6 +46,9 @@ struct StacksApp: App {
                 }
             }
         }
+        #else
+        // A hardware keyboard's ⌘Z and ⇧⌘Z on iPad and iPhone.
+        .commands { UndoCommands(model: model) }
         #endif
 
         #if os(macOS)

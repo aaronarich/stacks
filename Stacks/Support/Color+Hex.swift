@@ -12,6 +12,19 @@ extension Color {
         )
     }
 
+    /// A color with its own step for dark mode (chart series are picked for each surface).
+    init(light: String, dark: String) {
+        #if os(macOS)
+        self.init(nsColor: NSColor(name: nil) { appearance in
+            NSColor(Color(hex: appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua ? dark : light))
+        })
+        #else
+        self.init(uiColor: UIColor { traits in
+            UIColor(Color(hex: traits.userInterfaceStyle == .dark ? dark : light))
+        })
+        #endif
+    }
+
     static var cardBackground: Color {
         #if os(macOS)
         Color(nsColor: .controlBackgroundColor)

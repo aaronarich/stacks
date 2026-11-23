@@ -89,11 +89,19 @@ final class AppModel {
     /// A thread whose reader should open its reminder editor (the phone's floating action bar asks).
     var reminderRequest: String?
 
+    /// New mail and what the sorter did with it, for the Analytics tab. This device only.
+    private(set) var stats = MailStats()
+
     /// Your merges and notes for the open inbox.
     private(set) var annotations = Annotations()
 
     /// Threads opened from search that aren't on the board, so the reader can show and act on them.
     private(set) var offBoard: [String: ThreadSummary] = [:]
+
+    /// What ⌘Z and ⇧⌘Z take back and put back: the actions you take, not the sorter's.
+    let history = UndoHistory()
+    /// Moves of note files (aside on delete, back on undo), in the order they were asked for.
+    @ObservationIgnored private var noteFileWork: Task<Void, Never>?
 
     private var laneSettings = LaneSettings()
     @ObservationIgnored private var triageMemory = TriageMemory()
@@ -132,6 +140,14 @@ final class AppModel {
         decisions = [:]
         offBoard = [:]
         annotations = inboxID.map(AnnotationStore.load(inboxID:)) ?? Annotations()
+        if let inboxID, let saved = LocalStore.loadStats(inboxID: inboxID) {
+            stats = saved
+        } else {
+            // The first look at an inbox starts the count, so mail already sitting there isn't
+            // counted as new.
+            stats = MailStats()
+            if let inboxID { LocalStore.saveStats(stats, inboxID: inboxID) }
+        }
         mergeFromCloud()
         // Warm the saved board's messages straight away; the refresh that follows tops it up.
         if let inboxID { prefetchEmails(inboxID: inboxID) }
@@ -188,6 +204,11 @@ final class AppModel {
     private func saveBoard() {
         guard let selectedInboxID else { return }
         LocalStore.saveBoard(BoardSnapshot(labels: labels, threads: threads, savedAt: .now), inboxID: selectedInboxID)
+    }
+
+    private func saveStats() {
+        guard let selectedInboxID else { return }
+        LocalStore.saveStats(stats, inboxID: selectedInboxID)
     }
 
     private func saveTriageMemory() {
@@ -265,28 +286,53 @@ final class AppModel {
 
     func mergeCount(for threadID: String) -> Int { members(of: threadID).count }
 
+    /// The threads an action on these cards touches: each one and everything merged with it.
+    private func expand(_ threadIDs: [String]) -> [String] {
+        var seen = Set<String>()
+        return threadIDs.flatMap(members(of:)).filter { seen.insert($0).inserted }
+    }
+
     /// Merges the threads (and anything already merged with them) into one conversation, and
     /// brings them all into the lane of the most recent one so the group has a single home.
     func merge(threadIDs: [String]) async {
-        var ids: [String] = []
-        for id in threadIDs.flatMap(members(of:)) where !ids.contains(id) { ids.append(id) }
-        guard ids.count >= 2 else { return }
+        await history.perform { await applyMerge(threadIDs) }
+    }
 
-        annotations.merges.removeAll { group in group.threadIDs.contains(where: ids.contains) }
-        annotations.merges.append(MergeGroup(id: UUID().uuidString, threadIDs: ids))
-        annotations.mergesModifiedAt = .now
-        saveAnnotations()
+    private func applyMerge(_ threadIDs: [String]) async -> UndoStep? {
+        let ids = expand(threadIDs)
+        guard ids.count >= 2 else { return nil }
 
-        guard let newest = threads.first(where: { ids.contains($0.id) }) else { return }
-        let home = column(of: newest)
-        for id in ids where id != newest.id {
-            await moveOne(threadID: id, to: home, byUser: false)
+        let previous = annotations.merges
+        setMerges(previous.filter { !$0.threadIDs.contains(where: ids.contains) } + [MergeGroup(id: UUID().uuidString, threadIDs: ids)])
+
+        var moves: UndoStep?
+        if let newest = threads.first(where: { ids.contains($0.id) }) {
+            let home = column(of: newest)
+            moves = await file(ids.filter { $0 != newest.id }.map { Filing(threadID: $0, column: home, teaches: false) }, title: "Merge")
+        }
+        return step("Merge") {
+            _ = await moves?.reverse()
+            self.setMerges(previous)
+            return self.step("Merge") { await self.applyMerge(ids) }
         }
     }
 
     func unmerge(threadID: String) {
-        guard let group = annotations.group(containing: threadID) else { return }
-        annotations.merges.removeAll { $0.id == group.id }
+        history.add(applyUnmerge(threadID))
+    }
+
+    private func applyUnmerge(_ threadID: String) -> UndoStep? {
+        guard let group = annotations.group(containing: threadID) else { return nil }
+        let previous = annotations.merges
+        setMerges(previous.filter { $0.id != group.id })
+        return step("Unmerge") {
+            self.setMerges(previous)
+            return self.step("Unmerge") { self.applyUnmerge(threadID) }
+        }
+    }
+
+    private func setMerges(_ merges: [MergeGroup]) {
+        annotations.merges = merges
         annotations.mergesModifiedAt = .now
         saveAnnotations()
     }
@@ -301,31 +347,72 @@ final class AppModel {
 
     /// Saves a note, copying any picked files into Stacks' storage first.
     func addNote(threadID: String, text: String, files: [URL]) async {
-        let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        var attachments: [NoteAttachment] = []
-        var problems: [String] = []
-        for file in files {
-            do {
-                attachments.append(try await Task.detached { try NoteFiles.add(file) }.value)
-            } catch {
-                problems.append(error.localizedDescription)
+        await history.perform {
+            let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            var attachments: [NoteAttachment] = []
+            var problems: [String] = []
+            for file in files {
+                do {
+                    attachments.append(try await Task.detached { try NoteFiles.add(file) }.value)
+                } catch {
+                    problems.append(error.localizedDescription)
+                }
             }
-        }
-        if !problems.isEmpty { errorMessage = "Couldn't attach: " + problems.joined(separator: " ") }
-        guard !text.isEmpty || !attachments.isEmpty else { return }
+            if !problems.isEmpty { errorMessage = "Couldn't attach: " + problems.joined(separator: " ") }
+            guard !text.isEmpty || !attachments.isEmpty else { return nil }
 
-        annotations.notes.append(ThreadNote(
-            id: UUID().uuidString, threadID: threadID, text: text, attachments: attachments, createdAt: .now, modifiedAt: .now
-        ))
-        saveAnnotations()
+            let note = ThreadNote(
+                id: UUID().uuidString, threadID: threadID, text: text, attachments: attachments, createdAt: .now, modifiedAt: .now
+            )
+            annotations.notes.append(note)
+            saveAnnotations()
+            return noteStep(note, title: "Add Note")
+        }
     }
 
+    /// The note's attachment files are set aside rather than deleted, so Undo can restore them.
     func deleteNote(_ note: ThreadNote) {
+        removeNote(note)
+        history.add(step("Delete Note") { self.restoreNote(note, title: "Delete Note") })
+    }
+
+    private func removeNote(_ note: ThreadNote) {
         annotations.notes.removeAll { $0.id == note.id }
         annotations.deletedNotes[note.id] = .now
         saveAnnotations()
-        Task.detached(priority: .utility) {
-            note.attachments.forEach(NoteFiles.delete)
+        moveNoteFiles(note.attachments, aside: true)
+    }
+
+    /// Puts a deleted note back. It returns under a new ID: the old one is marked deleted, and
+    /// that mark travels to your other devices, which would delete the note again.
+    private func restoreNote(_ note: ThreadNote, title: String) -> UndoStep {
+        let restored = ThreadNote(
+            id: UUID().uuidString, threadID: note.threadID, text: note.text, attachments: note.attachments,
+            createdAt: note.createdAt, modifiedAt: .now
+        )
+        annotations.notes.append(restored)
+        annotations.notes.sort { ($0.createdAt, $0.id) < ($1.createdAt, $1.id) }
+        saveAnnotations()
+        moveNoteFiles(note.attachments, aside: false)
+        return noteStep(restored, title: title)
+    }
+
+    /// The step that takes a note away again; reversing that puts it back.
+    private func noteStep(_ note: ThreadNote, title: String) -> UndoStep {
+        step(title) {
+            self.removeNote(note)
+            return self.step(title) { self.restoreNote(note, title: title) }
+        }
+    }
+
+    private func moveNoteFiles(_ attachments: [NoteAttachment], aside: Bool) {
+        guard !attachments.isEmpty else { return }
+        let previous = noteFileWork
+        noteFileWork = Task.detached(priority: .utility) {
+            await previous?.value
+            for attachment in attachments {
+                if aside { NoteFiles.stash(attachment) } else { NoteFiles.unstash(attachment) }
+            }
         }
     }
 
@@ -377,6 +464,7 @@ final class AppModel {
         prefetchTask?.cancel()
         emailMemory = [:]
         senderNames = [:]
+        history.clear()
         LocalStore.removeAll()
     }
 
@@ -385,6 +473,7 @@ final class AppModel {
         selectedInboxID = id
         UserDefaults.standard.set(id, forKey: Self.selectedInboxKey)
         laneSettings = id.map(LaneSettingsStore.load(inboxID:)) ?? LaneSettings()
+        history.clear()
         restoreLocal(inboxID: id)
     }
 
@@ -441,6 +530,7 @@ final class AppModel {
     private func didRefresh(inboxID: String) {
         saveBoard()
         LocalStore.saveInboxes(inboxes)
+        if stats.noteArrivals(threads) { saveStats() }
 
         let loaded = Set(threads.map(\.id))
         offBoard = offBoard.filter { !loaded.contains($0.key) }
@@ -573,110 +663,211 @@ final class AppModel {
 
     // MARK: Thread actions
 
+    // Each public action works out every thread it touches (merged groups included), runs the
+    // change a few threads at a time, and hands `history` the step that reverses it. The
+    // private pieces below never record anything, so the sorter and lane clean-up use them
+    // directly and their moves can't be undone by mistake.
+
     /// Moves a thread to a column by swapping its lane label. Non-lane labels are kept.
-    /// Moves you make yourself (`byUser`) are remembered and steer future sorting.
+    /// Moves you make yourself (`byUser`) are remembered, steer future sorting, and can be undone.
     /// A merged group moves together.
     func move(threadID: String, to column: Column, byUser: Bool = true) async {
-        await moveOne(threadID: threadID, to: column, byUser: byUser)
-        for id in members(of: threadID) where id != threadID {
-            await moveOne(threadID: id, to: column, byUser: false)
+        if byUser {
+            await move(threadIDs: [threadID], to: column)
+        } else {
+            _ = await file(filings([threadID], to: column, byUser: false), title: "")
         }
     }
 
-    private func moveOne(threadID: String, to column: Column, byUser: Bool) async {
-        guard let client, let inboxID = selectedInboxID, let original = thread(threadID) else { return }
+    func move(threadIDs: [String], to column: Column) async {
+        await history.perform {
+            await file(filings(threadIDs, to: column, byUser: true), title: "Move to \(title(of: column))")
+        }
+    }
+
+    private func title(of column: Column) -> String {
+        switch column {
+        case .inbox: "Inbox"
+        case .lane(let id): lane(id)?.name ?? "Lane"
+        }
+    }
+
+    /// One thread going to one column. Only the card you moved teaches the sorter, not the
+    /// threads merged with it. `teachesWhenReversed` is for redo: putting back a filing you
+    /// made teaches again, while undoing one never does.
+    private struct Filing: Sendable {
+        let threadID: String
+        let column: Column
+        let teaches: Bool
+        var teachesWhenReversed = false
+    }
+
+    private func filings(_ threadIDs: [String], to column: Column, byUser: Bool) -> [Filing] {
+        var seen = Set<String>()
+        return threadIDs.flatMap { id in
+            members(of: id).filter { seen.insert($0).inserted }.map { member in
+                Filing(threadID: member, column: column, teaches: byUser && member == id)
+            }
+        }
+    }
+
+    /// Files each thread, and returns the step that puts them back where they were (and
+    /// forgets what the sorter learned from them).
+    private func file(_ filings: [Filing], title: String) async -> UndoStep? {
+        struct Done: Sendable {
+            let filing: Filing
+            let from: Column
+            let example: FilingExample?
+        }
+        let done = await forEach(filings) { filing -> Done? in
+            guard let current = self.thread(filing.threadID) else { return nil }
+            let from = self.column(of: current)
+            let result = await self.moveOne(threadID: filing.threadID, to: filing.column, byUser: filing.teaches)
+            return result.moved ? Done(filing: filing, from: from, example: result.example) : nil
+        }
+        guard !done.isEmpty else { return nil }
+        return step(title) {
+            self.forget(done.compactMap(\.example))
+            let back = done.map {
+                Filing(threadID: $0.filing.threadID, column: $0.from, teaches: $0.filing.teachesWhenReversed, teachesWhenReversed: $0.filing.teaches)
+            }
+            return await self.file(back, title: title)
+        }
+    }
+
+    /// `example` is the filing the sorter learned from this move, if it learned one.
+    private func moveOne(threadID: String, to column: Column, byUser: Bool) async -> (moved: Bool, example: FilingExample?) {
+        guard let client, let inboxID = selectedInboxID, let original = thread(threadID) else { return (false, nil) }
 
         let laneIDs = Set(lanes.map(\.id))
         var newLabels = original.labels.filter { !laneIDs.contains($0.id) }
         if case .lane(let labelID) = column, let label = labels.first(where: { $0.id == labelID }) {
             newLabels.append(label.asThreadLabel)
         }
-        guard Set(newLabels.map(\.id)) != Set(original.labels.map(\.id)) else { return }
+        guard Set(newLabels.map(\.id)) != Set(original.labels.map(\.id)) else { return (false, nil) }
 
         updateThread(threadID) { $0.labels = newLabels }
         do {
             let confirmed = try await client.setThreadLabels(inboxID: inboxID, threadID: threadID, labelIDs: newLabels.map(\.id))
             updateThread(threadID) { $0.labels = confirmed }
             saveBoard()
+            var example: FilingExample?
             if byUser, inboxID == selectedInboxID {
                 var laneID: String?
                 if case .lane(let id) = column { laneID = id }
                 if let sender = original.sender?.address, !sender.isEmpty {
-                    triageMemory.record(sender: sender, subject: original.subject ?? "", laneID: laneID)
+                    example = triageMemory.record(sender: sender, subject: original.subject ?? "", laneID: laneID)
                 }
                 triageMemory.handled?.insert(threadID)
                 saveTriageMemory()
             }
+            return (true, example)
         } catch {
             updateThread(threadID) { $0.labels = original.labels }
             errorMessage = "Couldn't move that thread. \(error.localizedDescription)"
+            return (false, nil)
         }
     }
 
-    func setRead(_ read: Bool, threadID: String) async {
-        for id in members(of: threadID) { await setReadOne(read, threadID: id) }
+    private func forget(_ examples: [FilingExample]) {
+        guard !examples.isEmpty else { return }
+        examples.forEach { triageMemory.forget($0) }
+        saveTriageMemory()
     }
 
-    private func setReadOne(_ read: Bool, threadID: String) async {
-        guard let client, let inboxID = selectedInboxID, let original = thread(threadID), original.read != read else { return }
+    /// Opening an email marks it read by itself (`byUser: false`); that isn't something to undo.
+    func setRead(_ read: Bool, threadID: String, byUser: Bool = true) async {
+        if byUser {
+            await setRead(read, threadIDs: [threadID])
+        } else {
+            _ = await markRead(expand([threadID]), read, title: "")
+        }
+    }
+
+    func setRead(_ read: Bool, threadIDs: [String]) async {
+        await history.perform {
+            await markRead(expand(threadIDs), read, title: read ? "Mark as Read" : "Mark as Unread")
+        }
+    }
+
+    private func markRead(_ threadIDs: [String], _ read: Bool, title: String) async -> UndoStep? {
+        let changed = await forEach(threadIDs) { await self.setReadOne(read, threadID: $0) ? $0 : nil }
+        guard !changed.isEmpty else { return nil }
+        return step(title) { await self.markRead(changed, !read, title: title) }
+    }
+
+    private func setReadOne(_ read: Bool, threadID: String) async -> Bool {
+        guard let client, let inboxID = selectedInboxID, let original = thread(threadID), original.read != read else { return false }
         updateThread(threadID) { $0.read = read }
         do {
             try await client.updateThread(inboxID: inboxID, threadID: threadID, read: read)
             saveBoard()
+            return true
         } catch {
             updateThread(threadID) { $0.read = original.read }
             errorMessage = error.localizedDescription
+            return false
         }
     }
 
     /// Archiving takes a thread off the board (it stays in Resend's archive folder).
     func archive(threadID: String) async {
-        for id in members(of: threadID) { await takeOffBoard(threadID: id, to: .archive) }
+        await archive(threadIDs: [threadID])
+    }
+
+    func archive(threadIDs: [String]) async {
+        await history.perform { await remove(expand(threadIDs), to: .archive, title: "Archive") }
     }
 
     /// Moves a thread to Resend's trash, which deletes it for good after 30 days. Until then it
     /// can be restored from Resend.
     func trash(threadID: String) async {
-        for id in members(of: threadID) { await takeOffBoard(threadID: id, to: .trash) }
-    }
-
-    // MARK: Bulk actions
-
-    // Each one is the single-thread action run over a selection, so merged groups, optimistic
-    // updates, rollback and sorting memory all behave exactly as they do one card at a time.
-
-    func move(threadIDs: [String], to column: Column) async {
-        await forEach(threadIDs) { await self.move(threadID: $0, to: column) }
-    }
-
-    func setRead(_ read: Bool, threadIDs: [String]) async {
-        await forEach(threadIDs) { await self.setRead(read, threadID: $0) }
-    }
-
-    func archive(threadIDs: [String]) async {
-        await forEach(threadIDs) { await self.archive(threadID: $0) }
+        await trash(threadIDs: [threadID])
     }
 
     func trash(threadIDs: [String]) async {
-        await forEach(threadIDs) { await self.trash(threadID: $0) }
+        await history.perform { await remove(expand(threadIDs), to: .trash, title: "Move to Trash") }
     }
 
-    func markSpam(threadIDs: [String]) async {
-        await forEach(threadIDs) { await self.markSpam(threadID: $0) }
+    /// Steps about separate threads, taken back a few at a time rather than one by one.
+    private func together(_ title: String, _ steps: [UndoStep]) -> UndoStep? {
+        guard !steps.isEmpty else { return nil }
+        return step(title) {
+            let back = await self.forEach(steps) { await $0.reverse() }
+            return self.together(title, back)
+        }
+    }
+
+    func undo() { history.undo() }
+    func redo() { history.redo() }
+
+    /// Wraps a reversal so it does nothing once another inbox is open: its threads aren't there.
+    private func step(_ title: String, _ reverse: @escaping @MainActor @Sendable () async -> UndoStep?) -> UndoStep {
+        let inboxID = selectedInboxID
+        return UndoStep(title: title) {
+            guard self.selectedInboxID == inboxID else { return nil }
+            return await reverse()
+        }
     }
 
     /// A few at a time: cards leave in a quick wave instead of one by one, and Resend's
     /// 10 requests a second limit (the client backs off if it's hit) is never tested.
-    private func forEach(_ ids: [String], _ work: @escaping @MainActor (String) async -> Void) async {
-        await withTaskGroup(of: Void.self) { group in
-            var remaining = ids.makeIterator()
+    /// Returns what each piece of work reported, for the ones that reported something.
+    private func forEach<Item: Sendable, Result: Sendable>(
+        _ items: [Item], _ work: @escaping @MainActor (Item) async -> Result?
+    ) async -> [Result] {
+        await withTaskGroup(of: Result?.self) { group in
+            var results: [Result] = []
+            var remaining = items.makeIterator()
             for _ in 0..<4 {
-                guard let id = remaining.next() else { break }
-                group.addTask { await work(id) }
+                guard let item = remaining.next() else { break }
+                group.addTask { await work(item) }
             }
-            while await group.next() != nil {
-                if let id = remaining.next() { group.addTask { await work(id) } }
+            while let finished = await group.next() {
+                if let finished { results.append(finished) }
+                if let item = remaining.next() { group.addTask { await work(item) } }
             }
+            return results
         }
     }
 
@@ -717,11 +908,34 @@ final class AppModel {
     /// Marks a thread as spam. When you do it yourself, the sender is remembered: their later
     /// mail goes straight to Spam. The sorter's own verdicts (`byUser: false`) teach it nothing.
     func markSpam(threadID: String, byUser: Bool = true) async {
-        if byUser, let sender = thread(threadID)?.sender?.address, sender.lowercased() != selectedInbox?.emailAddress.lowercased() {
-            triageMemory.recordSpam(true, sender: sender)
-            saveTriageMemory()
+        if byUser {
+            await markSpam(threadIDs: [threadID])
+        } else {
+            _ = await remove(expand([threadID]), to: .spam, title: "")
         }
-        for id in members(of: threadID) { await takeOffBoard(threadID: id, to: .spam) }
+    }
+
+    func markSpam(threadIDs: [String]) async {
+        await history.perform {
+            var steps: [UndoStep] = []
+            for id in threadIDs {
+                if let sender = thread(id)?.sender?.address, sender.lowercased() != selectedInbox?.emailAddress.lowercased(),
+                   let remembered = setSpamStatus(true, sender: sender) {
+                    steps.append(remembered)
+                }
+            }
+            if let removed = await remove(expand(threadIDs), to: .spam, title: "Mark as Spam") { steps.append(removed) }
+            return UndoStep.all("Mark as Spam", steps)
+        }
+    }
+
+    /// Changes what the sorter knows about a sender, and returns the step that changes it back.
+    private func setSpamStatus(_ status: Bool?, sender: String) -> UndoStep? {
+        let previous = triageMemory.spamStatus(of: sender)
+        guard previous != status else { return nil }
+        triageMemory.setSpamStatus(status, sender: sender)
+        saveTriageMemory()
+        return step("") { self.setSpamStatus(previous, sender: sender) }
     }
 
     /// Loads (or reloads) Archive, Spam or Trash for browsing.
@@ -739,12 +953,32 @@ final class AppModel {
         }
     }
 
-    private func takeOffBoard(threadID: String, to folder: Folder) async {
-        guard let client, let inboxID = selectedInboxID, var moving = thread(threadID), moving.folder != folder else { return }
+    /// Where a thread was before `takeOffBoard`, so Undo can put it back exactly there.
+    private struct Removal: Sendable {
+        /// As it was, `folder` included.
+        let thread: ThreadSummary
+        let wasOnBoard: Bool
+        let wasOffBoard: Bool
+    }
+
+    /// Takes threads off the board into a folder, and returns the step that brings them back.
+    private func remove(_ threadIDs: [String], to folder: Folder, title: String) async -> UndoStep? {
+        let removals = await forEach(threadIDs) { await self.takeOffBoard(threadID: $0, to: folder) }
+        guard !removals.isEmpty else { return nil }
+        return step(title) {
+            let returned = await self.forEach(removals) { await self.putBack($0) ? $0.thread.id : nil }
+            guard !returned.isEmpty else { return nil }
+            return self.step(title) { await self.remove(returned, to: folder, title: title) }
+        }
+    }
+
+    private func takeOffBoard(threadID: String, to folder: Folder) async -> Removal? {
+        guard let client, let inboxID = selectedInboxID, var moving = thread(threadID), moving.folder != folder else { return nil }
         // Wherever it is now (the board, a folder being browsed, or just open from search), it
         // leaves at once and shows up in the folder it's going to, if that one is loaded.
         let boardIndex = threads.firstIndex { $0.id == threadID }
         let before = (folderThreads, offBoard[threadID])
+        let removal = Removal(thread: moving, wasOnBoard: boardIndex != nil, wasOffBoard: offBoard[threadID] != nil)
         if let boardIndex { threads.remove(at: boardIndex) }
         for key in Array(folderThreads.keys) { folderThreads[key]?.removeAll { $0.id == threadID } }
         offBoard[threadID] = nil
@@ -756,12 +990,47 @@ final class AppModel {
         }
         do {
             try await client.updateThread(inboxID: inboxID, threadID: threadID, folder: folder)
-            guard boardIndex != nil else { return }
-            saveBoard()
+            if boardIndex != nil { saveBoard() }
+            return removal
         } catch {
             if let boardIndex { threads.insert(removed, at: min(boardIndex, threads.count)) }
             (folderThreads, offBoard[threadID]) = before
             errorMessage = error.localizedDescription
+            return nil
+        }
+    }
+
+    /// Undoes `takeOffBoard`: the thread returns to the folder it came from, and shows again on
+    /// the board, in the folder list, or as the search result it was.
+    private func putBack(_ removal: Removal) async -> Bool {
+        guard let client, let inboxID = selectedInboxID else { return false }
+        let id = removal.thread.id
+        // Keep anything that changed since (read in the Trash list, say), but not where it is.
+        let current = thread(id)
+        if let current, current.folder == removal.thread.folder { return false }
+        var restored = current ?? removal.thread
+        restored.folder = removal.thread.folder
+
+        let before = (folderThreads, offBoard[id])
+        for key in Array(folderThreads.keys) { folderThreads[key]?.removeAll { $0.id == id } }
+        let toBoard = removal.wasOnBoard && !threads.contains { $0.id == id }
+        if toBoard {
+            threads.insert(restored, at: threads.firstIndex { $0.receivedAt < restored.receivedAt } ?? threads.endIndex)
+        }
+        if folderThreads[restored.folder] != nil {
+            let at = folderThreads[restored.folder]!.firstIndex { $0.receivedAt < restored.receivedAt } ?? folderThreads[restored.folder]!.endIndex
+            folderThreads[restored.folder]!.insert(restored, at: at)
+        }
+        if removal.wasOffBoard { offBoard[id] = restored }
+        do {
+            try await client.updateThread(inboxID: inboxID, threadID: id, folder: restored.folder)
+            if toBoard { saveBoard() }
+            return true
+        } catch {
+            if toBoard { threads.removeAll { $0.id == id } }
+            (folderThreads, offBoard[id]) = before
+            errorMessage = "Couldn't undo that. \(error.localizedDescription)"
+            return false
         }
     }
 
@@ -807,6 +1076,7 @@ final class AppModel {
         defer {
             sortProgress = nil
             saveTriageMemory()
+            saveStats()
         }
 
         var movedByLane: [String: Int] = [:]
@@ -817,6 +1087,10 @@ final class AppModel {
         var movedToSpam = 0
         var needsModel = 0
         var failures: [String] = []
+        /// What a sort you asked for did, so ⌘Z can put it all back in Inbox.
+        var undoSteps: [UndoStep] = []
+        /// The threads it moved, so undoing the sort takes them out of the counts too.
+        var movedRecords: [String: MailStats.SortRecord] = [:]
 
         for thread in candidates {
             guard !Task.isCancelled, inboxID == selectedInboxID else { break }
@@ -856,11 +1130,18 @@ final class AppModel {
                 decisions[thread.id] = decision
                 triageMemory.handled?.insert(thread.id)
 
+                var outcome = MailStats.Outcome.stayed
                 if decision.shouldMarkSpam {
-                    await markSpam(threadID: thread.id, byUser: false)
+                    if let step = await remove(expand([thread.id]), to: .spam, title: "Sort Inbox") {
+                        undoSteps.append(step)
+                        outcome = .spam
+                    }
                     movedToSpam += 1
                 } else if decision.shouldMove, let laneID = decision.laneID {
-                    await move(threadID: thread.id, to: .lane(laneID), byUser: false)
+                    if let step = await file(filings([thread.id], to: .lane(laneID), byUser: false), title: "Sort Inbox") {
+                        undoSteps.append(step)
+                        outcome = .lane
+                    }
                     celebrate(thread.id)
                     movedByLane[decision.laneName ?? "a lane", default: 0] += 1
                 } else {
@@ -870,6 +1151,11 @@ final class AppModel {
                     leftNotes.append("• \(subject.prefix(40)): \(why) (\(decision.source.rawValue))")
                 }
                 if let problem = decision.claudeError { claudeErrors.append(problem) }
+                if inboxID == selectedInboxID {
+                    let record = MailStats.SortRecord(date: .now, sorter: MailStats.Sorter(decision.source), outcome: outcome)
+                    stats.sorts[thread.id] = record
+                    if record.moved { movedRecords[thread.id] = record }
+                }
             } catch {
                 // Not marked as handled, so the next refresh tries again.
                 failures.append("\(thread.subject ?? "A message"): \(error.localizedDescription)")
@@ -877,6 +1163,7 @@ final class AppModel {
         }
 
         guard announce else { return }
+        if inboxID == selectedInboxID { history.add(counted(together("Sort Inbox", undoSteps), records: movedRecords)) }
         var lines: [String] = []
         if !movedByLane.isEmpty {
             lines.append(movedByLane.sorted { $0.key < $1.key }.map { "\($0.value) → \($0.key)" }.joined(separator: ", "))
@@ -891,6 +1178,21 @@ final class AppModel {
         if needsModel > 0, let modelProblem { lines.append("\(needsModel) not read. \(modelProblem)") }
         if !failures.isEmpty { lines.append("Couldn't sort \(failures.count):\n" + failures.prefix(3).joined(separator: "\n")) }
         sortSummary = lines.isEmpty ? "Nothing to sort." : lines.joined(separator: "\n")
+    }
+
+    /// Undoing a sort also takes what it did out of Analytics; redoing it puts that back.
+    private func counted(_ sort: UndoStep?, records: [String: MailStats.SortRecord]) -> UndoStep? {
+        guard let sort else { return nil }
+        return step(sort.title) {
+            for id in records.keys { self.stats.sorts[id] = nil }
+            self.saveStats()
+            guard let redo = await sort.reverse() else { return nil }
+            return self.step(sort.title) {
+                self.stats.sorts.merge(records) { _, recorded in recorded }
+                self.saveStats()
+                return self.counted(await redo.reverse(), records: records)
+            }
+        }
     }
 
     private func celebrate(_ threadID: String) {
@@ -986,13 +1288,20 @@ final class AppModel {
     /// label, so it returns to that lane. Rescuing mail from Spam also marks its sender as
     /// trusted, so the sorter never sends them there again.
     func unarchive(_ archived: ThreadSummary) async {
-        guard let client, let inboxID = selectedInboxID else { return }
+        await history.perform { await bringBack(archived) }
+    }
+
+    private func bringBack(_ archived: ThreadSummary) async -> UndoStep? {
+        guard let client, let inboxID = selectedInboxID else { return nil }
         do {
             try await client.updateThread(inboxID: inboxID, threadID: archived.id, folder: .inbox)
-            guard inboxID == selectedInboxID else { return }
+            guard inboxID == selectedInboxID else { return nil }
             var thread = self.thread(archived.id) ?? archived
-            if thread.folder == .spam, let sender = thread.sender?.address {
-                triageMemory.recordSpam(false, sender: sender)
+            let from = thread.folder
+            let title = from == .spam ? "Not Spam" : "Move to Inbox"
+            var steps: [UndoStep] = []
+            if from == .spam, let sender = thread.sender?.address, let trusted = setSpamStatus(false, sender: sender) {
+                steps.append(trusted)
             }
             thread.folder = .inbox
             offBoard[archived.id] = nil
@@ -1005,8 +1314,13 @@ final class AppModel {
             triageMemory.handled?.insert(thread.id)
             saveTriageMemory()
             saveBoard()
+            if from != .inbox {
+                steps.append(step(title) { await self.remove([archived.id], to: from, title: title) })
+            }
+            return UndoStep.all(title, steps)
         } catch {
             errorMessage = "Couldn't move that thread back. \(error.localizedDescription)"
+            return nil
         }
     }
 
@@ -1068,8 +1382,51 @@ final class AppModel {
         let to = from + offset
         guard order.indices.contains(to) else { return }
         order.swapAt(from, to)
+        history.add(setLaneOrder(order))
+    }
+
+    private func setLaneOrder(_ order: [String]) -> UndoStep? {
+        let previous = lanes.map(\.id)
+        guard order != previous else { return nil }
         laneSettings.order = order
         saveLaneSettings()
+        return step("Move Lane") { self.setLaneOrder(previous) }
+    }
+
+    /// Saves the lane editor's changes as one step: Undo puts back the name, color, description
+    /// and clean-up rule, and returns any mail the new rule cleared out.
+    func editLane(_ lane: Lane, name: String, colorHex: String, description: String, expiry: LaneExpiry?) async -> Bool {
+        var ok = false
+        await history.perform {
+            let result = await applyLaneEdit(laneID: lane.id, name: name, colorHex: colorHex, description: description, expiry: expiry)
+            ok = result.ok
+            return result.step
+        }
+        return ok
+    }
+
+    private func applyLaneEdit(
+        laneID: String, name: String, colorHex: String, description: String, expiry: LaneExpiry?
+    ) async -> (ok: Bool, step: UndoStep?) {
+        guard let old = lane(laneID) else { return (false, nil) }
+        let oldExpiry = self.expiry(forLane: laneID)
+        guard await updateLane(old, name: name, colorHex: colorHex, description: description) else { return (false, nil) }
+        let cleared = await setExpiry(expiry, laneID: laneID)
+
+        let unchanged = name == old.name && colorHex.uppercased() == old.colorHex.uppercased()
+            && description == old.description && expiry == oldExpiry
+        guard !unchanged else { return (true, nil) }
+        return (true, step("Edit Lane") {
+            // The old rule first, so a refresh meanwhile can't clear the mail out again.
+            self.storeExpiry(oldExpiry, laneID: laneID)
+            _ = await cleared?.reverse()
+            guard let current = self.lane(laneID),
+                  await self.updateLane(current, name: old.name, colorHex: old.colorHex, description: old.description)
+            else { return nil }
+            return self.step("Edit Lane") {
+                await self.applyLaneEdit(laneID: laneID, name: name, colorHex: colorHex, description: description, expiry: expiry).step
+            }
+        })
     }
 
     // MARK: Lane descriptions
@@ -1114,13 +1471,19 @@ final class AppModel {
     func expiry(forLane laneID: String) -> LaneExpiry? { laneSettings.expiry?[laneID] }
 
     /// Sets (or with `nil`, removes) a lane's clean-up rule and applies it straight away.
-    func setExpiry(_ expiry: LaneExpiry?, laneID: String) async {
-        guard laneSettings.expiry?[laneID] != expiry else { return }
+    /// Returns the step that brings back whatever it cleared.
+    @discardableResult
+    func setExpiry(_ expiry: LaneExpiry?, laneID: String) async -> UndoStep? {
+        guard laneSettings.expiry?[laneID] != expiry else { return nil }
+        storeExpiry(expiry, laneID: laneID)
+        return await expireOldMail()
+    }
+
+    private func storeExpiry(_ expiry: LaneExpiry?, laneID: String) {
         var all = laneSettings.expiry ?? [:]
         all[laneID] = expiry
         laneSettings.expiry = all
         saveLaneSettings()
-        await expireOldMail()
     }
 
     /// The cards in a lane that a rule would clear out now. Age is counted from the newest
@@ -1135,12 +1498,14 @@ final class AppModel {
 
     /// Moves mail that has outstayed its lane's rule to Trash (where Resend keeps it for 30
     /// days). Runs after each refresh. Not a filing example: the sorter learns nothing from it.
-    func expireOldMail() async {
-        guard let rules = laneSettings.expiry, !rules.isEmpty else { return }
+    /// Isn't recorded for undo by itself: it's the lane's rule at work, not something you did.
+    @discardableResult
+    func expireOldMail() async -> UndoStep? {
+        guard let rules = laneSettings.expiry, !rules.isEmpty else { return nil }
         let laneIDs = Set(lanes.map(\.id))
         let old = rules.filter { laneIDs.contains($0.key) }.flatMap { expiring(inLane: $0.key, rule: $0.value).map(\.id) }
-        guard !old.isEmpty else { return }
-        await trash(threadIDs: old)
+        guard !old.isEmpty else { return nil }
+        return await remove(expand(old), to: .trash, title: "Clean Up")
     }
 
     private func saveLaneSettings() {

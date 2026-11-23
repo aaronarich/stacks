@@ -68,7 +68,7 @@ struct ThreadDetailView: View {
         }
         .task(id: threadID) { await load() }
         .onChange(of: isActive) { _, active in
-            if active, !isLoading { Task { await model.setRead(true, threadID: threadID) } }
+            if active, !isLoading { Task { await model.setRead(true, threadID: threadID, byUser: false) } }
         }
         .task(id: listEmail?.id) {
             if let listEmail { await model.findUnsubscribe(for: listEmail) }
@@ -349,14 +349,14 @@ struct ThreadDetailView: View {
         if let ready = model.readyEmails(in: threadID, inboxID: inboxID) {
             emails = ready
             isLoading = false
-            if isActive { await model.setRead(true, threadID: threadID) }
+            if isActive { await model.setRead(true, threadID: threadID, byUser: false) }
             return
         }
         isLoading = true
         do {
             emails = try await model.emails(in: threadID, inboxID: inboxID)
             isLoading = false
-            if isActive { await model.setRead(true, threadID: threadID) }
+            if isActive { await model.setRead(true, threadID: threadID, byUser: false) }
         } catch is CancellationError {
             return
         } catch {

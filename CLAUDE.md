@@ -57,6 +57,14 @@ the owner running it in Xcode; say plainly when something is compiled but not ru
   `AppModel` methods so it applies to every member of a merged group.
 - **Sorting memory**: only moves the user makes (`byUser: true`) are recorded as filing examples.
   Automatic moves must pass `byUser: false`.
+- **Undo**: every user action in `AppModel` runs inside `history.perform` (or `history.add` for
+  synchronous ones) and returns an `UndoStep` whose `reverse` undoes it and returns the redo step.
+  The private pieces (`file`, `remove`/`putBack`, `markRead`, `setSpamStatus`) never record
+  anything; the sorter, lane clean-up and undo/redo themselves call those, never the public
+  actions, or they'd land in the history. A new user action needs its own step, or ⌘Z will skip it.
+- **Analytics** (`MailStats`) is per thread, not running totals: the sorter records its latest call
+  for each thread in `sort`, and arrivals are noted after each refresh. Keep it that way so
+  re-sorting or undoing can't double count.
 - **`async` runs on the caller's actor here** (approachable concurrency is on). A `nonisolated`
   async function called from a view or `AppModel` still runs on the main thread. Heavy work
   (parsing, image decoding, big string edits) must be marked `@concurrent`, as in
