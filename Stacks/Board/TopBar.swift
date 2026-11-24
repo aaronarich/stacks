@@ -2,16 +2,18 @@
 import SwiftUI
 
 /// The top of the Mac window ("Floating Glass Stage"):
-/// - Left: quiet inbox identity anchor (monogram + short name; switches inboxes when you have several).
+/// - Left: quiet inbox identity anchor (monogram + the inbox's address, cut short; switches
+///   inboxes when you have several).
 /// - Center: the 5 workspace tabs in one floating glass capsule with a sliding highlight and a
 ///   Lane Light unread indicator on New.
-/// - Right: a single Folders menu (Archive, Spam, Trash), a whisper-quiet ⌘K trigger, and sorting
-///   progress while the sorter runs.
+/// - Right: Archive, Spam and Trash as a second, smaller strip of tabs (the owner wanted them in
+///   plain sight, not behind a menu), a whisper-quiet ⌘K trigger, and sorting progress while the
+///   sorter runs.
 ///
 /// Everything sits in the toolbar with the system's own backing turned off so all controls share
 /// one height, corner radius, and glass finish.
 
-/// One tab in the center strip.
+/// One tab in a strip.
 struct TopTab<ID: Hashable>: Identifiable {
     let id: ID
     let title: String
@@ -59,7 +61,9 @@ extension View {
     func topGlassCapsule() -> some View { modifier(TopGlassCapsule()) }
 }
 
-/// The centered strip of workspace tabs. The highlight slides between tabs instead of jumping.
+/// A strip of tabs: the workspace tabs in the center, the folders on the right. Both strips
+/// share one selection, so the highlight is in whichever holds the place you're in, and slides
+/// between tabs of the same strip instead of jumping.
 struct TopTabs<ID: Hashable>: View {
     let tabs: [TopTab<ID>]
     @Binding var selection: ID
@@ -154,24 +158,26 @@ private struct TopTabButton<ID: Hashable>: View {
     }
 }
 
-/// Quiet left-side inbox anchor for the Mac top bar: monogram + short name, switching inboxes
-/// when more than one is connected. Replaces the heavy system glass capsule and redundant title.
+/// Quiet left-side inbox anchor for the Mac top bar: monogram + the inbox's email address,
+/// switching inboxes when more than one is connected. Replaces the heavy system glass capsule
+/// and redundant title.
 struct TopInboxButton: View {
     @Environment(AppModel.self) private var model
     @Environment(\.colorScheme) private var colorScheme
     @State private var hovering = false
 
-    private var shortName: String {
-        guard let inbox = model.selectedInbox else { return "Stacks" }
-        if let name = inbox.name, !name.isEmpty { return name }
-        if let local = inbox.emailAddress.split(separator: "@").first, !local.isEmpty {
-            return String(local)
-        }
-        return inbox.emailAddress
+    /// How much of the address the bar shows before cutting it off.
+    private static let addressLimit = 15
+
+    /// The open inbox's email address, cut to about fifteen characters so the bar stays quiet.
+    /// The whole address is in the tooltip and in the menu.
+    private var shortAddress: String {
+        guard let address = model.selectedInbox?.emailAddress, !address.isEmpty else { return "Stacks" }
+        return address.count > Self.addressLimit ? address.prefix(Self.addressLimit) + "…" : address
     }
 
     private var initial: String {
-        shortName.first.map { String($0).uppercased() } ?? "S"
+        shortAddress.first.map { String($0).uppercased() } ?? "S"
     }
 
     var body: some View {
@@ -229,7 +235,7 @@ struct TopInboxButton: View {
                         .strokeBorder(.primary.opacity(colorScheme == .dark ? 0.12 : 0.06), lineWidth: 0.5)
                 }
 
-            Text(shortName)
+            Text(shortAddress)
                 .font(.system(size: 12.5, weight: .semibold, design: .rounded))
                 .foregroundStyle(.primary.opacity(hovering ? 1 : 0.82))
                 .lineLimit(1)
@@ -255,66 +261,6 @@ struct TopInboxButton: View {
         if inbox.displayName != inbox.emailAddress { title += " · \(inbox.emailAddress)" }
         if inbox.unread > 0 { title += " (\(inbox.unread))" }
         return title
-    }
-}
-
-/// Right-side Folders menu for Archive, Spam, and Trash. Quiet icon-only trigger while on the
-/// board; lights up in matching glass with the folder's name while viewing one of them.
-struct TopFoldersButton: View {
-    let activeFolder: Folder?
-    let onSelect: (Folder) -> Void
-    @State private var hovering = false
-
-    private static let folders: [Folder] = [.archive, .spam, .trash]
-
-    var body: some View {
-        Menu {
-            ForEach(Self.folders, id: \.self) { folder in
-                Button {
-                    onSelect(folder)
-                } label: {
-                    if activeFolder == folder {
-                        Label(folder.title, systemImage: "checkmark")
-                    } else {
-                        Label(folder.title, systemImage: folder.systemImage)
-                    }
-                }
-            }
-        } label: {
-            label
-        }
-        .menuStyle(.borderlessButton)
-        .menuIndicator(.hidden)
-        .fixedSize()
-        .onHover { hovering = $0 }
-        .animation(.smooth(duration: 0.2), value: hovering)
-        .help(activeFolder.map { "Viewing \($0.title). Switch folder" } ?? "Archive, Spam, and Trash")
-    }
-
-    @ViewBuilder
-    private var label: some View {
-        let content = HStack(spacing: 5) {
-            Image(systemName: activeFolder?.systemImage ?? "archivebox")
-                .font(.system(size: 12.5, weight: .medium))
-            if let activeFolder {
-                Text(activeFolder.title)
-                    .font(.system(size: 12.5, weight: .semibold, design: .rounded))
-                    .fixedSize()
-            }
-            Image(systemName: "chevron.down")
-                .font(.system(size: 8.5, weight: .bold))
-                .foregroundStyle(.tertiary)
-        }
-        .foregroundStyle(activeFolder != nil || hovering ? .primary : .secondary)
-        .padding(.horizontal, activeFolder != nil ? 12 : 10)
-        .frame(height: 32)
-        .contentShape(Capsule())
-
-        if activeFolder != nil {
-            content.topGlassCapsule()
-        } else {
-            content.background(.primary.opacity(hovering ? 0.08 : 0), in: Capsule())
-        }
     }
 }
 

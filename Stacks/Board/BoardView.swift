@@ -697,7 +697,8 @@ struct BoardView: View {
 
     #if os(macOS)
     /// The Mac's top bar ("Floating Glass Stage", `TopBar.swift`):
-    /// quiet inbox anchor left, centered 5-tab floating glass strip, Folders menu + ⌘K right.
+    /// quiet inbox anchor left, centered 5-tab floating glass strip, then Archive, Spam and
+    /// Trash as their own strip + ⌘K right.
     @ToolbarContentBuilder
     private var toolbar: some ToolbarContent {
         ToolbarItem(placement: .navigation) {
@@ -736,9 +737,7 @@ struct BoardView: View {
                     .transition(.scale(scale: 0.92).combined(with: .opacity))
                 }
 
-                TopFoldersButton(activeFolder: mailbox) { folder in
-                    place = .folder(folder)
-                }
+                TopTabs(tabs: folderTabs, selection: $place)
 
                 TopSearchButton {
                     showingPalette.toggle()
@@ -749,14 +748,21 @@ struct BoardView: View {
         .sharedBackgroundVisibility(.hidden)
     }
 
-    /// The 5 workspace tabs shown in the center capsule. Archive, Spam, and Trash live in the
-    /// right-side Folders menu instead.
+    /// The 5 workspace tabs shown in the center capsule. Archive, Spam, and Trash have their
+    /// own strip on the right (`folderTabs`).
     private var workspaceTabs: [TopTab<Place>] {
         let primary: [Place] = [.board, .new, .notes, .todos, .analytics]
         return primary.map { place in
             var tab = TopTab(id: place, title: place.title, systemImage: place.systemImage)
             if place == .new { tab.badge = model.unreadCards.count }
             return tab
+        }
+    }
+
+    /// Archive, Spam and Trash, always in view on the right.
+    private var folderTabs: [TopTab<Place>] {
+        [Folder.archive, .spam, .trash].map { folder in
+            TopTab(id: .folder(folder), title: folder.title, systemImage: folder.systemImage)
         }
     }
     #else

@@ -44,8 +44,11 @@ the owner running it in Xcode; say plainly when something is compiled but not ru
   beacons, the New tab and the folder lists have it (the two lists share `MailRow` and
   `LaneChips` in `Board/MailList.swift`); To-Dos, Notes, the palette and the reader still glow
   in the accent color.
-- **The Mac's top bar is Stacks' own** (`Board/TopBar.swift`): the name and tabs with a sliding
-  highlight, and no buttons (the owner had Sort Inbox, New Lane and Refresh taken out: they're
+- **The Mac's top bar is Stacks' own** (`Board/TopBar.swift`, "Floating Glass Stage"): the inbox's
+  address on the left (cut to 15 characters, the owner's call), the five workspace tabs centred
+  in a glass capsule with a sliding highlight, and on the right Archive, Spam and Trash as a
+  strip of their own (the owner wanted them in plain sight, not behind a menu) and a ⌘K button.
+  No action buttons (the owner had Sort Inbox, New Lane and Refresh taken out: they're
   menu-bar commands with shortcuts, and in ⌘K). They're ordinary toolbar items with
   `.sharedBackgroundVisibility(.hidden)`, so the system doesn't put its own backing behind them.
   iPhone and iPad keep the system toolbar and a menu for the tabs.

@@ -37,12 +37,14 @@ just lands. Lanes with unread mail that are scrolled out of view show as beacons
 window (`Board/LaneBeacons.swift`): the lane's name and count over a halo of its color, which ripples
 when more arrives. Click one to scroll to its lane. On iPhone the lane chips carry the dot and count.
 
-**The top bar** (Mac, `Board/TopBar.swift`). Stacks' name, then the tabs: Board, New (with its
-count), Notes, To-Dos, Analytics, and Archive, Spam and Trash as symbols that spell themselves out
-once picked. The highlight slides to the tab you pick. There are no buttons: *Sort Inbox* (⇧⌘S,
-Inbox menu), *New Lane…* (⇧⌘N, File menu) and *Refresh* (⌘R, View menu) are in the menu bar, and
-all three are in ⌘K. While the sorter runs, its progress shows on the right. With more than one
-inbox the inbox menu sits after the name. iPhone and iPad keep the system toolbar, with the tabs in a menu.
+**The top bar** (Mac, `Board/TopBar.swift`). On the left, the open inbox: a monogram and its
+email address, cut to about fifteen characters (the whole address is in the tooltip); with more
+than one inbox it's a menu for switching. In the centre, the tabs you work in, in a floating glass
+capsule: Board, New (with its count), Notes, To-Dos, Analytics. On the right, Archive, Spam and
+Trash as a strip of their own, then a ⌘K button. The highlight slides to the tab you pick. There
+are no action buttons: *Sort Inbox* (⇧⌘S, Inbox menu), *New Lane…* (⇧⌘N, File menu) and *Refresh*
+(⌘R, View menu) are in the menu bar, and all three are in ⌘K. While the sorter runs, its progress
+shows on the right. iPhone and iPad keep the system toolbar, with the tabs in a menu.
 
 **New tab.** Next to Board; its title carries the count. Every unread email on the board in one
 list, newest first, each with the lane it's in and, where the sorter put it there, who decided
