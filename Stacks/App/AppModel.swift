@@ -956,7 +956,11 @@ final class AppModel {
                     guard let pair = next.next() else { return }
                     group.addTask { [weak self] in
                         guard !Task.isCancelled, let self, await self.selectedInboxID == inboxID else { return }
-                        _ = try? await self.emailsOfOne(pair.threadID, inboxID: pair.ownerID)
+                        if let loaded = try? await self.emailsOfOne(pair.threadID, inboxID: pair.ownerID) {
+                            for email in loaded {
+                                await PrivateImageLoader.warmFromDisk(key: email.id)
+                            }
+                        }
                     }
                 }
                 for _ in 0..<3 { start() }
@@ -1232,6 +1236,74 @@ final class AppModel {
                 if let item = remaining.next() { group.addTask { await work(item) } }
             }
             return results
+        }
+    }
+
+    // MARK: Attachment preview cache
+
+    /// Downloads an email attachment into `Caches/Stacks/attachments/` (reusing any cached copy)
+    /// so Quick Look can preview it in-app without cluttering the user's Desktop or Downloads.
+    func attachmentPreviewURL(email: ThreadEmail, attachment: ThreadEmail.Attachment) async throws -> URL {
+        guard let client else { throw ResendError.invalidResponse }
+        let safeEmail = Self.safeCacheComponent(email.id)
+        let safeID = Self.safeCacheComponent(attachment.id)
+        let rawName = attachment.filename?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let preferredName = (rawName?.isEmpty == false ? rawName! : "attachment")
+            .replacing("/", with: "-")
+            .replacing(":", with: "-")
+        let folder = URL.cachesDirectory.appending(path: "Stacks/attachments/\(safeEmail)/\(safeID)")
+        let cachedFile = folder.appending(path: preferredName)
+
+        if FileManager.default.fileExists(atPath: cachedFile.path),
+           let attrs = try? FileManager.default.attributesOfItem(atPath: cachedFile.path),
+           let size = attrs[.size] as? Int, size > 0 {
+            try? FileManager.default.setAttributes([.modificationDate: Date.now], ofItemAtPath: cachedFile.path)
+            return cachedFile
+        }
+
+        let downloaded = try await client.downloadAttachment(
+            emailID: email.id,
+            attachmentID: attachment.id,
+            filename: attachment.filename,
+            inbound: email.direction == "inbound"
+        )
+        let finalName = (downloaded.filename?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+                         ? downloaded.filename! : preferredName)
+            .replacing("/", with: "-")
+            .replacing(":", with: "-")
+        let destination = folder.appending(path: finalName)
+
+        try await Task.detached(priority: .userInitiated) {
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            try downloaded.data.write(to: destination, options: .atomic)
+        }.value
+
+        Task.detached(priority: .utility) {
+            Self.pruneAttachmentCache()
+        }
+        return destination
+    }
+
+    private static func safeCacheComponent(_ raw: String) -> String {
+        String(raw.map { $0.isLetter || $0.isNumber || $0 == "-" || $0 == "_" ? $0 : "_" })
+    }
+
+    /// Removes cached attachment previews older than 48 hours to keep disk usage lean.
+    nonisolated static func pruneAttachmentCache(maxAge: TimeInterval = 48 * 60 * 60) {
+        let root = URL.cachesDirectory.appending(path: "Stacks/attachments")
+        let fm = FileManager.default
+        guard let enumerator = fm.enumerator(
+            at: root,
+            includingPropertiesForKeys: [.isRegularFileKey, .contentModificationDateKey],
+            options: [.skipsHiddenFiles]
+        ) else { return }
+        let cutoff = Date.now.addingTimeInterval(-maxAge)
+        for case let url as URL in enumerator {
+            guard let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .contentModificationDateKey]),
+                  values.isRegularFile == true,
+                  let modified = values.contentModificationDate,
+                  modified < cutoff else { continue }
+            try? fm.removeItem(at: url)
         }
     }
 

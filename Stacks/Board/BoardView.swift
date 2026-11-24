@@ -114,12 +114,16 @@ struct BoardView: View {
                 }
                 .onChange(of: openItem) { _, item in
                     if let item { readerItem = item }
-                    withAnimation(reduceMotion ? .easeOut(duration: 0.2) : .spring(duration: 0.34, bounce: 0.08)) {
+                    withAnimation(reduceMotion ? .easeOut(duration: 0.18) : .spring(duration: 0.28, bounce: 0)) {
                         readerOpen = item != nil
                     }
                 }
                 .task {
                     EmailWebView.warmUp()
+                    Task.detached(priority: .background) {
+                        PrivateImageLoader.pruneCacheIfNeeded()
+                        AppModel.pruneAttachmentCache()
+                    }
                     if FeatureFlags.icloudArchive { await archive.refreshCount() }
                 }
                 .mailShortcuts(
@@ -238,6 +242,7 @@ struct BoardView: View {
         .onChange(of: model.threads) {
             // Mail that left the board some other way (a refresh, another device) can't be acted on.
             if !selection.isEmpty { selection.formIntersection(model.threads.map(\.id)) }
+            actions.pruneStaleSuggestions(app: model)
             Task { await actions.applyAutomatic(app: model) }
         }
         .onChange(of: actions.requestedThread) { _, ref in
@@ -440,58 +445,56 @@ struct BoardView: View {
     #if os(macOS)
     /// Floating right-side overlay drawer for the open email. Covers the board and any trailing
     /// edge beacons instead of pushing them aside, and leaves the centered top bar in place.
-    /// Clicking anywhere outside the drawer dismisses it.
+    /// `GeometryReader` lives outside the conditional so the drawer's exact width is known on
+    /// frame 0 and the entire surface slides in as one rigid piece with no secondary layout jump.
     @ViewBuilder
     private var macReaderDrawer: some View {
-        ZStack(alignment: .trailing) {
-            if readerOpen {
-                Color.black
-                    .opacity(colorScheme == .dark ? 0.36 : 0.12)
-                    .contentShape(Rectangle())
-                    .onTapGesture { closeReader() }
-                    .transition(.opacity)
-            }
+        GeometryReader { proxy in
+            let maxAvailable = max(proxy.size.width - 24, 360)
+            let width = min(max(proxy.size.width * 0.64, 580), min(920, maxAvailable))
 
-            if readerOpen, let readerItem {
-                GeometryReader { proxy in
-                    let maxAvailable = max(proxy.size.width - 24, 360)
-                    let width = min(max(proxy.size.width * 0.64, 580), min(920, maxAvailable))
-                    HStack(spacing: 0) {
-                        Color.clear
-                            .contentShape(Rectangle())
-                            .onTapGesture { closeReader() }
-                        Group {
-                            switch readerItem {
-                            case .archive(let id):
-                                ArchiveMessageView(id: id) { closeReader() }
-                            case .thread(let id):
-                                threadReader(id)
-                            }
-                        }
-                        .frame(width: width)
-                        .frame(maxHeight: .infinity)
-                        .background(Color.readerSurface)
-                        .clipShape(RoundedRectangle(cornerRadius: 16))
-                        .overlay {
-                            RoundedRectangle(cornerRadius: 16)
-                                .strokeBorder(
-                                    colorScheme == .dark ? Color.white.opacity(0.11) : Color.black.opacity(0.09),
-                                    lineWidth: 1
-                                )
-                        }
-                        .shadow(
-                            color: .black.opacity(colorScheme == .dark ? 0.65 : 0.18),
-                            radius: 28,
-                            x: -8,
-                            y: 10
-                        )
-                        .padding(.top, 4)
-                        .padding(.trailing, 12)
-                        .padding(.bottom, 12)
-                    }
+            ZStack(alignment: .trailing) {
+                if readerOpen {
+                    Color.black
+                        .opacity(colorScheme == .dark ? 0.36 : 0.12)
+                        .contentShape(Rectangle())
+                        .onTapGesture { closeReader() }
+                        .transition(.opacity)
                 }
-                .transition(reduceMotion ? .opacity : .move(edge: .trailing).combined(with: .opacity))
+
+                if readerOpen, let readerItem {
+                    Group {
+                        switch readerItem {
+                        case .archive(let id):
+                            ArchiveMessageView(id: id) { closeReader() }
+                        case .thread(let id):
+                            threadReader(id)
+                        }
+                    }
+                    .frame(width: width)
+                    .frame(maxHeight: .infinity)
+                    .background(Color.readerSurface)
+                    .clipShape(RoundedRectangle(cornerRadius: 16))
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 16)
+                            .strokeBorder(
+                                colorScheme == .dark ? Color.white.opacity(0.11) : Color.black.opacity(0.09),
+                                lineWidth: 1
+                            )
+                    }
+                    .shadow(
+                        color: .black.opacity(colorScheme == .dark ? 0.65 : 0.18),
+                        radius: 28,
+                        x: -8,
+                        y: 10
+                    )
+                    .padding(.top, 4)
+                    .padding(.trailing, 12)
+                    .padding(.bottom, 12)
+                    .transition(reduceMotion ? .opacity : .offset(x: width + 24))
+                }
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
     }
     #endif
@@ -744,10 +747,38 @@ struct BoardView: View {
         selectedThreadID = stack[target].id
     }
 
-    /// Delete.
+    /// Delete. On the To-Dos page, Delete dismisses the selected suggested to-do instead of
+    /// deleting its underlying email; everywhere else it moves the selected email(s) to Trash.
     private func trashSelected() {
+        if place == .todos,
+           let id = selectedThreadID,
+           actions.record(for: id)?.stage == .suggested {
+            let inboxID = model.isUnified ? nil : model.selectedInboxID
+            let liveIDs: Set<String>? = (model.lastRefreshed != nil || !model.threads.isEmpty)
+                ? Set(model.threads.map(\.id))
+                : nil
+            let suggested = actions.items(in: .suggested, inboxID: inboxID, liveThreadIDs: liveIDs)
+            if let index = suggested.firstIndex(where: { $0.id == id }) {
+                if suggested.indices.contains(index + 1) {
+                    selectedThreadID = suggested[index + 1].id
+                } else if index > 0 {
+                    selectedThreadID = suggested[index - 1].id
+                } else {
+                    selectedThreadID = nil
+                }
+            } else {
+                selectedThreadID = nil
+            }
+            actions.dismiss(threadID: id)
+            return
+        }
+        if !selection.isEmpty {
+            let picked = Array(selection)
+            actions.removeSuggested(for: picked.flatMap(model.members(of:)))
+        }
         if actOnSelection({ await model.trash(threadIDs: $0) }) { return }
         guard let id = selectedThreadID else { return }
+        actions.removeSuggested(for: model.members(of: id))
         selectedThreadID = model.thread(id).flatMap(neighbor)
         Task { await model.trash(threadID: id) }
     }

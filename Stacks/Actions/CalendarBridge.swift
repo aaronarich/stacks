@@ -47,9 +47,18 @@ final class CalendarBridge {
         return reminder.calendarItemIdentifier
     }
 
-    /// Adds an event to your default calendar. Only asks to add events, not to read your calendar.
+    /// Adds an event to your default calendar. Requests full access so Stacks can also sync edits
+    /// or deletions made in Apple Calendar, falling back to write-only if needed.
     func addEvent(_ suggestion: ActionSuggestion, notes: String, link: URL) async throws -> String {
-        guard try await store.requestWriteOnlyAccessToEvents() else { throw BridgeError.calendarDenied }
+        let granted: Bool
+        if EKEventStore.authorizationStatus(for: .event) == .fullAccess {
+            granted = true
+        } else if (try? await store.requestFullAccessToEvents()) == true {
+            granted = true
+        } else {
+            granted = try await store.requestWriteOnlyAccessToEvents()
+        }
+        guard granted else { throw BridgeError.calendarDenied }
         guard let calendar = store.defaultCalendarForNewEvents else { throw BridgeError.noCalendar }
 
         let event = EKEvent(eventStore: store)
@@ -78,8 +87,22 @@ final class CalendarBridge {
         /// The thread its "Open in Stacks" link points at, which survives the reminder being
         /// moved to another list or given a new identifier by a sync.
         let threadID: String?
+        let title: String?
+        let dueDate: Date?
         let isCompleted: Bool
         let completedAt: Date?
+    }
+
+    /// A calendar event as Apple Calendar has it now.
+    nonisolated struct EventState: Sendable {
+        let id: String
+        let calendarItemID: String
+        let threadID: String?
+        let title: String?
+        let startDate: Date
+        let endDate: Date?
+        let isAllDay: Bool
+        let location: String?
     }
 
     /// Every reminder's state, or `nil` if Stacks hasn't been given access to Reminders (this
@@ -87,6 +110,7 @@ final class CalendarBridge {
     nonisolated static func reminderStates() async -> [ReminderState]? {
         guard EKEventStore.authorizationStatus(for: .reminder) == .fullAccess else { return nil }
         let store = EKEventStore()
+        store.refreshSourcesIfNecessary()
         let predicate = store.predicateForReminders(in: nil)
         return await withCheckedContinuation { continuation in
             store.fetchReminders(matching: predicate) { reminders in
@@ -94,6 +118,8 @@ final class CalendarBridge {
                     ReminderState(
                         id: reminder.calendarItemIdentifier,
                         threadID: reminder.url.flatMap(DeepLink.parse)?.threadID,
+                        title: reminder.title,
+                        dueDate: reminder.dueDateComponents.flatMap(Calendar.current.date(from:)),
                         isCompleted: reminder.isCompleted,
                         completedAt: reminder.completionDate
                     )
@@ -102,8 +128,35 @@ final class CalendarBridge {
         }
     }
 
+    /// Every Stacks-linked or tracked event in Calendar within a 3-year window, or `nil` if Stacks
+    /// doesn't have full Calendar access (never prompts unasked).
+    nonisolated static func eventStates() async -> [EventState]? {
+        guard EKEventStore.authorizationStatus(for: .event) == .fullAccess else { return nil }
+        let store = EKEventStore()
+        store.refreshSourcesIfNecessary()
+        let now = Date.now
+        let start = now.addingTimeInterval(-365 * 86_400)
+        let end = now.addingTimeInterval(2 * 365 * 86_400)
+        let predicate = store.predicateForEvents(withStart: start, end: end, calendars: nil)
+        return store.events(matching: predicate).compactMap { event in
+            let threadID = event.url.flatMap(DeepLink.parse)?.threadID
+            guard let id = event.eventIdentifier else { return nil }
+            return EventState(
+                id: id,
+                calendarItemID: event.calendarItemIdentifier,
+                threadID: threadID,
+                title: event.title,
+                startDate: event.startDate,
+                endDate: event.endDate,
+                isAllDay: event.isAllDay,
+                location: event.location
+            )
+        }
+    }
+
     /// Ticks a reminder off (or back on) in the Reminders app.
     func setReminder(id: String, completed: Bool) throws {
+        store.refreshSourcesIfNecessary()
         guard let reminder = store.calendarItem(withIdentifier: id) as? EKReminder else { throw BridgeError.reminderMissing }
         reminder.isCompleted = completed
         try store.save(reminder, commit: true)

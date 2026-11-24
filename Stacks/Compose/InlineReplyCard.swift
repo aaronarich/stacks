@@ -115,6 +115,7 @@ struct InlineReplyCard: View {
         .onAppear {
             focusedField = kind == .forward ? .to : .body
         }
+        .task { await ContactsDirectory.shared.loadIfAuthorized() }
         .onChange(of: initialKind) { _, updated in
             kind = updated
             if updated == .forward { focusedField = .to } else { focusedField = .body }
@@ -203,12 +204,21 @@ struct InlineReplyCard: View {
         VStack(spacing: 0) {
             if kind == .forward {
                 fieldRow(label: "To", placeholder: "recipient@example.com", text: $toText, field: .to)
+                if focusedField == .to {
+                    RecipientSuggestionsStrip(text: $toText, horizontalPadding: 14)
+                }
                 fieldDivider
             }
             if showCcBcc {
                 fieldRow(label: "Cc", placeholder: "Add Cc…", text: $ccText, field: .cc)
+                if focusedField == .cc {
+                    RecipientSuggestionsStrip(text: $ccText, horizontalPadding: 14)
+                }
                 fieldDivider
                 fieldRow(label: "Bcc", placeholder: "Add Bcc…", text: $bccText, field: .bcc)
+                if focusedField == .bcc {
+                    RecipientSuggestionsStrip(text: $bccText, horizontalPadding: 14)
+                }
             }
         }
         .overlay(alignment: .bottom) {

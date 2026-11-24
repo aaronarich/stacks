@@ -17,21 +17,33 @@ struct TodoBoard: View {
 
     var body: some View {
         let inboxID = model.isUnified ? nil : model.selectedInboxID
+        let liveIDs: Set<String>? = (model.lastRefreshed != nil || !model.threads.isEmpty)
+            ? Set(model.threads.map(\.id))
+            : nil
 
         ScrollView(.horizontal) {
             HStack(alignment: .top, spacing: 14) {
                 ForEach(ActionStage.allCases, id: \.self) { stage in
-                    column(stage, items: actions.items(in: stage, inboxID: inboxID))
+                    column(stage, items: actions.items(in: stage, inboxID: inboxID, liveThreadIDs: liveIDs))
                 }
             }
             .padding(16)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .background(Color.canvasBackground)
-        // Catch up with the Reminders app when this tab opens and when Stacks comes forward.
-        .task { await actions.syncReminders() }
+        // Catch up with Reminders and drop expired or deleted-email suggestions whenever this tab opens.
+        .task {
+            actions.pruneStaleSuggestions(app: model)
+            await actions.syncReminders()
+        }
         .onChange(of: scenePhase) { _, phase in
-            if phase == .active { Task { await actions.syncReminders() } }
+            if phase == .active {
+                actions.pruneStaleSuggestions(app: model)
+                Task { await actions.syncReminders() }
+            }
+        }
+        .onChange(of: model.threads) {
+            actions.pruneStaleSuggestions(app: model)
         }
     }
 
@@ -56,6 +68,22 @@ struct TodoBoard: View {
                     ForEach(items) { item in
                         card(item, stage: stage)
                             .onTapGesture { selectedThreadID = item.id }
+                            .contextMenu {
+                                Button("Open Email", systemImage: "envelope.open") {
+                                    selectedThreadID = item.id
+                                }
+                                if stage == .suggested {
+                                    if let owner = model.inboxID(for: item.id) ?? item.record.inboxID {
+                                        Button(item.suggestion.kind.goesToCalendar ? "Add to Calendar" : "Remind Me", systemImage: item.suggestion.kind.symbol) {
+                                            Task { await actions.add(threadID: item.id, inboxID: owner, app: model) }
+                                        }
+                                    }
+                                    Button("Dismiss Suggestion", systemImage: "xmark", role: .destructive) {
+                                        if selectedThreadID == item.id { selectedThreadID = nil }
+                                        actions.dismiss(threadID: item.id)
+                                    }
+                                }
+                            }
                             .transition(.blurReplace.combined(with: .scale(0.94)))
                     }
                 }

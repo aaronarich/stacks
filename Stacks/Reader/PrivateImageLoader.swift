@@ -1,5 +1,7 @@
+import CryptoKit
 import Foundation
 import ImageIO
+import os
 
 /// Loads an email's remote images without letting the email reach the network.
 ///
@@ -32,24 +34,38 @@ nonisolated enum PrivateImageLoader {
 
     nonisolated(unsafe) private static let cache: NSCache<NSString, CachedOutcome> = {
         let cache = NSCache<NSString, CachedOutcome>()
-        cache.countLimit = 60
+        cache.countLimit = 120
         return cache
     }()
 
-    /// An email whose images were loaded earlier in this run, available without waiting.
+    /// Keep cached images on disk for 48 hours from last use, capped at 150 MB total.
+    private static let maxCacheAge: TimeInterval = 48 * 60 * 60
+    private static let maxTotalCacheBytes: Int = 150_000_000
+    private static let targetPrunedBytes: Int = 120_000_000
+    private static let lastPrunedAt = OSAllocatedUnfairLock<Date?>(initialState: nil)
+
+    /// An email whose images were loaded earlier in this run (or warmed from disk), ready on frame 0.
     static func remembered(key: String) -> Outcome? {
         cache.object(forKey: key as NSString)?.outcome
     }
 
-    /// `key` identifies the email. Finished loads are kept in memory and on disk (in Caches), so
-    /// an email's images are downloaded once, not every time it's opened or the app restarts.
+    /// Loads an existing, non-expired disk cache entry into memory without making any network calls,
+    /// so clicking recently viewed emails renders images on frame 0 even after a relaunch.
+    @concurrent
+    static func warmFromDisk(key: String) async {
+        guard cache.object(forKey: key as NSString) == nil else { return }
+        guard let saved = readFreshDiskOutcome(for: key) else { return }
+        cache.setObject(CachedOutcome(saved), forKey: key as NSString)
+    }
+
+    /// `key` identifies the email. Finished loads are kept in memory and on disk (in Caches) for
+    /// 48 hours from last view, so flipping back and forth between emails is instant while disk
+    /// usage stays lean via automatic expiration and LRU pruning.
     @concurrent
     static func load(_ html: String, key: String) async -> Outcome {
         if let cached = cache.object(forKey: key as NSString) { return cached.outcome }
-        let file = diskFile(for: key)
-        let saved = await Task.detached(priority: .userInitiated) { () -> Outcome? in
-            guard let data = try? Data(contentsOf: file) else { return nil }
-            return try? JSONDecoder().decode(Outcome.self, from: data)
+        let saved = await Task.detached(priority: .userInitiated) {
+            readFreshDiskOutcome(for: key)
         }.value
         if let saved {
             cache.setObject(CachedOutcome(saved), forKey: key as NSString)
@@ -59,12 +75,15 @@ nonisolated enum PrivateImageLoader {
         let outcome = await load(html)
         guard !Task.isCancelled else { return outcome }
         cache.setObject(CachedOutcome(outcome), forKey: key as NSString)
-        // Only complete loads are kept, so a failed image gets another try next time.
-        if outcome.failed == 0, outcome.html.utf8.count < maxSavedBytes {
+        // Cache whenever images loaded (even if one unrelated URL in a newsletter 404'd) or the
+        // whole load succeeded cleanly, so revisiting the email stays instant.
+        if (outcome.loaded > 0 || outcome.failed == 0), outcome.html.utf8.count < maxSavedBytes {
+            let file = diskFile(for: key)
             Task.detached(priority: .utility) {
                 guard let data = try? JSONEncoder().encode(outcome) else { return }
                 try? FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
                 try? data.write(to: file, options: .atomic)
+                pruneCacheIfNeeded()
             }
         }
         return outcome
@@ -72,9 +91,101 @@ nonisolated enum PrivateImageLoader {
 
     private static let maxSavedBytes = 12_000_000
 
+    private static var imagesDirectory: URL {
+        URL.cachesDirectory.appending(path: "Stacks/images")
+    }
+
+    private static var blobsDirectory: URL {
+        URL.cachesDirectory.appending(path: "Stacks/image-blobs")
+    }
+
     private static func diskFile(for key: String) -> URL {
         let safe = String(key.map { $0.isLetter || $0.isNumber || $0 == "-" || $0 == "_" ? $0 : "_" })
-        return URL.cachesDirectory.appending(path: "Stacks/images/\(safe).json")
+        return imagesDirectory.appending(path: "\(safe).json")
+    }
+
+    private static func blobFile(for urlString: String) -> URL {
+        let digest = SHA256.hash(data: Data(urlString.utf8))
+        let hex = digest.map { String(format: "%02x", $0) }.joined()
+        return blobsDirectory.appending(path: "\(hex).uri")
+    }
+
+    private static func readFreshDiskOutcome(for key: String) -> Outcome? {
+        let file = diskFile(for: key)
+        guard isFresh(file),
+              let data = try? Data(contentsOf: file),
+              let outcome = try? JSONDecoder().decode(Outcome.self, from: data) else {
+            return nil
+        }
+        // Touch modification date so actively revisited emails stay warm for another 48 hours.
+        try? FileManager.default.setAttributes([.modificationDate: Date.now], ofItemAtPath: file.path)
+        return outcome
+    }
+
+    private static func readFreshBlob(for urlString: String) -> String? {
+        let file = blobFile(for: urlString)
+        guard isFresh(file),
+              let data = try? Data(contentsOf: file),
+              let uri = String(data: data, encoding: .utf8),
+              uri.hasPrefix("data:image/") else {
+            return nil
+        }
+        try? FileManager.default.setAttributes([.modificationDate: Date.now], ofItemAtPath: file.path)
+        return uri
+    }
+
+    private static func isFresh(_ file: URL) -> Bool {
+        guard let values = try? file.resourceValues(forKeys: [.contentModificationDateKey]),
+              let modified = values.contentModificationDate else { return false }
+        if Date.now.timeIntervalSince(modified) > maxCacheAge {
+            try? FileManager.default.removeItem(at: file)
+            return false
+        }
+        return true
+    }
+
+    /// Removes cached images older than 48 hours and trims oldest entries if total size exceeds
+    /// 150 MB. Throttled to run at most once every 30 minutes.
+    static func pruneCacheIfNeeded(force: Bool = false) {
+        let shouldRun = lastPrunedAt.withLock { slot -> Bool in
+            if !force, let last = slot, Date.now.timeIntervalSince(last) < 30 * 60 { return false }
+            slot = .now
+            return true
+        }
+        guard shouldRun else { return }
+
+        let fm = FileManager.default
+        let cutoff = Date.now.addingTimeInterval(-maxCacheAge)
+        var surviving: [(url: URL, date: Date, size: Int)] = []
+        var totalSize = 0
+
+        for dir in [imagesDirectory, blobsDirectory] {
+            guard let files = try? fm.contentsOfDirectory(
+                at: dir,
+                includingPropertiesForKeys: [.isRegularFileKey, .contentModificationDateKey, .fileSizeKey],
+                options: [.skipsHiddenFiles]
+            ) else { continue }
+            for file in files {
+                guard let values = try? file.resourceValues(forKeys: [.isRegularFileKey, .contentModificationDateKey, .fileSizeKey]),
+                      values.isRegularFile == true else { continue }
+                let modified = values.contentModificationDate ?? .distantPast
+                if modified < cutoff {
+                    try? fm.removeItem(at: file)
+                } else {
+                    let size = values.fileSize ?? 0
+                    surviving.append((file, modified, size))
+                    totalSize += size
+                }
+            }
+        }
+
+        guard totalSize > maxTotalCacheBytes else { return }
+        // Evict least-recently-used entries until comfortably under the disk budget.
+        for entry in surviving.sorted(by: { $0.date < $1.date }) {
+            guard totalSize > targetPrunedBytes else { break }
+            try? fm.removeItem(at: entry.url)
+            totalSize -= entry.size
+        }
     }
 
     private static let maxImages = 80
@@ -166,6 +277,10 @@ nonisolated enum PrivateImageLoader {
     @concurrent
     private static func fetch(_ raw: String, proxy: PrivacyProxy.Active?) async -> FetchResult {
         guard let url = url(from: raw) else { return .failed }
+        let cacheKey = url.absoluteString
+        if let cachedURI = readFreshBlob(for: cacheKey) {
+            return .image(cachedURI)
+        }
         do {
             let data: Data
             let response: URLResponse
@@ -183,7 +298,13 @@ nonisolated enum PrivateImageLoader {
             let mime = (http.mimeType ?? "").lowercased()
             guard mime.hasPrefix("image/") else { return .failed }
             if let size = pixelSize(of: data), size.width <= 2, size.height <= 2 { return .tracker }
-            return .image("data:\(mime);base64,\(data.base64EncodedString())")
+            let uri = "data:\(mime);base64,\(data.base64EncodedString())"
+            let file = blobFile(for: cacheKey)
+            Task.detached(priority: .utility) {
+                try? FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try? Data(uri.utf8).write(to: file, options: .atomic)
+            }
+            return .image(uri)
         } catch {
             return .failed
         }

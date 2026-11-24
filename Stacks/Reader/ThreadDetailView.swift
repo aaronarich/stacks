@@ -1,4 +1,8 @@
+import QuickLook
 import SwiftUI
+#if os(macOS)
+import AppKit
+#endif
 
 struct ThreadDetailView: View {
     @Environment(AppModel.self) private var model
@@ -18,8 +22,8 @@ struct ThreadDetailView: View {
     @Environment(\.openWindow) private var openWindow
     #endif
 
-    @State private var emails: [ThreadEmail] = []
-    @State private var isLoading = true
+    @State private var loadedFor: (threadID: String, emails: [ThreadEmail])?
+    @State private var isLoading = false
     @State private var loadError: String?
     @State private var addingNote = false
     @State private var addingReminder = false
@@ -28,6 +32,13 @@ struct ThreadDetailView: View {
     @State private var isUnsubscribing = false
     @Environment(\.openURL) private var openURL
     @Environment(\.colorScheme) private var colorScheme
+
+    /// Available synchronously on frame 1 when messages are prefetched in memory, so opening
+    /// the reader slides in with full message cards immediately instead of flashing a spinner.
+    private var emails: [ThreadEmail] {
+        if loadedFor?.threadID == threadID { return loadedFor?.emails ?? [] }
+        return model.readyEmails(in: threadID, inboxID: inboxID) ?? []
+    }
     #if os(iOS)
     private static let topID = "top"
 
@@ -98,7 +109,6 @@ struct ThreadDetailView: View {
             }
         }
         #endif
-        .animation(.easeOut(duration: 0.18), value: isLoading)
         .onChange(of: threadID) {
             addingNote = false
             inlineReplyKind = nil
@@ -141,9 +151,9 @@ struct ThreadDetailView: View {
             ActionPanel(threadID: threadID, inboxID: actionInbox, isAdding: $addingReminder)
         }
 
-        if isLoading {
+        if emails.isEmpty && isLoading {
             ProgressView().frame(maxWidth: .infinity, minHeight: 240, maxHeight: .infinity)
-        } else if let loadError {
+        } else if emails.isEmpty, let loadError {
             ContentUnavailableView("Couldn't load this thread", systemImage: "exclamationmark.triangle", description: Text(loadError))
         } else {
             messages
@@ -591,14 +601,15 @@ struct ThreadDetailView: View {
         // Usually the messages are already in memory (they're fetched ahead of time), so the
         // email appears at once with no spinner.
         if !forceRefresh, let ready = model.readyEmails(in: threadID, inboxID: inboxID) {
-            emails = ready
+            loadedFor = (threadID, ready)
             isLoading = false
             if isActive { await model.setRead(true, threadID: threadID, byUser: false) }
             return
         }
-        if !forceRefresh { isLoading = true }
+        if !forceRefresh { isLoading = emails.isEmpty }
         do {
-            emails = try await model.emails(in: threadID, inboxID: inboxID, forceRefresh: forceRefresh)
+            let fetched = try await model.emails(in: threadID, inboxID: inboxID, forceRefresh: forceRefresh)
+            loadedFor = (threadID, fetched)
             isLoading = false
             if isActive { await model.setRead(true, threadID: threadID, byUser: false) }
         } catch is CancellationError {
@@ -737,6 +748,7 @@ private struct ReaderIconButton: View {
 // MARK: - Message card
 
 struct MessageView: View {
+    @Environment(AppModel.self) private var model
     let email: ThreadEmail
     /// One of several emails shown in full in a scrolling list: sized to its content, with its
     /// own subject shown (merged threads have different subjects).
@@ -753,6 +765,9 @@ struct MessageView: View {
     @State private var imageLoadFor: (id: String, outcome: PrivateImageLoader.Outcome)?
     @State private var isLoadingImages = false
     @State private var smartDarkOverride: Bool?
+    @State private var previewURL: URL?
+    @State private var loadingAttachmentID: String?
+    @State private var attachmentError: String?
     @AppStorage("smartDarkEmails") private var smartDarkDefault = true
     @AppStorage("readerTextScale") private var readerScale = 1.0
     @AppStorage("autoLoadImages") private var autoLoadImages = true
@@ -868,14 +883,27 @@ struct MessageView: View {
                 }
 
                 if !email.attachments.isEmpty {
-                    Label(email.attachments.compactMap(\.filename).joined(separator: ", "), systemImage: "paperclip")
-                        .font(.system(.caption, design: .rounded))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 3)
-                        .background(.primary.opacity(0.05), in: Capsule())
-                        .padding(.leading, 38)
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 6) {
+                            ForEach(email.attachments, id: \.id) { attachment in
+                                AttachmentChipButton(
+                                    attachment: attachment,
+                                    isLoading: loadingAttachmentID == attachment.id,
+                                    onPreview: { preview(attachment) },
+                                    onSaveCopy: { saveCopy(attachment) }
+                                )
+                            }
+                        }
+                    }
+                    .padding(.leading, 38)
+                    .padding(.top, 2)
+
+                    if let attachmentError {
+                        Text(attachmentError)
+                            .font(.caption)
+                            .foregroundStyle(.red)
+                            .padding(.leading, 38)
+                    }
                 }
             }
             .textSelection(.enabled)
@@ -927,6 +955,7 @@ struct MessageView: View {
                 messageContent
             }
         }
+        .quickLookPreview($previewURL)
         .task(id: "\(email.id) \(autoLoadImages)") {
             if autoLoadImages, storedImageLoad == nil, let html = email.html, facts?.hasRemoteContent == true {
                 await loadImages(html)
@@ -935,7 +964,49 @@ struct MessageView: View {
         .onChange(of: email.id) {
             smartDarkOverride = nil
             isLoadingImages = false
+            attachmentError = nil
+            loadingAttachmentID = nil
         }
+    }
+
+    private func preview(_ attachment: ThreadEmail.Attachment) {
+        guard loadingAttachmentID == nil else { return }
+        attachmentError = nil
+        loadingAttachmentID = attachment.id
+        Task {
+            defer { loadingAttachmentID = nil }
+            do {
+                previewURL = try await model.attachmentPreviewURL(email: email, attachment: attachment)
+            } catch {
+                attachmentError = "Couldn't preview \(attachment.filename ?? "attachment"). \(error.localizedDescription)"
+            }
+        }
+    }
+
+    private func saveCopy(_ attachment: ThreadEmail.Attachment) {
+        #if os(macOS)
+        guard loadingAttachmentID == nil else { return }
+        attachmentError = nil
+        loadingAttachmentID = attachment.id
+        Task {
+            defer { loadingAttachmentID = nil }
+            do {
+                let source = try await model.attachmentPreviewURL(email: email, attachment: attachment)
+                let panel = NSSavePanel()
+                panel.nameFieldStringValue = source.lastPathComponent
+                if panel.runModal() == .OK, let destination = panel.url {
+                    if FileManager.default.fileExists(atPath: destination.path) {
+                        try FileManager.default.removeItem(at: destination)
+                    }
+                    try FileManager.default.copyItem(at: source, to: destination)
+                }
+            } catch {
+                attachmentError = "Couldn't save \(attachment.filename ?? "attachment"). \(error.localizedDescription)"
+            }
+        }
+        #else
+        preview(attachment)
+        #endif
     }
 
     private var storedImageLoad: PrivateImageLoader.Outcome? {
@@ -988,5 +1059,66 @@ struct MessageView: View {
         }
         if outcome.failed > 0 { parts.append("\(outcome.failed) didn't load") }
         return parts.joined(separator: " · ")
+    }
+}
+
+/// Interactive email attachment pill: click or double-click previews in Quick Look without saving
+/// to Desktop; right-click also offers Save Copy… on macOS.
+private struct AttachmentChipButton: View {
+    let attachment: ThreadEmail.Attachment
+    let isLoading: Bool
+    let onPreview: () -> Void
+    let onSaveCopy: () -> Void
+    @Environment(\.colorScheme) private var colorScheme
+    @State private var hovering = false
+
+    private var name: String {
+        let trimmed = attachment.filename?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return trimmed.isEmpty ? "Attachment" : trimmed
+    }
+
+    var body: some View {
+        Button(action: onPreview) {
+            HStack(spacing: 5) {
+                if isLoading {
+                    ProgressView().controlSize(.mini)
+                } else {
+                    Image(systemName: "paperclip")
+                        .font(.system(size: 10.5, weight: .medium))
+                }
+                Text(name)
+                    .lineLimit(1)
+                if let size = attachment.size, size > 0 {
+                    Text(Int64(size).formatted(.byteCount(style: .file)))
+                        .foregroundStyle(.tertiary)
+                }
+            }
+            .font(.system(size: 11.5, weight: .medium, design: .rounded))
+            .foregroundStyle(hovering ? .primary : .secondary)
+            .padding(.horizontal, 9)
+            .padding(.vertical, 4)
+            .background(
+                .primary.opacity(hovering ? (colorScheme == .dark ? 0.12 : 0.09) : (colorScheme == .dark ? 0.06 : 0.05)),
+                in: Capsule()
+            )
+            .overlay {
+                Capsule().strokeBorder(
+                    .primary.opacity(hovering ? 0.18 : 0.09),
+                    lineWidth: 0.75
+                )
+            }
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .disabled(isLoading)
+        .onHover { hovering = $0 }
+        .animation(.smooth(duration: 0.15), value: hovering)
+        .help("Click to preview \(name) in Quick Look")
+        .contextMenu {
+            Button("Quick Look", systemImage: "eye", action: onPreview)
+            #if os(macOS)
+            Button("Save Copy…", systemImage: "square.and.arrow.down", action: onSaveCopy)
+            #endif
+        }
     }
 }

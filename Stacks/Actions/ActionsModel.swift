@@ -1,6 +1,9 @@
 import EventKit
 import Foundation
 import Observation
+#if os(macOS)
+import AppKit
+#endif
 
 /// Due dates and events found in mail, and what's been added to Reminders or Calendar.
 ///
@@ -33,10 +36,17 @@ final class ActionsModel {
            let saved = try? JSONDecoder().decode([String: ActionRecord].self, from: data) {
             records = saved
         }
-        // The Reminders app (or another device, through iCloud) changed something: catch up.
+        // The Reminders/Calendar app (or another device, through iCloud) changed something: catch up.
         NotificationCenter.default.addObserver(forName: .EKEventStoreChanged, object: nil, queue: .main) { [weak self] _ in
             Task { @MainActor in await self?.syncReminders() }
         }
+        #if os(macOS)
+        // On macOS, `scenePhase` stays `.active` when switching to Reminders or Calendar on the same
+        // desktop, so sync whenever Stacks comes back to the front.
+        NotificationCenter.default.addObserver(forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor in await self?.syncReminders() }
+        }
+        #endif
     }
 
     func record(for threadID: String) -> ActionRecord? { records[threadID] }
@@ -71,6 +81,7 @@ final class ActionsModel {
             await read(thread, inboxID: owner, app: app)
         }
         await applyAutomatic(app: app)
+        pruneStaleSuggestions(app: app)
     }
 
     func needsReading(_ thread: ThreadSummary) -> Bool {
@@ -174,15 +185,55 @@ final class ActionsModel {
         save()
     }
 
+    /// Drops any unadded suggested to-do whose email was deleted (trashed). Already-added
+    /// reminders and calendar events stay in To-Dos / Events / Completed.
+    func removeSuggested(for threadIDs: [String]) {
+        var changed = false
+        for id in threadIDs {
+            if let record = records[id], record.isPending {
+                records[id] = nil
+                changed = true
+            }
+        }
+        if changed { save() }
+    }
+
+    /// Removes pending suggested to-dos whose suggested date has already passed, or whose source
+    /// email is no longer on the board (e.g. deleted locally or on another device).
+    func pruneStaleSuggestions(app: AppModel) {
+        let boardLoaded = app.lastRefreshed != nil || !app.threads.isEmpty
+        let liveIDs = boardLoaded ? Set(app.threads.map(\.id)) : nil
+        let trashedIDs = Set((app.folderThreads[.trash] ?? []).map(\.id))
+        let activeInbox = app.isUnified ? nil : app.selectedInboxID
+
+        var changed = false
+        for (threadID, record) in records {
+            guard record.isPending, let suggestion = record.suggestion else { continue }
+            if suggestion.isPast || trashedIDs.contains(threadID) {
+                records[threadID] = nil
+                changed = true
+                continue
+            }
+            if let liveIDs,
+               (activeInbox == nil || record.inboxID == nil || record.inboxID == activeInbox),
+               !liveIDs.contains(threadID) {
+                records[threadID] = nil
+                changed = true
+            }
+        }
+        if changed { save() }
+    }
+
     // MARK: The To-Dos tab
 
     /// The cards for one stack of the To-Dos tab. Open ones are soonest first; completed ones
     /// are most recently finished first, capped so years of history don't pile up.
-    func items(in stage: ActionStage, inboxID: String?) -> [ActionItem] {
+    func items(in stage: ActionStage, inboxID: String?, liveThreadIDs: Set<String>? = nil) -> [ActionItem] {
         let found = records.compactMap { threadID, record -> ActionItem? in
             guard record.stage == stage, let suggestion = record.suggestion else { return nil }
             // `inboxID == nil` (unified mode) shows items from all inboxes; legacy records with no inbox show everywhere.
             guard inboxID == nil || record.inboxID == nil || record.inboxID == inboxID else { return nil }
+            if stage == .suggested, let liveThreadIDs, !liveThreadIDs.contains(threadID) { return nil }
             return ActionItem(id: threadID, record: record, suggestion: suggestion)
         }
         if stage == .completed {
@@ -192,34 +243,67 @@ final class ActionsModel {
         return found.sorted { ($0.suggestion.start, $0.id) < ($1.suggestion.start, $1.id) }
     }
 
-    /// Brings each to-do in line with the Reminders app: done there is done here, un-done
-    /// there is open again here, deleted there drops out of the tab. Does nothing (and never
-    /// prompts) if Stacks has no reminders or no access to Reminders.
+    /// Brings every tracked reminder and calendar event in line with Apple Reminders and Apple
+    /// Calendar: done in Reminders marks done here, rescheduled titles/dates update here, and
+    /// items deleted in Reminders or Calendar drop out of the tab. Never prompts for permissions.
     func syncReminders() async {
-        guard !isSyncing, records.values.contains(where: { $0.reminderID != nil }) else { return }
+        let hasReminders = records.values.contains { $0.reminderID != nil }
+        let hasEvents = records.values.contains { $0.eventID != nil }
+        guard !isSyncing, hasReminders || hasEvents else { return }
         isSyncing = true
         defer { isSyncing = false }
-        guard let states = await CalendarBridge.reminderStates() else { return }
-
-        let byID = Dictionary(states.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-        let byThread = Dictionary(states.compactMap { state in state.threadID.map { ($0, state) } }, uniquingKeysWith: { first, _ in first })
 
         var changed = false
-        for (threadID, old) in records {
-            guard let reminderID = old.reminderID else { continue }
-            var record = old
-            if let state = byID[reminderID] ?? byThread[threadID] {
-                record.reminderID = state.id
-                record.reminderGone = nil
-                record.completedAt = state.isCompleted ? (state.completedAt ?? old.completedAt ?? .now) : nil
-            } else {
-                record.reminderGone = true
-            }
-            if record != old {
-                records[threadID] = record
-                changed = true
+
+        if hasReminders, let states = await CalendarBridge.reminderStates() {
+            let byID = Dictionary(states.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+            let byThread = Dictionary(states.compactMap { state in state.threadID.map { ($0, state) } }, uniquingKeysWith: { first, _ in first })
+
+            for (threadID, old) in records {
+                guard let reminderID = old.reminderID else { continue }
+                var record = old
+                if let state = byID[reminderID] ?? byThread[threadID] {
+                    record.reminderID = state.id
+                    record.reminderGone = nil
+                    record.completedAt = state.isCompleted ? (state.completedAt ?? old.completedAt ?? .now) : nil
+                    if let title = state.title, !title.isEmpty { record.suggestion?.title = title }
+                    if let due = state.dueDate { record.suggestion?.start = due }
+                } else {
+                    record.reminderGone = true
+                }
+                if record != old {
+                    records[threadID] = record
+                    changed = true
+                }
             }
         }
+
+        if hasEvents, let events = await CalendarBridge.eventStates() {
+            let byID = Dictionary(events.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+            let byCalendarItem = Dictionary(events.map { ($0.calendarItemID, $0) }, uniquingKeysWith: { first, _ in first })
+            let byThread = Dictionary(events.compactMap { event in event.threadID.map { ($0, event) } }, uniquingKeysWith: { first, _ in first })
+
+            for (threadID, old) in records {
+                guard let eventID = old.eventID else { continue }
+                var record = old
+                if let state = byID[eventID] ?? byCalendarItem[eventID] ?? byThread[threadID] {
+                    record.eventID = state.id
+                    record.eventGone = nil
+                    if let title = state.title, !title.isEmpty { record.suggestion?.title = title }
+                    record.suggestion?.start = state.startDate
+                    record.suggestion?.end = state.endDate
+                    record.suggestion?.hasTime = !state.isAllDay
+                    if let location = state.location, !location.isEmpty { record.suggestion?.location = location }
+                } else {
+                    record.eventGone = true
+                }
+                if record != old {
+                    records[threadID] = record
+                    changed = true
+                }
+            }
+        }
+
         if changed { save() }
     }
 

@@ -59,6 +59,8 @@ nonisolated struct ActionRecord: Codable, Hashable, Sendable {
     /// Its reminder can't be found in Reminders any more (deleted there). Kept rather than
     /// erased, so a reminder that reappears (a slow iCloud sync) comes back by itself.
     var reminderGone: Bool?
+    /// Its event can't be found in Calendar any more (deleted there).
+    var eventGone: Bool?
     /// Whose mail this is and what it was, so the To-Dos tab can show it after the email has
     /// left the board. Absent on records made before the tab existed.
     var inboxID: String?
@@ -75,7 +77,10 @@ nonisolated struct ActionRecord: Codable, Hashable, Sendable {
             if reminderGone == true { return nil }
             return completedAt != nil ? .completed : .todo
         }
-        if eventID != nil { return suggestion.isPast ? .completed : .event }
+        if eventID != nil {
+            if eventGone == true { return nil }
+            return suggestion.isPast ? .completed : .event
+        }
         // A suggestion nobody added before its date passed is stale, not a to-do.
         return isPending && !suggestion.isPast ? .suggested : nil
     }

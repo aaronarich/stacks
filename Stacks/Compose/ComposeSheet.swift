@@ -136,6 +136,7 @@ struct ComposeSheet: View {
                 focusedField = toText.isEmpty ? .to : (subjectText.isEmpty ? .subject : .body)
             }
         }
+        .task { await ContactsDirectory.shared.loadIfAuthorized() }
         .onChange(of: toText) { scheduleAutoSave() }
         .onChange(of: ccText) { scheduleAutoSave() }
         .onChange(of: bccText) { scheduleAutoSave() }
@@ -269,6 +270,9 @@ struct ComposeSheet: View {
                 }
                 .padding(.horizontal, 18)
                 .padding(.vertical, 8)
+                if focusedField == .to {
+                    RecipientSuggestionsStrip(text: $toText, horizontalPadding: 18)
+                }
             } else {
                 HStack(spacing: 10) {
                     Text("To")
@@ -310,6 +314,9 @@ struct ComposeSheet: View {
                 }
                 .padding(.horizontal, 18)
                 .padding(.vertical, 8)
+                if focusedField == .cc {
+                    RecipientSuggestionsStrip(text: $ccText, horizontalPadding: 18)
+                }
 
                 rowDivider
                 HStack(spacing: 10) {
@@ -329,6 +336,9 @@ struct ComposeSheet: View {
                 }
                 .padding(.horizontal, 18)
                 .padding(.vertical, 8)
+                if focusedField == .bcc {
+                    RecipientSuggestionsStrip(text: $bccText, horizontalPadding: 18)
+                }
             }
 
             if !isThreadReply || replyKind != .forward {

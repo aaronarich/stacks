@@ -261,6 +261,107 @@ nonisolated struct ResendClient: Sendable {
         return headers
     }
 
+    /// Fetches a signed download URL and file bytes for an email attachment (inbound or outbound).
+    func downloadAttachment(emailID: String, attachmentID: String, filename: String? = nil, inbound: Bool) async throws -> (data: Data, filename: String?) {
+        struct AttachmentDetail: Decodable, Sendable {
+            let id: String?
+            let filename: String?
+            let downloadUrl: String?
+            let url: String?
+            let content: String?
+        }
+
+        let primaryPaths: [[String]] = inbound
+            ? [["emails", "receiving", emailID, "attachments", attachmentID], ["emails", emailID, "attachments", attachmentID]]
+            : [["emails", emailID, "attachments", attachmentID], ["emails", "receiving", emailID, "attachments", attachmentID]]
+
+        var detail: AttachmentDetail?
+        var lastError: Error?
+        for path in primaryPaths where !emailID.isEmpty && !attachmentID.isEmpty {
+            do {
+                let fetched: AttachmentDetail = try await send("GET", path)
+                if fetched.downloadUrl != nil || fetched.url != nil || fetched.content != nil {
+                    detail = fetched
+                    break
+                }
+            } catch {
+                lastError = error
+            }
+        }
+
+        // Fall back to listing the email's attachments if direct lookup didn't yield a download URL.
+        if detail == nil, !emailID.isEmpty {
+            let listPaths: [[String]] = inbound
+                ? [["emails", "receiving", emailID, "attachments"], ["emails", emailID, "attachments"]]
+                : [["emails", emailID, "attachments"], ["emails", "receiving", emailID, "attachments"]]
+            for path in listPaths {
+                if let page: ResendPage<AttachmentDetail> = try? await send("GET", path) {
+                    if let match = page.data.first(where: { $0.id == attachmentID })
+                        ?? filename.flatMap({ name in page.data.first { $0.filename == name } })
+                        ?? (page.data.count == 1 ? page.data.first : nil) {
+                        detail = match
+                        break
+                    }
+                }
+            }
+        }
+
+        guard let detail else {
+            throw lastError ?? ResendError.invalidResponse
+        }
+
+        // If Resend returned inline base64 content directly, decode without a second network hop.
+        if let base64 = detail.content, let decoded = Data(base64Encoded: base64, options: .ignoreUnknownCharacters) {
+            return (decoded, detail.filename ?? filename)
+        }
+
+        guard let rawURL = detail.downloadUrl ?? detail.url else {
+            throw ResendError.invalidResponse
+        }
+        guard let downloadURL = Self.parseDownloadURL(rawURL) else {
+            let preview = rawURL.trimmingCharacters(in: .whitespacesAndNewlines).prefix(24)
+            throw ResendError.http(status: 0, message: "Unusable attachment download URL (\(preview)…)")
+        }
+
+        do {
+            let (data, response) = try await session.data(for: URLRequest(url: downloadURL))
+            guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
+                let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+                throw ResendError.http(status: status, message: "Attachment download returned status \(status).")
+            }
+            return (data, detail.filename ?? filename)
+        } catch let error as URLError where error.code == .badURL {
+            let scheme = downloadURL.scheme ?? "none"
+            let host = downloadURL.host() ?? "none"
+            throw ResendError.http(status: 0, message: "Invalid attachment URL (scheme: \(scheme), host: \(host))")
+        }
+    }
+
+    /// Normalizes a presigned attachment download URL from Resend without corrupting its signature.
+    private static func parseDownloadURL(_ raw: String) -> URL? {
+        var text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if text.hasPrefix("\""), text.hasSuffix("\""), text.count >= 2 {
+            text = String(text.dropFirst().dropLast()).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        guard !text.isEmpty else { return nil }
+        if text.hasPrefix("//") {
+            text = "https:" + text
+        } else if text.hasPrefix("/") {
+            return URL(string: text, relativeTo: Self.baseURL)?.absoluteURL
+        } else if !text.contains("://") {
+            text = "https://" + text
+        }
+        let parsed = URL(string: text, encodingInvalidCharacters: false)
+            ?? URL(string: text, encodingInvalidCharacters: true)
+        guard let parsed,
+              let scheme = parsed.scheme?.lowercased(),
+              scheme == "https" || scheme == "http",
+              let host = parsed.host(), !host.isEmpty else {
+            return nil
+        }
+        return parsed
+    }
+
     private struct ReceivedEmail: Decodable, Sendable {
         let headers: [String: HeaderValue]?
     }
