@@ -185,6 +185,11 @@ final class AppModel {
                 }
                 let inboxNotes = AnnotationStore.load(inboxID: inbox.id)
                 annotationsByInbox[inbox.id] = inboxNotes
+                for note in inboxNotes.notes {
+                    if threadInboxID[note.threadID] == nil {
+                        threadInboxID[note.threadID] = note.inboxID ?? inbox.id
+                    }
+                }
                 combinedAnnotations.notes += inboxNotes.notes
                 combinedAnnotations.merges += inboxNotes.merges
             }
@@ -312,9 +317,19 @@ final class AppModel {
     /// A concrete inbox ID suitable for starting a brand-new message (defaults to the first inbox in unified mode).
     var composeDefaultInboxID: String? { isUnified ? inboxes.first?.id : selectedInboxID }
 
-    /// The Resend inbox that owns a given thread (resolves per-thread in unified mode).
+    /// The Resend inbox that owns a given thread (resolves per-thread in unified mode, including
+    /// archived emails referenced by notes).
     func inboxID(for threadID: String) -> String? {
-        if isUnified { return threadInboxID[threadID] }
+        if isUnified {
+            if let mapped = threadInboxID[threadID] { return mapped }
+            if let noteInbox = annotations.notes.first(where: { $0.threadID == threadID })?.inboxID {
+                return noteInbox
+            }
+            for (ownerID, perInbox) in annotationsByInbox {
+                if perInbox.notes.contains(where: { $0.threadID == threadID }) { return ownerID }
+            }
+            return nil
+        }
         return selectedInboxID
     }
 
@@ -577,12 +592,63 @@ final class AppModel {
             if !problems.isEmpty { errorMessage = "Couldn't attach: " + problems.joined(separator: " ") }
             guard !text.isEmpty || !attachments.isEmpty else { return nil }
 
+            let thread = self.thread(threadID)
+            let owner = self.inboxID(for: threadID)
             let note = ThreadNote(
-                id: UUID().uuidString, threadID: threadID, text: text, attachments: attachments, createdAt: .now, modifiedAt: .now
+                id: UUID().uuidString,
+                threadID: threadID,
+                text: text,
+                attachments: attachments,
+                createdAt: .now,
+                modifiedAt: .now,
+                sender: thread.map(self.senderName(of:)),
+                subject: thread?.subject,
+                inboxID: owner
             )
             annotations.notes.append(note)
             saveAnnotations(for: threadID)
             return noteStep(note, title: "Add Note")
+        }
+    }
+
+    /// Ensures emails referenced by notes (including archived ones) are loaded and associated,
+    /// backfills cached metadata for older notes, and drops notes whose email was moved to Trash.
+    func ensureNoteThreadsLoaded(forceRefresh: Bool = false) async {
+        let notes = annotations.notes
+        guard !notes.isEmpty else { return }
+
+        let needsArchive = forceRefresh || notes.contains { thread($0.threadID) == nil }
+        if needsArchive, forceRefresh || folderThreads[.archive] == nil {
+            await loadFolder(.archive)
+        }
+        let stillMissing = notes.contains { thread($0.threadID) == nil }
+        if stillMissing, forceRefresh || folderThreads[.trash] == nil {
+            await loadFolder(.trash)
+        }
+
+        let trashedIDs = Set((folderThreads[.trash] ?? []).map(\.id))
+        var touchedThreads = Set<String>()
+        for note in annotations.notes where trashedIDs.contains(note.threadID) {
+            removeNote(note)
+        }
+
+        // Backfill sender/subject/inboxID on any note whose thread is now known so it never
+        // appears orphaned even before Archive finishes loading on a future launch.
+        for index in annotations.notes.indices {
+            let note = annotations.notes[index]
+            guard let found = thread(note.threadID) else { continue }
+            let resolvedSender = senderName(of: found)
+            let resolvedSubject = found.subject
+            let resolvedInbox = inboxID(for: note.threadID)
+            if note.sender != resolvedSender || note.subject != resolvedSubject || note.inboxID != resolvedInbox {
+                annotations.notes[index].sender = resolvedSender
+                annotations.notes[index].subject = resolvedSubject
+                annotations.notes[index].inboxID = resolvedInbox
+                touchedThreads.insert(note.threadID)
+            }
+        }
+        for id in touchedThreads {
+            saveAnnotations(for: id)
         }
     }
 
@@ -603,8 +669,15 @@ final class AppModel {
     /// that mark travels to your other devices, which would delete the note again.
     private func restoreNote(_ note: ThreadNote, title: String) -> UndoStep {
         let restored = ThreadNote(
-            id: UUID().uuidString, threadID: note.threadID, text: note.text, attachments: note.attachments,
-            createdAt: note.createdAt, modifiedAt: .now
+            id: UUID().uuidString,
+            threadID: note.threadID,
+            text: note.text,
+            attachments: note.attachments,
+            createdAt: note.createdAt,
+            modifiedAt: .now,
+            sender: note.sender,
+            subject: note.subject,
+            inboxID: note.inboxID
         )
         annotations.notes.append(restored)
         annotations.notes.sort { ($0.createdAt, $0.id) < ($1.createdAt, $1.id) }
@@ -1721,6 +1794,7 @@ final class AppModel {
         let thread: ThreadSummary
         let wasOnBoard: Bool
         let wasOffBoard: Bool
+        let removedNotes: [ThreadNote]
     }
 
     /// Takes threads off the board into a folder, and returns the step that brings them back.
@@ -1740,7 +1814,15 @@ final class AppModel {
         // leaves at once and shows up in the folder it's going to, if that one is loaded.
         let boardIndex = threads.firstIndex { $0.id == threadID }
         let before = (folderThreads, offBoard[threadID])
-        let removal = Removal(thread: moving, wasOnBoard: boardIndex != nil, wasOffBoard: offBoard[threadID] != nil)
+        let removedNotes: [ThreadNote] = folder == .trash
+            ? annotations.notes.filter { $0.threadID == threadID }
+            : []
+        let removal = Removal(
+            thread: moving,
+            wasOnBoard: boardIndex != nil,
+            wasOffBoard: offBoard[threadID] != nil,
+            removedNotes: removedNotes
+        )
         if let boardIndex { threads.remove(at: boardIndex) }
         for key in Array(folderThreads.keys) { folderThreads[key]?.removeAll { $0.id == threadID } }
         offBoard[threadID] = nil
@@ -1750,6 +1832,15 @@ final class AppModel {
             let at = folderThreads[folder]!.firstIndex { $0.receivedAt < moving.receivedAt } ?? folderThreads[folder]!.endIndex
             folderThreads[folder]!.insert(moving, at: at)
         }
+        // Keep archived emails with notes reachable from the Notes tab immediately (even if the
+        // Archive folder hasn't been browsed yet this session).
+        if folder == .archive, !notes(for: threadID).isEmpty {
+            offBoard[threadID] = moving
+        }
+        // Deleting (trashing) an email removes its notes; Undo brings them back with the thread.
+        if !removedNotes.isEmpty {
+            for note in removedNotes { removeNote(note) }
+        }
         do {
             try await client.updateThread(inboxID: inboxID, threadID: threadID, folder: folder)
             if boardIndex != nil { saveBoard() }
@@ -1757,6 +1848,15 @@ final class AppModel {
         } catch {
             if let boardIndex { threads.insert(removed, at: min(boardIndex, threads.count)) }
             (folderThreads, offBoard[threadID]) = before
+            if !removedNotes.isEmpty {
+                for note in removedNotes {
+                    annotations.notes.append(note)
+                    annotations.deletedNotes[note.id] = nil
+                    moveNoteFiles(note.attachments, aside: false)
+                }
+                annotations.notes.sort { ($0.createdAt, $0.id) < ($1.createdAt, $1.id) }
+                saveAnnotations(for: threadID)
+            }
             errorMessage = error.localizedDescription
             return nil
         }
@@ -1786,6 +1886,15 @@ final class AppModel {
         if removal.wasOffBoard { offBoard[id] = restored }
         do {
             try await client.updateThread(inboxID: inboxID, threadID: id, folder: restored.folder)
+            if !removal.removedNotes.isEmpty {
+                for note in removal.removedNotes {
+                    annotations.notes.append(note)
+                    annotations.deletedNotes[note.id] = nil
+                    moveNoteFiles(note.attachments, aside: false)
+                }
+                annotations.notes.sort { ($0.createdAt, $0.id) < ($1.createdAt, $1.id) }
+                saveAnnotations(for: id)
+            }
             if toBoard { saveBoard() }
             return true
         } catch {

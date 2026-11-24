@@ -24,6 +24,11 @@ nonisolated struct ThreadNote: Codable, Hashable, Identifiable, Sendable {
     var attachments: [NoteAttachment]
     let createdAt: Date
     var modifiedAt: Date
+    /// Cached sender, subject, and owning inbox so a note stays tied to its email even after the
+    /// thread is archived off the board or viewed across restarts in All Inboxes mode.
+    var sender: String? = nil
+    var subject: String? = nil
+    var inboxID: String? = nil
 }
 
 /// Everything you've added on top of one inbox's mail: merges and notes. Saved on this device

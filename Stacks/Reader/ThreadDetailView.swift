@@ -86,6 +86,7 @@ struct ThreadDetailView: View {
             }
             #else
             VStack(alignment: .leading, spacing: 0) { everything }
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
             #endif
         }
         .background(Color.readerSurface)
