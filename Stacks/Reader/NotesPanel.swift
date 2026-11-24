@@ -41,8 +41,13 @@ struct NotesPanel: View {
                         .font(.caption)
                 }
             }
+            #if os(macOS)
+            .padding(.horizontal, 20)
+            .padding(.vertical, 12)
+            #else
             .padding(.horizontal, 16)
             .padding(.vertical, 10)
+            #endif
             .background(Color.yellow.opacity(0.08))
             .quickLookPreview($preview)
             .fileImporter(isPresented: $pickingFiles, allowedContentTypes: [.item], allowsMultipleSelection: true) { result in

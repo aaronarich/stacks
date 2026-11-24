@@ -86,7 +86,7 @@ struct ThreadDetailView: View {
             }
             #else
             VStack(alignment: .leading, spacing: 0) { everything }
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+                .frame(minWidth: 0, maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             #endif
         }
         .background(Color.readerSurface)
@@ -278,204 +278,27 @@ struct ThreadDetailView: View {
             }
 
             if let thread {
-                HStack(spacing: Self.buttonSpacing) {
-                    if let info = laneInfo {
-                        Menu {
-                            ThreadMenu(thread: thread)
-                        } label: {
-                            HStack(spacing: 6) {
-                                GlowDot(color: info.color, size: 7)
-                                Text(info.title)
-                                    #if os(iOS)
-                                    .font(.system(.subheadline, design: .rounded, weight: .semibold))
-                                    #else
-                                    .font(.system(size: 12, weight: .semibold, design: .rounded))
-                                    #endif
-                                    .fixedSize()
-                                Image(systemName: "chevron.down")
-                                    #if os(iOS)
-                                    .font(.system(size: 10, weight: .bold))
-                                    #else
-                                    .font(.system(size: 8.5, weight: .bold))
-                                    #endif
-                                    .foregroundStyle(.secondary)
-                            }
-                            .foregroundStyle(.primary)
-                            #if os(iOS)
-                            .padding(.horizontal, 12)
-                            .frame(height: 32)
-                            #else
-                            .padding(.horizontal, 10)
-                            .frame(height: 26)
-                            #endif
-                            .background(info.color.opacity(colorScheme == .dark ? 0.17 : 0.14), in: Capsule())
-                            .overlay {
-                                Capsule().strokeBorder(info.color.opacity(colorScheme == .dark ? 0.36 : 0.3), lineWidth: 0.75)
-                            }
-                        }
-                        #if os(macOS)
-                        .menuStyle(.borderlessButton)
-                        .menuIndicator(.hidden)
-                        #endif
-                        .fixedSize()
+                // Keep metadata badges and action buttons on one row when there is room; when a
+                // thread has extra badges (merged, archived, inbox badge, unsubscribe) or the
+                // drawer is narrower, drop actions cleanly onto a second row so nothing clips or
+                // pushes the reader content off-center.
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: Self.buttonSpacing) {
+                        metadataChips(for: thread)
+                        Spacer(minLength: 10)
+                        actionButtons(for: thread)
                     }
 
-                    if let badge = model.inboxBadge(for: resolvedInboxID) {
-                        InboxBadge(
-                            label: badge.label,
-                            colorHex: badge.colorHex,
-                            fullAddress: model.inbox(for: threadID)?.emailAddress
-                        )
-                    }
-
-                    if emails.count > 1 {
-                        Text("\(emails.count) messages")
-                            .font(.system(size: 11.5, weight: .medium, design: .rounded))
-                            .foregroundStyle(.secondary)
-                            .monospacedDigit()
-                            .fixedSize()
-                    }
-
-                    let merged = model.mergeCount(for: threadID)
-                    if merged > 1 {
-                        Menu {
-                            Button("Unmerge", systemImage: "arrow.triangle.branch") { model.unmerge(threadID: threadID) }
-                        } label: {
-                            Label("\(merged) merged", systemImage: "arrow.triangle.merge")
-                                .font(.system(.caption, design: .rounded, weight: .semibold))
-                                // Keeps its count where the row's other buttons shrink to icons.
-                                .labelStyle(.titleAndIcon)
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack(spacing: Self.buttonSpacing) {
+                            metadataChips(for: thread)
+                            Spacer(minLength: 0)
                         }
-                        .fixedSize()
-                        .help("\(merged) threads shown as one conversation")
-                    }
-
-                    if thread.folder != .inbox {
-                        let folderColor: Color = switch thread.folder {
-                        case .archive: .indigo
-                        case .spam: .orange
-                        case .sent: .blue
-                        default: .red
-                        }
-                        Label(thread.folder == .archive ? "Archived" : thread.folder.title, systemImage: thread.folder.systemImage)
-                            .font(.system(.caption, design: .rounded, weight: .semibold))
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 3)
-                            .background(folderColor.opacity(0.22), in: Capsule())
-                            .fixedSize()
-                        if thread.folder == .spam, model.decisions[threadID]?.isSpam == true {
-                            Text("Moved here by the sorter")
-                                .font(.caption)
-                                .lineLimit(1)
-                                .foregroundStyle(.secondary)
-                                .help(model.decisions[threadID]?.reason ?? "")
+                        HStack(spacing: Self.buttonSpacing) {
+                            actionButtons(for: thread)
+                            Spacer(minLength: 0)
                         }
                     }
-
-                    Spacer()
-
-                    #if os(macOS)
-                    if replyTargetEmail != nil, resolvedInboxID != nil {
-                        ReaderPillButton("Reply", systemImage: "arrowshape.turn.up.left", emphasized: inlineReplyKind != nil) {
-                            startReply(.reply)
-                        }
-                        .help("Reply (R). Right-click for Reply All or Forward.")
-                        .contextMenu {
-                            Button("Reply", systemImage: "arrowshape.turn.up.left") { startReply(.reply) }
-                            Button("Reply All", systemImage: "arrowshape.turn.up.left.2") { startReply(.replyAll) }
-                            Button("Forward", systemImage: "arrowshape.turn.up.right") { startReply(.forward) }
-                        }
-
-                        ReaderPillButton("Forward", systemImage: "arrowshape.turn.up.right") {
-                            startReply(.forward)
-                        }
-                        .help("Forward (F)")
-                    }
-
-                    if !actionsInIsland {
-                        ReaderPillButton("Note", systemImage: "note.text.badge.plus") { addingNote = true }
-                            .help("Add a private note, with files if you like")
-
-                        if resolvedInboxID != nil {
-                            ReaderPillButton("Remind", systemImage: "bell.badge") { addingReminder = true }
-                                .help("Set a reminder or calendar event for this email")
-                        }
-                    }
-
-                    unsubscribeButton
-
-                    if thread.folder != .inbox && thread.folder != .sent {
-                        ReaderPillButton(
-                            thread.folder == .spam ? "Not Spam" : "Move to Inbox",
-                            systemImage: "tray.and.arrow.down",
-                            emphasized: true
-                        ) {
-                            Task { await model.unarchive(thread) }
-                        }
-                        .help(thread.folder == .spam
-                              ? "Put this back on the board and never treat this sender as spam"
-                              : "Put this back on the board")
-                    } else if !actionsInIsland {
-                        ReaderIconButton("Mark as Spam", systemImage: "xmark.bin") {
-                            leave { await model.markSpam(threadID: threadID) }
-                        }
-                        .help("Mark as Spam (!)")
-
-                        ReaderPillButton("Archive", systemImage: "archivebox", emphasized: true, action: archiveThis)
-                            .help("Archive (E). Right-click to delete instead.")
-                            .contextMenu {
-                                Button("Move to Trash", systemImage: "trash", role: .destructive) {
-                                    leave { await model.trash(threadID: threadID) }
-                                }
-                            }
-                    }
-                    #else
-                    if !actionsInIsland, replyTargetEmail != nil, resolvedInboxID != nil {
-                        Menu {
-                            Button("Reply", systemImage: "arrowshape.turn.up.left") { startReply(.reply) }
-                            Button("Reply All", systemImage: "arrowshape.turn.up.left.2") { startReply(.replyAll) }
-                            Button("Forward", systemImage: "arrowshape.turn.up.right") { startReply(.forward) }
-                        } label: {
-                            Label("Reply", systemImage: "arrowshape.turn.up.left")
-                        } primaryAction: {
-                            startReply(.reply)
-                        }
-                    }
-
-                    if !actionsInIsland {
-                        Button("Add Note", systemImage: "note.text.badge.plus") { addingNote = true }
-                            .help("Add a private note, with files if you like")
-
-                        if resolvedInboxID != nil {
-                            Button("Add Reminder", systemImage: "bell.badge") { addingReminder = true }
-                                .help("Set a reminder or calendar event for this email")
-                        }
-                    }
-
-                    unsubscribeButton
-
-                    if thread.folder != .inbox && thread.folder != .sent {
-                        Button(thread.folder == .spam ? "Not Spam" : "Move to Inbox", systemImage: "tray.and.arrow.down") {
-                            Task { await model.unarchive(thread) }
-                        }
-                    } else if !actionsInIsland {
-                        Button("Mark as Spam", systemImage: "xmark.bin") {
-                            leave { await model.markSpam(threadID: threadID) }
-                        }
-                        .labelStyle(.iconOnly)
-
-                        // Tap archives; touch and hold offers Delete.
-                        Menu {
-                            Button("Move to Trash", systemImage: "trash", role: .destructive) {
-                                leave { await model.trash(threadID: threadID) }
-                            }
-                        } label: {
-                            Label("Archive", systemImage: "archivebox")
-                        } primaryAction: {
-                            archiveThis()
-                        }
-                    }
-                    #endif
                 }
                 #if os(iOS)
                 // A phone has no room for five labelled buttons in a row; the icons are standard ones.
@@ -484,6 +307,7 @@ struct ThreadDetailView: View {
                 #endif
             }
         }
+        .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
         .padding(.horizontal, Self.headerHorizontalPadding)
         .padding(.vertical, Self.headerPadding)
         .background(alignment: .top) {
@@ -497,6 +321,208 @@ struct ThreadDetailView: View {
             .allowsHitTesting(false)
         }
         .clipped()
+    }
+
+    @ViewBuilder
+    private func metadataChips(for thread: ThreadSummary) -> some View {
+        if let info = laneInfo {
+            Menu {
+                ThreadMenu(thread: thread)
+            } label: {
+                HStack(spacing: 6) {
+                    GlowDot(color: info.color, size: 7)
+                    Text(info.title)
+                        #if os(iOS)
+                        .font(.system(.subheadline, design: .rounded, weight: .semibold))
+                        #else
+                        .font(.system(size: 12, weight: .semibold, design: .rounded))
+                        #endif
+                        .fixedSize()
+                    Image(systemName: "chevron.down")
+                        #if os(iOS)
+                        .font(.system(size: 10, weight: .bold))
+                        #else
+                        .font(.system(size: 8.5, weight: .bold))
+                        #endif
+                        .foregroundStyle(.secondary)
+                }
+                .foregroundStyle(.primary)
+                #if os(iOS)
+                .padding(.horizontal, 12)
+                .frame(height: 32)
+                #else
+                .padding(.horizontal, 10)
+                .frame(height: 26)
+                #endif
+                .background(info.color.opacity(colorScheme == .dark ? 0.17 : 0.14), in: Capsule())
+                .overlay {
+                    Capsule().strokeBorder(info.color.opacity(colorScheme == .dark ? 0.36 : 0.3), lineWidth: 0.75)
+                }
+            }
+            #if os(macOS)
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            #endif
+            .fixedSize()
+        }
+
+        if let badge = model.inboxBadge(for: resolvedInboxID) {
+            InboxBadge(
+                label: badge.label,
+                colorHex: badge.colorHex,
+                fullAddress: model.inbox(for: threadID)?.emailAddress
+            )
+        }
+
+        if emails.count > 1 {
+            Text("\(emails.count) messages")
+                .font(.system(size: 11.5, weight: .medium, design: .rounded))
+                .foregroundStyle(.secondary)
+                .monospacedDigit()
+                .fixedSize()
+        }
+
+        let merged = model.mergeCount(for: threadID)
+        if merged > 1 {
+            Menu {
+                Button("Unmerge", systemImage: "arrow.triangle.branch") { model.unmerge(threadID: threadID) }
+            } label: {
+                Label("\(merged) merged", systemImage: "arrow.triangle.merge")
+                    .font(.system(.caption, design: .rounded, weight: .semibold))
+                    // Keeps its count where the row's other buttons shrink to icons.
+                    .labelStyle(.titleAndIcon)
+            }
+            .fixedSize()
+            .help("\(merged) threads shown as one conversation")
+        }
+
+        if thread.folder != .inbox {
+            let folderColor: Color = switch thread.folder {
+            case .archive: .indigo
+            case .spam: .orange
+            case .sent: .blue
+            default: .red
+            }
+            Label(thread.folder == .archive ? "Archived" : thread.folder.title, systemImage: thread.folder.systemImage)
+                .font(.system(.caption, design: .rounded, weight: .semibold))
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3)
+                .background(folderColor.opacity(0.22), in: Capsule())
+                .fixedSize()
+            if thread.folder == .spam, model.decisions[threadID]?.isSpam == true {
+                Text("Moved here by the sorter")
+                    .font(.caption)
+                    .lineLimit(1)
+                    .foregroundStyle(.secondary)
+                    .help(model.decisions[threadID]?.reason ?? "")
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func actionButtons(for thread: ThreadSummary) -> some View {
+        #if os(macOS)
+        if replyTargetEmail != nil, resolvedInboxID != nil {
+            ReaderPillButton("Reply", systemImage: "arrowshape.turn.up.left", emphasized: inlineReplyKind != nil) {
+                startReply(.reply)
+            }
+            .help("Reply (R). Right-click for Reply All or Forward.")
+            .contextMenu {
+                Button("Reply", systemImage: "arrowshape.turn.up.left") { startReply(.reply) }
+                Button("Reply All", systemImage: "arrowshape.turn.up.left.2") { startReply(.replyAll) }
+                Button("Forward", systemImage: "arrowshape.turn.up.right") { startReply(.forward) }
+            }
+
+            ReaderPillButton("Forward", systemImage: "arrowshape.turn.up.right") {
+                startReply(.forward)
+            }
+            .help("Forward (F)")
+        }
+
+        if !actionsInIsland {
+            ReaderPillButton("Note", systemImage: "note.text.badge.plus") { addingNote = true }
+                .help("Add a private note, with files if you like")
+
+            if resolvedInboxID != nil {
+                ReaderPillButton("Remind", systemImage: "bell.badge") { addingReminder = true }
+                    .help("Set a reminder or calendar event for this email")
+            }
+        }
+
+        unsubscribeButton
+
+        if thread.folder != .inbox && thread.folder != .sent {
+            ReaderPillButton(
+                thread.folder == .spam ? "Not Spam" : "Move to Inbox",
+                systemImage: "tray.and.arrow.down",
+                emphasized: true
+            ) {
+                Task { await model.unarchive(thread) }
+            }
+            .help(thread.folder == .spam
+                  ? "Put this back on the board and never treat this sender as spam"
+                  : "Put this back on the board")
+        } else if !actionsInIsland {
+            ReaderIconButton("Mark as Spam", systemImage: "xmark.bin") {
+                leave { await model.markSpam(threadID: threadID) }
+            }
+            .help("Mark as Spam (!)")
+
+            ReaderPillButton("Archive", systemImage: "archivebox", emphasized: true, action: archiveThis)
+                .help("Archive (E). Right-click to delete instead.")
+                .contextMenu {
+                    Button("Move to Trash", systemImage: "trash", role: .destructive) {
+                        leave { await model.trash(threadID: threadID) }
+                    }
+                }
+        }
+        #else
+        if !actionsInIsland, replyTargetEmail != nil, resolvedInboxID != nil {
+            Menu {
+                Button("Reply", systemImage: "arrowshape.turn.up.left") { startReply(.reply) }
+                Button("Reply All", systemImage: "arrowshape.turn.up.left.2") { startReply(.replyAll) }
+                Button("Forward", systemImage: "arrowshape.turn.up.right") { startReply(.forward) }
+            } label: {
+                Label("Reply", systemImage: "arrowshape.turn.up.left")
+            } primaryAction: {
+                startReply(.reply)
+            }
+        }
+
+        if !actionsInIsland {
+            Button("Add Note", systemImage: "note.text.badge.plus") { addingNote = true }
+                .help("Add a private note, with files if you like")
+
+            if resolvedInboxID != nil {
+                Button("Add Reminder", systemImage: "bell.badge") { addingReminder = true }
+                    .help("Set a reminder or calendar event for this email")
+            }
+        }
+
+        unsubscribeButton
+
+        if thread.folder != .inbox && thread.folder != .sent {
+            Button(thread.folder == .spam ? "Not Spam" : "Move to Inbox", systemImage: "tray.and.arrow.down") {
+                Task { await model.unarchive(thread) }
+            }
+        } else if !actionsInIsland {
+            Button("Mark as Spam", systemImage: "xmark.bin") {
+                leave { await model.markSpam(threadID: threadID) }
+            }
+            .labelStyle(.iconOnly)
+
+            // Tap archives; touch and hold offers Delete.
+            Menu {
+                Button("Move to Trash", systemImage: "trash", role: .destructive) {
+                    leave { await model.trash(threadID: threadID) }
+                }
+            } label: {
+                Label("Archive", systemImage: "archivebox")
+            } primaryAction: {
+                archiveThis()
+            }
+        }
+        #endif
     }
 
     #if os(iOS)
