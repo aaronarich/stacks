@@ -32,12 +32,12 @@ struct TodoBoard: View {
         Group {
             #if os(iOS)
             if sizeClass == .compact {
-                compactTodoPager(itemsByStage: itemsByStage)
+                compactTodoPager(itemsByStage: itemsByStage, inboxID: inboxID)
             } else {
-                wideColumns(itemsByStage: itemsByStage)
+                wideColumns(itemsByStage: itemsByStage, inboxID: inboxID)
             }
             #else
-            wideColumns(itemsByStage: itemsByStage)
+            wideColumns(itemsByStage: itemsByStage, inboxID: inboxID)
             #endif
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
@@ -58,19 +58,21 @@ struct TodoBoard: View {
         }
     }
 
-    private func wideColumns(itemsByStage: [ActionStage: [ActionItem]]) -> some View {
+    private func wideColumns(itemsByStage: [ActionStage: [ActionItem]], inboxID: String?) -> some View {
         ScrollView(.horizontal) {
             HStack(alignment: .top, spacing: 14) {
                 ForEach(ActionStage.allCases, id: \.self) { stage in
-                    column(stage, items: itemsByStage[stage] ?? [])
+                    column(stage, items: itemsByStage[stage] ?? [], inboxID: inboxID)
                 }
             }
-            .padding(16)
+            .padding(.horizontal, 16)
+            .padding(.top, 10)
+            .padding(.bottom, 16)
         }
     }
 
     #if os(iOS)
-    private func compactTodoPager(itemsByStage: [ActionStage: [ActionItem]]) -> some View {
+    private func compactTodoPager(itemsByStage: [ActionStage: [ActionItem]], inboxID: String?) -> some View {
         VStack(spacing: 0) {
             ScrollViewReader { proxy in
                 ScrollView(.horizontal, showsIndicators: false) {
@@ -92,17 +94,24 @@ struct TodoBoard: View {
                                 }
                                 .font(.system(.subheadline, design: .rounded, weight: isSelected ? .bold : .medium))
                                 .monospacedDigit()
-                                .padding(.horizontal, 12)
-                                .padding(.vertical, 6)
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 8)
                                 .background(isSelected ? AnyShapeStyle(stage.color.opacity(0.24)) : AnyShapeStyle(.fill.tertiary), in: Capsule())
                                 .overlay { Capsule().strokeBorder(stage.color.opacity(isSelected ? 0.6 : 0), lineWidth: 1) }
                             }
                             .buttonStyle(.plain)
+                            .contextMenu {
+                                if stage == .completed && count > 0 {
+                                    Button("Clear Completed", systemImage: "trash", role: .destructive) {
+                                        actions.clearAllCompleted(inboxID: inboxID)
+                                    }
+                                }
+                            }
                             .id(stage)
                         }
                     }
                     .padding(.horizontal, 16)
-                    .padding(.vertical, 8)
+                    .padding(.vertical, 10)
                 }
                 .onChange(of: currentStage) { _, stage in
                     withAnimation(reduceMotion ? nil : .snappy(duration: 0.25)) {
@@ -114,26 +123,55 @@ struct TodoBoard: View {
             TabView(selection: $currentStage) {
                 ForEach(ActionStage.allCases, id: \.self) { stage in
                     let stageItems = itemsByStage[stage] ?? []
-                    List(stageItems) { item in
-                        card(item, stage: stage)
-                            .onTapGesture { selectedThreadID = item.id }
-                            .swipeActions(edge: .trailing, allowsFullSwipe: true) {
-                                if stage == .suggested {
-                                    Button("Dismiss", systemImage: "xmark", role: .destructive) {
-                                        if selectedThreadID == item.id { selectedThreadID = nil }
-                                        actions.dismiss(threadID: item.id)
-                                    }
-                                } else if item.record.reminderID != nil {
-                                    let done = stage == .completed
-                                    Button(done ? "Undo" : "Done", systemImage: done ? "arrow.uturn.backward" : "checkmark") {
-                                        actions.setCompleted(!done, threadID: item.id)
-                                    }
-                                    .tint(done ? .orange : .green)
+                    List {
+                        if stage == .completed && !stageItems.isEmpty {
+                            HStack {
+                                Text("Completed items clear automatically after 30 days.")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                Spacer(minLength: 8)
+                                Button("Clear All", role: .destructive) {
+                                    actions.clearAllCompleted(inboxID: inboxID)
                                 }
+                                .font(.system(.subheadline, design: .rounded, weight: .semibold))
+                                .buttonStyle(.borderless)
                             }
                             .listRowSeparator(.hidden)
                             .listRowBackground(Color.clear)
-                            .listRowInsets(EdgeInsets(top: 4, leading: 12, bottom: 4, trailing: 12))
+                            .listRowInsets(EdgeInsets(top: 4, leading: 16, bottom: 4, trailing: 16))
+                        }
+
+                        ForEach(stageItems) { item in
+                            card(item, stage: stage)
+                                .onTapGesture { selectedThreadID = item.id }
+                                .swipeActions(edge: .trailing, allowsFullSwipe: true) {
+                                    if stage == .suggested || stage == .event {
+                                        Button("Dismiss", systemImage: "xmark", role: .destructive) {
+                                            if selectedThreadID == item.id { selectedThreadID = nil }
+                                            actions.dismiss(threadID: item.id)
+                                        }
+                                    } else if stage == .completed {
+                                        Button("Clear", systemImage: "trash", role: .destructive) {
+                                            if selectedThreadID == item.id { selectedThreadID = nil }
+                                            actions.clearCompleted(threadID: item.id)
+                                        }
+                                        if item.record.reminderID != nil {
+                                            Button("Undo", systemImage: "arrow.uturn.backward") {
+                                                actions.setCompleted(false, threadID: item.id)
+                                            }
+                                            .tint(.orange)
+                                        }
+                                    } else if item.record.reminderID != nil {
+                                        Button("Done", systemImage: "checkmark") {
+                                            actions.setCompleted(true, threadID: item.id)
+                                        }
+                                        .tint(.green)
+                                    }
+                                }
+                                .listRowSeparator(.hidden)
+                                .listRowBackground(Color.clear)
+                                .listRowInsets(EdgeInsets(top: 5, leading: 14, bottom: 5, trailing: 14))
+                        }
                     }
                     .listStyle(.plain)
                     .scrollContentBackground(.hidden)
@@ -159,7 +197,7 @@ struct TodoBoard: View {
     }
     #endif
 
-    private func column(_ stage: ActionStage, items: [ActionItem]) -> some View {
+    private func column(_ stage: ActionStage, items: [ActionItem], inboxID: String?) -> some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 8) {
                 Circle().fill(stage.color).frame(width: 10, height: 10)
@@ -174,6 +212,14 @@ struct TodoBoard: View {
             }
             .padding(.horizontal, 14)
             .padding(.vertical, 12)
+            .contentShape(Rectangle())
+            .contextMenu {
+                if stage == .completed && !items.isEmpty {
+                    Button("Clear Completed", systemImage: "trash", role: .destructive) {
+                        actions.clearAllCompleted(inboxID: inboxID)
+                    }
+                }
+            }
 
             ScrollView {
                 LazyVStack(spacing: 8) {
@@ -184,15 +230,37 @@ struct TodoBoard: View {
                                 Button("Open Email", systemImage: "envelope.open") {
                                     selectedThreadID = item.id
                                 }
-                                if stage == .suggested {
+                                switch stage {
+                                case .suggested:
                                     if let owner = model.inboxID(for: item.id) ?? item.record.inboxID {
                                         Button(item.suggestion.kind.goesToCalendar ? "Add to Calendar" : "Remind Me", systemImage: item.suggestion.kind.symbol) {
                                             Task { await actions.add(threadID: item.id, inboxID: owner, app: model) }
                                         }
                                     }
-                                    Button("Dismiss Suggestion", systemImage: "xmark", role: .destructive) {
+                                    Button(item.suggestion.kind.goesToCalendar ? "Dismiss Event" : "Dismiss Suggestion", systemImage: "xmark", role: .destructive) {
                                         if selectedThreadID == item.id { selectedThreadID = nil }
                                         actions.dismiss(threadID: item.id)
+                                    }
+                                case .todo:
+                                    if item.record.reminderID != nil {
+                                        Button("Mark as Done", systemImage: "checkmark.circle") {
+                                            actions.setCompleted(true, threadID: item.id)
+                                        }
+                                    }
+                                case .event:
+                                    Button("Dismiss Event", systemImage: "xmark", role: .destructive) {
+                                        if selectedThreadID == item.id { selectedThreadID = nil }
+                                        actions.dismiss(threadID: item.id)
+                                    }
+                                case .completed:
+                                    if item.record.reminderID != nil {
+                                        Button("Mark as Not Done", systemImage: "arrow.uturn.backward") {
+                                            actions.setCompleted(false, threadID: item.id)
+                                        }
+                                    }
+                                    Button("Clear", systemImage: "trash", role: .destructive) {
+                                        if selectedThreadID == item.id { selectedThreadID = nil }
+                                        actions.clearCompleted(threadID: item.id)
                                     }
                                 }
                             }
@@ -227,6 +295,13 @@ struct TodoBoard: View {
                     RoundedRectangle(cornerRadius: 14)
                         .strokeBorder(Color.white.opacity(colorScheme == .dark ? 0.06 : 0), lineWidth: 1)
                 }
+        }
+        .contextMenu {
+            if stage == .completed && !items.isEmpty {
+                Button("Clear Completed", systemImage: "trash", role: .destructive) {
+                    actions.clearAllCompleted(inboxID: inboxID)
+                }
+            }
         }
     }
 
@@ -294,6 +369,22 @@ struct TodoBoard: View {
                 }
             }
             Spacer(minLength: 0)
+
+            if stage == .event {
+                Button {
+                    if selectedThreadID == item.id { selectedThreadID = nil }
+                    actions.dismiss(threadID: item.id)
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 24, height: 24)
+                        .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .help("Dismiss event from To-Dos")
+                .accessibilityLabel("Dismiss event")
+            }
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 10)
@@ -334,7 +425,7 @@ private extension ActionStage {
         case .suggested: "Due dates and events Stacks finds in your mail wait here until you add them."
         case .todo: "Reminders you add from mail show up here until they're done."
         case .event: "Events you add to Calendar show up here until they've happened."
-        case .completed: "Done reminders and past events land here."
+        case .completed: "Done reminders and past events land here, then clear automatically after 30 days."
         }
     }
 }

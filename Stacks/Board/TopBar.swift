@@ -403,6 +403,49 @@ struct TopComposeButton: View {
     }
 }
 
+/// Quiet refresh trigger on the right side of the Mac top bar, matching `TopSearchButton` and
+/// giving immediate visual feedback when pressing ⌘R or clicking Refresh.
+struct TopRefreshButton: View {
+    let isRefreshing: Bool
+    let action: () -> Void
+    @Environment(\.colorScheme) private var colorScheme
+    @State private var hovering = false
+
+    var body: some View {
+        Button(action: action) {
+            Group {
+                if isRefreshing {
+                    ProgressView()
+                        .controlSize(.small)
+                } else {
+                    Image(systemName: "arrow.clockwise")
+                        .font(.system(size: 11.5, weight: .semibold))
+                }
+            }
+            .foregroundStyle(hovering ? .primary : .secondary)
+            .frame(width: 32, height: 32)
+            .background(
+                .primary.opacity(hovering ? (colorScheme == .dark ? 0.09 : 0.07) : (colorScheme == .dark ? 0.04 : 0.035)),
+                in: Circle()
+            )
+            .overlay {
+                Circle().strokeBorder(
+                    .primary.opacity(hovering ? 0.18 : 0.1),
+                    lineWidth: 0.75
+                )
+            }
+            .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .disabled(isRefreshing)
+        .fixedSize()
+        .onHover { hovering = $0 }
+        .animation(.smooth(duration: 0.2), value: hovering)
+        .help(isRefreshing ? "Refreshing…" : "Refresh Mail (⌘R)")
+        .accessibilityLabel("Refresh")
+    }
+}
+
 /// Whisper-quiet ⌘K trigger on the right side of the Mac top bar.
 struct TopSearchButton: View {
     let action: () -> Void
@@ -518,7 +561,7 @@ private struct TitlebarDoubleClickMonitor: NSViewRepresentable {
                 return view.convert(view.bounds, to: nil)
             }
             let toolbarMinY = visibleItemRects.map(\.minY).min()
-            let fallbackMinY = window.frame.height - 52
+            let fallbackMinY = window.frame.height - 60
             let titlebarMinY = min(window.contentLayoutRect.maxY, toolbarMinY ?? fallbackMinY)
 
             guard point.y >= titlebarMinY,

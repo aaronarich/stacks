@@ -20,6 +20,7 @@ extension View {
         reply: (() -> Void)? = nil,
         replyAll: (() -> Void)? = nil,
         forward: (() -> Void)? = nil,
+        refresh: (() -> Void)? = nil,
         selectAll: (() -> Void)? = nil,
         dismiss: (() -> Void)? = nil
     ) -> some View {
@@ -33,6 +34,7 @@ extension View {
             reply: reply,
             replyAll: replyAll,
             forward: forward,
+            refresh: refresh,
             selectAll: selectAll,
             dismiss: dismiss
         ))
@@ -49,6 +51,8 @@ private struct MailShortcuts: ViewModifier {
     let reply: (() -> Void)?
     let replyAll: (() -> Void)?
     let forward: (() -> Void)?
+    /// ⌘R anywhere in the window (works even when a WKWebView has focus).
+    let refresh: (() -> Void)?
     /// ⌘A on the board. `nil` where there are no cards to pick (a folder, the palette up).
     let selectAll: (() -> Void)?
     /// Escape: clears picked cards or closes the open email (works even when the email web view has focus).
@@ -61,6 +65,11 @@ private struct MailShortcuts: ViewModifier {
                 let bareModifiers = event.modifierFlags.intersection(.deviceIndependentFlagsMask).subtracting([.function, .numericPad, .capsLock])
                 if let dismiss, event.keyCode == 53, bareModifiers.isEmpty {
                     dismiss()
+                    return true
+                }
+                if let refresh, event.charactersIgnoringModifiers?.lowercased() == "r",
+                   bareModifiers == .command {
+                    refresh()
                     return true
                 }
                 // ⌘A picks cards. Text fields never get here (the monitor skips them), and an

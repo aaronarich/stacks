@@ -28,9 +28,6 @@ struct StacksApp: App {
             PaletteCommands()
             LaneCommands()
             CommandGroup(after: .toolbar) {
-                Button("Refresh") { Task { await model.refresh() } }
-                    .keyboardShortcut("r")
-                Divider()
                 Button("Bigger Email Text") { readerTextScale = TextScale.clamp(readerTextScale + TextScale.step) }
                     .keyboardShortcut("=")
                 Button("Smaller Email Text") { readerTextScale = TextScale.clamp(readerTextScale - TextScale.step) }
@@ -39,6 +36,14 @@ struct StacksApp: App {
                     .keyboardShortcut("0")
             }
             CommandMenu("Inbox") {
+                Button("Refresh") {
+                    Task {
+                        await model.refresh()
+                        await actions.syncReminders()
+                    }
+                }
+                .keyboardShortcut("r")
+                .disabled(model.isRefreshing)
                 Button("Sort Inbox") { Task { await model.sortInbox() } }
                     .keyboardShortcut("s", modifiers: [.command, .shift])
                     .disabled(model.sortProgress != nil)

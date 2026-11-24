@@ -266,11 +266,11 @@ struct ThreadDetailView: View {
             HStack(alignment: .top, spacing: 12) {
                 Text(thread?.subject ?? emails.last?.subject ?? "(no subject)")
                     #if os(iOS)
-                    .font(.system(.headline, weight: .semibold))
+                    .font(.system(.title3, weight: .bold))
                     #else
                     .font(.system(size: 18, weight: .semibold))
                     #endif
-                    .lineSpacing(2)
+                    .lineSpacing(3)
                     .textSelection(.enabled)
                 Spacer(minLength: 8)
                 ReaderCloseButton(action: onClose)
@@ -285,15 +285,28 @@ struct ThreadDetailView: View {
                             HStack(spacing: 6) {
                                 GlowDot(color: info.color, size: 7)
                                 Text(info.title)
+                                    #if os(iOS)
+                                    .font(.system(.subheadline, design: .rounded, weight: .semibold))
+                                    #else
                                     .font(.system(size: 12, weight: .semibold, design: .rounded))
+                                    #endif
                                     .fixedSize()
                                 Image(systemName: "chevron.down")
+                                    #if os(iOS)
+                                    .font(.system(size: 10, weight: .bold))
+                                    #else
                                     .font(.system(size: 8.5, weight: .bold))
+                                    #endif
                                     .foregroundStyle(.secondary)
                             }
                             .foregroundStyle(.primary)
+                            #if os(iOS)
+                            .padding(.horizontal, 12)
+                            .frame(height: 32)
+                            #else
                             .padding(.horizontal, 10)
                             .frame(height: 26)
+                            #endif
                             .background(info.color.opacity(colorScheme == .dark ? 0.17 : 0.14), in: Capsule())
                             .overlay {
                                 Capsule().strokeBorder(info.color.opacity(colorScheme == .dark ? 0.36 : 0.3), lineWidth: 0.75)
@@ -645,10 +658,15 @@ struct ReaderCloseButton: View {
     var body: some View {
         Button(action: action) {
             Image(systemName: "xmark")
+                #if os(iOS)
+                .font(.system(size: 13, weight: .bold))
+                .frame(width: 32, height: 32)
+                #else
                 .font(.system(size: 11, weight: .bold))
-                .foregroundStyle(hovering ? .primary : .secondary)
                 .frame(width: 26, height: 26)
-                .background(.primary.opacity(hovering ? 0.14 : 0.07), in: Circle())
+                #endif
+                .foregroundStyle(hovering ? .primary : .secondary)
+                .background(.primary.opacity(hovering ? 0.14 : 0.08), in: Circle())
                 .contentShape(Circle())
         }
         .buttonStyle(.plain)
@@ -797,9 +815,14 @@ struct MessageView: View {
                 HStack(alignment: .center, spacing: 10) {
                     // Sender monogram
                     Text(senderInitial)
+                        #if os(iOS)
+                        .font(.system(size: 14, weight: .bold, design: .rounded))
+                        .frame(width: 34, height: 34)
+                        #else
                         .font(.system(size: 12, weight: .bold, design: .rounded))
-                        .foregroundStyle(isLatest ? accentColor : .secondary)
                         .frame(width: 28, height: 28)
+                        #endif
+                        .foregroundStyle(isLatest ? accentColor : .secondary)
                         .background(
                             isLatest
                                 ? accentColor.opacity(colorScheme == .dark ? 0.18 : 0.14)
@@ -813,11 +836,11 @@ struct MessageView: View {
                             )
                         }
 
-                    VStack(alignment: .leading, spacing: 2) {
+                    VStack(alignment: .leading, spacing: 3) {
                         HStack(alignment: .firstTextBaseline, spacing: 6) {
                             #if os(iOS)
                             Text(email.sender.displayName)
-                                .font(.system(.subheadline, design: .rounded, weight: .semibold))
+                                .font(.system(.callout, design: .rounded, weight: .semibold))
                                 .lineLimit(1)
                             #else
                             Text(email.sender.displayName)
@@ -833,7 +856,7 @@ struct MessageView: View {
                             Spacer(minLength: 8)
                             #if os(iOS)
                             Text(email.receivedAt.mailboxStyle)
-                                .font(.system(.caption, design: .rounded))
+                                .font(.system(.footnote, design: .rounded))
                                 .monospacedDigit()
                                 .foregroundStyle(.secondary)
                                 .fixedSize()
@@ -962,6 +985,7 @@ struct MessageView: View {
             }
         }
         .onChange(of: email.id) {
+            webHeight = 160
             smartDarkOverride = nil
             isLoadingImages = false
             attachmentError = nil
@@ -1093,10 +1117,17 @@ private struct AttachmentChipButton: View {
                         .foregroundStyle(.tertiary)
                 }
             }
+            #if os(iOS)
+            .font(.system(.footnote, design: .rounded, weight: .medium))
+            .foregroundStyle(hovering ? .primary : .secondary)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 7)
+            #else
             .font(.system(size: 11.5, weight: .medium, design: .rounded))
             .foregroundStyle(hovering ? .primary : .secondary)
             .padding(.horizontal, 9)
             .padding(.vertical, 4)
+            #endif
             .background(
                 .primary.opacity(hovering ? (colorScheme == .dark ? 0.12 : 0.09) : (colorScheme == .dark ? 0.06 : 0.05)),
                 in: Capsule()

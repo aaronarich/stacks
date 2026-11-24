@@ -20,6 +20,7 @@ struct ActionChip: View {
     var body: some View {
         if let record = actions.record(for: thread.id),
            let suggestion = record.suggestion,
+           !record.dismissed,
            record.isAdded || (record.isPending && !suggestion.isPast) {
             // Done (ticked off here or in Reminders) goes quiet; added-but-open stays green.
             let done = record.stage == .completed
@@ -68,7 +69,7 @@ struct ActionPanel: View {
     /// With nothing found and nothing being added, the panel takes no space at all.
     private var hasContent: Bool {
         if draft != nil || actions.working.contains(threadID) { return true }
-        guard let record = actions.record(for: threadID), let suggestion = record.suggestion else { return false }
+        guard let record = actions.record(for: threadID), let suggestion = record.suggestion, !record.dismissed else { return false }
         return record.isAdded || (record.isPending && !suggestion.isPast)
     }
 

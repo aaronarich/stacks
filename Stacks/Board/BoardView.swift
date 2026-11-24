@@ -142,6 +142,12 @@ struct BoardView: View {
                     reply: selectedThreadID.map { id in { model.replyRequest = ReplyRequest(threadID: id, kind: .reply) } },
                     replyAll: selectedThreadID.map { id in { model.replyRequest = ReplyRequest(threadID: id, kind: .replyAll) } },
                     forward: selectedThreadID.map { id in { model.replyRequest = ReplyRequest(threadID: id, kind: .forward) } },
+                    refresh: {
+                        Task {
+                            await model.refresh()
+                            await actions.syncReminders()
+                        }
+                    },
                     selectAll: selectAllAction,
                     dismiss: dismissAction
                 )
@@ -344,7 +350,9 @@ struct BoardView: View {
                     .buttonStyle(.bordered)
                 }
                 .animation(reduceMotion ? .easeOut(duration: 0.2) : .spring(duration: 0.45, bounce: 0.14), value: visibleColumns)
-                .padding(16)
+                .padding(.horizontal, 16)
+                .padding(.top, 10)
+                .padding(.bottom, 16)
                 .coordinateSpace(.named("board"))
                 // Mail that's filed crosses the board as a point of light, over the lanes.
                 .overlay {
@@ -755,29 +763,35 @@ struct BoardView: View {
         selectedThreadID = stack[target].id
     }
 
-    /// Delete. On the To-Dos page, Delete dismisses the selected suggested to-do instead of
-    /// deleting its underlying email; everywhere else it moves the selected email(s) to Trash.
+    /// Delete. On the To-Dos page, Delete dismisses the selected suggestion/event or clears a
+    /// completed item instead of deleting its underlying email; everywhere else it moves the
+    /// selected email(s) to Trash.
     private func trashSelected() {
         if place == .todos,
            let id = selectedThreadID,
-           actions.record(for: id)?.stage == .suggested {
+           let stage = actions.record(for: id)?.stage,
+           stage == .suggested || stage == .event || stage == .completed {
             let inboxID = model.isUnified ? nil : model.selectedInboxID
             let liveIDs: Set<String>? = (model.lastRefreshed != nil || !model.threads.isEmpty)
                 ? Set(model.threads.map(\.id))
                 : nil
-            let suggested = actions.items(in: .suggested, inboxID: inboxID, liveThreadIDs: liveIDs)
-            if let index = suggested.firstIndex(where: { $0.id == id }) {
-                if suggested.indices.contains(index + 1) {
-                    selectedThreadID = suggested[index + 1].id
+            let stageItems = actions.items(in: stage, inboxID: inboxID, liveThreadIDs: liveIDs)
+            if let index = stageItems.firstIndex(where: { $0.id == id }) {
+                if stageItems.indices.contains(index + 1) {
+                    selectedThreadID = stageItems[index + 1].id
                 } else if index > 0 {
-                    selectedThreadID = suggested[index - 1].id
+                    selectedThreadID = stageItems[index - 1].id
                 } else {
                     selectedThreadID = nil
                 }
             } else {
                 selectedThreadID = nil
             }
-            actions.dismiss(threadID: id)
+            if stage == .completed {
+                actions.clearCompleted(threadID: id)
+            } else {
+                actions.dismiss(threadID: id)
+            }
             return
         }
         if !selection.isEmpty {
@@ -848,11 +862,13 @@ struct BoardView: View {
     private var toolbar: some ToolbarContent {
         ToolbarItem(placement: .navigation) {
             TopInboxButton()
+                .padding(.vertical, 6)
         }
         .sharedBackgroundVisibility(.hidden)
 
         ToolbarItem(placement: .principal) {
             TopTabs(tabs: workspaceTabs, selection: $place)
+                .padding(.vertical, 6)
         }
         .sharedBackgroundVisibility(.hidden)
 
@@ -888,10 +904,18 @@ struct BoardView: View {
                     model.openNewCompose()
                 }
 
+                TopRefreshButton(isRefreshing: model.isRefreshing) {
+                    Task {
+                        await model.refresh()
+                        await actions.syncReminders()
+                    }
+                }
+
                 TopSearchButton {
                     showingPalette.toggle()
                 }
             }
+            .padding(.vertical, 6)
             .animation(.smooth(duration: 0.25), value: model.sortProgress != nil)
         }
         .sharedBackgroundVisibility(.hidden)
@@ -1153,10 +1177,10 @@ struct ThreadPager: View {
         // White on the dark glass (black in light mode): the accent blue was too faint to read.
         .tint(.primary)
         .foregroundStyle(.primary)
-        .padding(.horizontal, 24)
-        .padding(.vertical, 13)
+        .padding(.horizontal, 26)
+        .padding(.vertical, 14)
         .glassEffect(.regular.interactive(), in: .capsule)
-        .padding(.bottom, 10)
+        .padding(.bottom, 12)
         // Out of the way while you're typing a note or a reminder title.
         .ignoresSafeArea(.keyboard, edges: .bottom)
     }
@@ -1266,8 +1290,8 @@ struct CompactBoard: View {
             }
             .font(.system(.subheadline, design: .rounded, weight: isCurrent ? .bold : .medium))
             .monospacedDigit()
-            .padding(.horizontal, 12)
-            .padding(.vertical, 6)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 8)
             .background(isCurrent ? AnyShapeStyle(info.color.opacity(0.24)) : AnyShapeStyle(.fill.tertiary), in: Capsule())
             .overlay { Capsule().strokeBorder(info.color.opacity(isCurrent ? 0.6 : 0), lineWidth: 1) }
         }

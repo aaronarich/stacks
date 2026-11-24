@@ -79,8 +79,13 @@ struct ThreadCard: View {
 
             ActionChip(thread: thread)
         }
+        #if os(iOS)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 12)
+        #else
         .padding(.horizontal, 12)
         .padding(.vertical, 10)
+        #endif
         .frame(maxWidth: .infinity, alignment: .leading)
         // Mail you've read sits back; unread mail is the brighter surface.
         .background(Color.cardBackground.opacity(thread.read ? 0.55 : 1), in: RoundedRectangle(cornerRadius: Self.corner))

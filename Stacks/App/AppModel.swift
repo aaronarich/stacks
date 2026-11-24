@@ -934,7 +934,7 @@ final class AppModel {
                   let held = emailMemory["\(owner)/\(id)"], held.matches(summary) else { return nil }
             all += held.emails
         }
-        return all.sorted { $0.receivedAt < $1.receivedAt }
+        return all.isEmpty ? nil : all.sorted { $0.receivedAt < $1.receivedAt }
     }
 
     /// Loads every board thread's messages in the background after a refresh (from disk when

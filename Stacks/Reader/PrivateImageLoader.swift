@@ -89,9 +89,15 @@ nonisolated enum PrivateImageLoader {
         return outcome
     }
 
-    private static let maxSavedBytes = 12_000_000
+    private static let maxSavedBytes = 25_000_000
 
+    /// Bumped when loader heuristics change so previously cached partial/false-tracker outcomes
+    /// re-fetch cleanly on both macOS and iOS.
     private static var imagesDirectory: URL {
+        URL.cachesDirectory.appending(path: "Stacks/images-v2")
+    }
+
+    private static var legacyImagesDirectory: URL {
         URL.cachesDirectory.appending(path: "Stacks/images")
     }
 
@@ -155,6 +161,7 @@ nonisolated enum PrivateImageLoader {
         guard shouldRun else { return }
 
         let fm = FileManager.default
+        try? fm.removeItem(at: legacyImagesDirectory)
         let cutoff = Date.now.addingTimeInterval(-maxCacheAge)
         var surviving: [(url: URL, date: Date, size: Int)] = []
         var totalSize = 0
@@ -188,13 +195,13 @@ nonisolated enum PrivateImageLoader {
         }
     }
 
-    private static let maxImages = 80
-    private static let maxBytes = 5_000_000
+    private static let maxImages = 100
+    private static let maxBytes = 15_000_000
     private static let concurrency = 10
 
     private static let imageHeaders = [
-        "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko)",
-        "Accept": "image/*",
+        "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15",
+        "Accept": "image/avif,image/webp,image/png,image/jpeg,image/gif,image/*;q=0.8,*/*;q=0.5",
     ]
 
     private static let session: URLSession = {
@@ -202,7 +209,7 @@ nonisolated enum PrivateImageLoader {
         config.httpCookieAcceptPolicy = .never
         config.httpShouldSetCookies = false
         config.urlCache = nil
-        config.timeoutIntervalForRequest = 10
+        config.timeoutIntervalForRequest = 20
         config.httpAdditionalHeaders = imageHeaders
         return URLSession(configuration: config)
     }()
@@ -257,7 +264,8 @@ nonisolated enum PrivateImageLoader {
         }
 
         var rewritten = html
-        for (raw, dataURI) in inlined {
+        // Replace longest URLs first so a shorter URL can never corrupt a longer URL that shares its prefix.
+        for (raw, dataURI) in inlined.sorted(by: { $0.key.count > $1.key.count }) {
             rewritten = rewritten.replacingOccurrences(of: raw, with: dataURI)
         }
         // Responsive image sources would still point at the network; the inlined `src` is enough.
@@ -294,9 +302,9 @@ nonisolated enum PrivateImageLoader {
                 (data, response) = try await session.data(for: URLRequest(url: url))
             }
             guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode),
-                  data.count <= maxBytes else { return .failed }
-            let mime = (http.mimeType ?? "").lowercased()
-            guard mime.hasPrefix("image/") else { return .failed }
+                  !data.isEmpty, data.count <= maxBytes else { return .failed }
+            let headerMime = (http.mimeType ?? "").lowercased()
+            guard let mime = resolvedImageMIME(headerMime: headerMime, data: data) else { return .failed }
             if let size = pixelSize(of: data), size.width <= 2, size.height <= 2 { return .tracker }
             let uri = "data:\(mime);base64,\(data.base64EncodedString())"
             let file = blobFile(for: cacheKey)
@@ -308,6 +316,33 @@ nonisolated enum PrivateImageLoader {
         } catch {
             return .failed
         }
+    }
+
+    /// Accepts `image/*` headers directly, and falls back to sniffing the actual image bytes when
+    /// a CDN serves PNG/JPEG/GIF/WebP assets as `application/octet-stream` or without a MIME type.
+    private static func resolvedImageMIME(headerMime: String, data: Data) -> String? {
+        if headerMime.hasPrefix("image/") { return headerMime }
+        if data.starts(with: [0x89, 0x50, 0x4E, 0x47]) { return "image/png" }
+        if data.starts(with: [0xFF, 0xD8, 0xFF]) { return "image/jpeg" }
+        if data.starts(with: [0x47, 0x49, 0x46, 0x38]) { return "image/gif" }
+        if data.count >= 12,
+           data[0] == 0x52, data[1] == 0x49, data[2] == 0x46, data[3] == 0x46,
+           data[8] == 0x57, data[9] == 0x45, data[10] == 0x42, data[11] == 0x50 {
+            return "image/webp"
+        }
+        if let source = CGImageSourceCreateWithData(data as CFData, nil),
+           let typeID = CGImageSourceGetType(source) as String? {
+            let lower = typeID.lowercased()
+            if lower.contains("png") { return "image/png" }
+            if lower.contains("jpeg") || lower.contains("jpg") { return "image/jpeg" }
+            if lower.contains("gif") { return "image/gif" }
+            if lower.contains("webp") { return "image/webp" }
+            if lower.contains("heic") || lower.contains("heif") { return "image/heic" }
+            if lower.contains("avif") { return "image/avif" }
+            if lower.contains("bmp") { return "image/bmp" }
+            if lower.contains("tiff") { return "image/tiff" }
+        }
+        return nil
     }
 
     private static func pixelSize(of data: Data) -> (width: Int, height: Int)? {
@@ -330,14 +365,21 @@ nonisolated enum PrivateImageLoader {
     }
 
     private static let trackerPatterns = [
-        "/open", "open.aspx", "open.php", "/wf/open", "/e2t/to", "/trk", "track/open", "tracking",
-        "pixel", "beacon", "emltrk", "mailtrack", "impression", "/o.gif", "/t.gif", "spacer.gif", "blank.gif",
+        "open.aspx", "open.php", "/wf/open", "/e2t/to", "/trk/", "track/open", "emltrk", "mailtrack",
+        "/o.gif", "/t.gif", "spacer.gif", "blank.gif",
     ]
 
     /// Tiny or hidden images, or URLs that look like open-tracking endpoints.
     private static func looksLikeTracker(url raw: String, tag: String?) -> Bool {
         let lower = raw.lowercased()
         if trackerPatterns.contains(where: lower.contains) { return true }
+        // Only treat generic tracker words (`/open`, `pixel`, `beacon`, `tracking`) as trackers
+        // when the URL doesn't point at an obvious photo/artwork asset.
+        let looksLikePhoto = lower.firstMatch(of: #/\.(jpe?g|png|webp|avif)(\?|$)/#) != nil
+        if !looksLikePhoto {
+            let loosePatterns = ["/open", "tracking", "pixel", "beacon", "impression"]
+            if loosePatterns.contains(where: lower.contains) { return true }
+        }
         guard let tag else { return false }
 
         let width = attribute("width", in: tag).flatMap { Int($0.filter(\.isNumber)) }
@@ -345,9 +387,30 @@ nonisolated enum PrivateImageLoader {
         if let width, let height, width <= 3, height <= 3 { return true }
         if width == 0 || height == 0 || width == 1 || height == 1 { return true }
 
-        let style = (attribute("style", in: tag) ?? "").lowercased().replacingOccurrences(of: " ", with: "")
-        let hiddenMarkers = ["display:none", "visibility:hidden", "opacity:0", "width:1px", "height:1px", "width:0", "height:0", "max-height:0"]
-        return hiddenMarkers.contains(where: style.contains)
+        // Parse CSS declarations properly so `border-width: 0` or `line-height: 0` never
+        // false-positives as `width: 0` / `height: 0`!
+        let style = (attribute("style", in: tag) ?? "").lowercased()
+        for declaration in style.split(separator: ";") {
+            let parts = declaration.split(separator: ":", maxSplits: 1)
+            guard parts.count == 2 else { continue }
+            let prop = parts[0].trimmingCharacters(in: .whitespacesAndNewlines)
+            let val = parts[1]
+                .replacingOccurrences(of: "!important", with: "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            switch prop {
+            case "display":
+                if val == "none" { return true }
+            case "visibility":
+                if val == "hidden" { return true }
+            case "opacity":
+                if val == "0" || val == "0.0" { return true }
+            case "width", "height", "max-height", "max-width":
+                if val == "0" || val == "0px" || val == "1px" { return true }
+            default:
+                break
+            }
+        }
+        return false
     }
 
     // MARK: - HTML helpers

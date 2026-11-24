@@ -185,6 +185,29 @@ final class ActionsModel {
         save()
     }
 
+    /// Removes a single completed item from the Completed stack without altering Reminders or Calendar.
+    func clearCompleted(threadID: String) {
+        guard var record = records[threadID], record.stage == .completed else { return }
+        record.clearedAt = .now
+        records[threadID] = record
+        save()
+    }
+
+    /// Clears every item currently in the Completed stack (for `inboxID`, or across all inboxes when `nil`).
+    func clearAllCompleted(inboxID: String?) {
+        var changed = false
+        let now = Date.now
+        for (threadID, old) in records {
+            guard old.stage == .completed else { continue }
+            guard inboxID == nil || old.inboxID == nil || old.inboxID == inboxID else { continue }
+            var updated = old
+            updated.clearedAt = now
+            records[threadID] = updated
+            changed = true
+        }
+        if changed { save() }
+    }
+
     /// Drops any unadded suggested to-do whose email was deleted (trashed). Already-added
     /// reminders and calendar events stay in To-Dos / Events / Completed.
     func removeSuggested(for threadIDs: [String]) {
@@ -266,6 +289,7 @@ final class ActionsModel {
                     record.reminderID = state.id
                     record.reminderGone = nil
                     record.completedAt = state.isCompleted ? (state.completedAt ?? old.completedAt ?? .now) : nil
+                    if !state.isCompleted { record.clearedAt = nil }
                     if let title = state.title, !title.isEmpty { record.suggestion?.title = title }
                     if let due = state.dueDate { record.suggestion?.start = due }
                 } else {
@@ -313,6 +337,7 @@ final class ActionsModel {
         do {
             try bridge.setReminder(id: reminderID, completed: done)
             record.completedAt = done ? .now : nil
+            if !done { record.clearedAt = nil }
             records[threadID] = record
             save()
         } catch {

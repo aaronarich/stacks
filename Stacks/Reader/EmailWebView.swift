@@ -42,11 +42,18 @@ struct EmailWebView {
         let configuration = Self.makeConfiguration()
         let webView = FittingWebView(frame: .zero, configuration: configuration)
         webView.navigationDelegate = coordinator
-        webView.onWidthChange = { [weak coordinator] in coordinator?.measure() }
+        webView.onWidthChange = { [weak coordinator] in
+            coordinator?.measure()
+            Task { @MainActor [weak coordinator] in
+                try? await Task.sleep(for: .milliseconds(250))
+                coordinator?.measure()
+            }
+        }
         coordinator.webView = webView
         #if os(iOS)
         webView.isOpaque = false
         webView.backgroundColor = .clear
+        coordinator.observeScrollContentSize(of: webView)
         #endif
         return webView
     }
@@ -79,6 +86,7 @@ struct EmailWebView {
         let source = Coordinator.Source(html: html, adaptive: appearance == .adaptive, allowRemoteContent: allowRemoteContent, smartDark: smartDark)
         guard source != coordinator.loaded else { return }
         coordinator.loaded = source
+        coordinator.cancelPendingMeasurements()
         webView.loadHTMLString(
             EmailDocument.render(html, appearance: appearance, allowRemoteContent: allowRemoteContent, smartDark: smartDark),
             baseURL: nil
@@ -98,19 +106,53 @@ struct EmailWebView {
         var onHeight: ((CGFloat) -> Void)?
         var zoom = 1.0
         weak var webView: WKWebView?
+        private var remeasureTask: Task<Void, Never>?
+        #if os(iOS)
+        private var contentSizeObservation: NSKeyValueObservation?
+        private var lastObservedScrollHeight: CGFloat = 0
+
+        func observeScrollContentSize(of webView: WKWebView) {
+            contentSizeObservation = webView.scrollView.observe(\.contentSize, options: [.new]) { [weak self] _, change in
+                guard let newHeight = change.newValue?.height, newHeight > 0 else { return }
+                Task { @MainActor [weak self] in
+                    guard let self, abs(newHeight - self.lastObservedScrollHeight) > 2 else { return }
+                    self.lastObservedScrollHeight = newHeight
+                    self.measure()
+                }
+            }
+        }
+        #endif
+
+        func cancelPendingMeasurements() {
+            remeasureTask?.cancel()
+            remeasureTask = nil
+            #if os(iOS)
+            lastObservedScrollHeight = 0
+            #endif
+        }
 
         /// Asks the page how tall its content is. Runs in the app's own script world; the
-        /// email's JavaScript stays off.
+        /// email's JavaScript stays off. Walks top-level children as well so tall tables or
+        /// positioned blocks aren't clipped when an email sets `height: 100%` on `body`.
         func measure() {
-            guard onHeight != nil, let webView else { return }
+            guard onHeight != nil, let webView, webView.bounds.width > 1 else { return }
             let script = """
             (function () {
               var body = document.body;
               if (!body) { return 0; }
               var margin = parseFloat(getComputedStyle(body).marginBottom) || 0;
-              var rectHeight = body.getBoundingClientRect().bottom + window.scrollY + margin;
+              var maxBottom = body.getBoundingClientRect().bottom + window.scrollY;
+              var children = body.children;
+              for (var i = 0; i < children.length; i++) {
+                var r = children[i].getBoundingClientRect();
+                if (r.height > 0) {
+                  var b = r.bottom + window.scrollY;
+                  if (b > maxBottom) { maxBottom = b; }
+                }
+              }
+              var rectHeight = maxBottom + margin;
               var scrollHeight = Math.max(body.scrollHeight || 0, document.documentElement ? document.documentElement.scrollHeight : 0);
-              return Math.ceil(Math.max(rectHeight, scrollHeight)) + 8;
+              return Math.ceil(Math.max(rectHeight, scrollHeight)) + 12;
             })()
             """
             webView.evaluateJavaScript(script, in: nil, in: .defaultClient) { [weak self] result in
@@ -120,12 +162,43 @@ struct EmailWebView {
             }
         }
 
+        /// Waits in our isolated script world for all inlined images to finish decoding, then
+        /// re-measures so tall image-heavy newsletters never stay clipped at their pre-decode height.
+        private func measureAfterImagesDecode() {
+            guard onHeight != nil, let webView else { return }
+            let asyncScript = """
+            var imgs = Array.from(document.images || []);
+            if (imgs.length > 0) {
+              await Promise.all(imgs.map(function (img) {
+                if (img.complete) {
+                  return img.decode ? img.decode().catch(function () {}) : Promise.resolve();
+                }
+                return new Promise(function (resolve) {
+                  var done = function () { resolve(); };
+                  img.addEventListener('load', done, { once: true });
+                  img.addEventListener('error', done, { once: true });
+                  setTimeout(done, 2500);
+                });
+              }));
+            }
+            return true;
+            """
+            webView.callAsyncJavaScript(asyncScript, arguments: [:], in: nil, in: .defaultClient) { [weak self] _ in
+                self?.measure()
+            }
+        }
+
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
             measure()
-            // Once more after late layout (fonts, inlined images settling).
-            Task { [weak self] in
-                try? await Task.sleep(for: .milliseconds(400))
-                self?.measure()
+            measureAfterImagesDecode()
+            // Re-check as late layout, web fonts, and large base64 images finish settling on mobile.
+            remeasureTask?.cancel()
+            remeasureTask = Task { [weak self] in
+                for delay in [150, 450, 1100, 2200] {
+                    try? await Task.sleep(for: .milliseconds(delay))
+                    guard !Task.isCancelled else { return }
+                    self?.measure()
+                }
             }
         }
 

@@ -46,6 +46,9 @@ nonisolated struct ActionSuggestion: Codable, Hashable, Sendable {
 
 /// What Stacks knows about one thread's action, saved on this device.
 nonisolated struct ActionRecord: Codable, Hashable, Sendable {
+    /// Completed reminders and past events automatically drop out of the Completed stack after 30 days.
+    static let completedRetention: TimeInterval = 30 * 86_400
+
     var suggestion: ActionSuggestion?
     /// Set once it's in Reminders or Calendar.
     var reminderID: String?
@@ -56,6 +59,8 @@ nonisolated struct ActionRecord: Codable, Hashable, Sendable {
     var threadStamp: Date
     /// When its reminder was ticked off, here or in the Reminders app. `nil` while it's open.
     var completedAt: Date?
+    /// Set when the user explicitly clears a completed item from the Completed stack.
+    var clearedAt: Date?
     /// Its reminder can't be found in Reminders any more (deleted there). Kept rather than
     /// erased, so a reminder that reappears (a slow iCloud sync) comes back by itself.
     var reminderGone: Bool?
@@ -72,14 +77,23 @@ nonisolated struct ActionRecord: Codable, Hashable, Sendable {
 
     /// Where this sits in the To-Dos tab, or `nil` if it doesn't belong there.
     var stage: ActionStage? {
-        guard let suggestion else { return nil }
+        guard let suggestion, !dismissed else { return nil }
         if reminderID != nil {
             if reminderGone == true { return nil }
-            return completedAt != nil ? .completed : .todo
+            if let completedAt {
+                guard clearedAt == nil, Date.now.timeIntervalSince(completedAt) < Self.completedRetention else { return nil }
+                return .completed
+            }
+            return .todo
         }
         if eventID != nil {
             if eventGone == true { return nil }
-            return suggestion.isPast ? .completed : .event
+            if suggestion.isPast {
+                let finished = suggestion.end ?? suggestion.start
+                guard clearedAt == nil, Date.now.timeIntervalSince(finished) < Self.completedRetention else { return nil }
+                return .completed
+            }
+            return .event
         }
         // A suggestion nobody added before its date passed is stale, not a to-do.
         return isPending && !suggestion.isPast ? .suggested : nil
