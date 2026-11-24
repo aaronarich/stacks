@@ -174,12 +174,17 @@ struct TopInboxButton: View {
     /// The open inbox's email address, cut short so the bar stays quiet.
     /// The whole address is in the tooltip and in the picker.
     private var shortAddress: String {
+        if model.isUnified { return "All Inboxes" }
         guard let address = model.selectedInbox?.emailAddress, !address.isEmpty else { return "Stacks" }
         return address.count > Self.addressLimit ? address.prefix(Self.addressLimit) + "…" : address
     }
 
     private var initial: String {
         shortAddress.first.map { String($0).uppercased() } ?? "S"
+    }
+
+    private var totalUnread: Int {
+        model.inboxes.reduce(0) { $0 + $1.unread }
     }
 
     var body: some View {
@@ -194,7 +199,9 @@ struct TopInboxButton: View {
                 .popover(isPresented: $showingPicker, arrowEdge: .bottom) {
                     inboxPopover
                 }
-                .help("\(model.selectedInbox?.emailAddress ?? "Switch inbox") (⌘1–⌘9)")
+                .help(model.isUnified
+                      ? "All Inboxes (\(model.inboxes.count) mailboxes) · ⌥⌘0, ⌘1–⌘9"
+                      : "\(model.selectedInbox?.emailAddress ?? "Switch inbox") (⌥⌘0, ⌘1–⌘9)")
             } else {
                 pill(showsChevron: false)
                     .help(model.selectedInbox?.emailAddress ?? "Stacks")
@@ -207,6 +214,46 @@ struct TopInboxButton: View {
 
     private var inboxPopover: some View {
         VStack(alignment: .leading, spacing: 2) {
+            if model.inboxes.count > 1 {
+                let isUnified = model.isUnified
+                Button {
+                    showingPicker = false
+                    Task { await model.switchInbox(to: AppModel.allInboxesID) }
+                } label: {
+                    HStack(spacing: 8) {
+                        Image(systemName: "checkmark")
+                            .font(.system(size: 11, weight: .bold))
+                            .opacity(isUnified ? 1 : 0)
+                            .frame(width: 14)
+                        Image(systemName: "tray.2.fill")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text("All Inboxes")
+                                .font(.system(size: 12.5, weight: isUnified ? .semibold : .medium))
+                            Text("\(model.inboxes.count) mailboxes combined")
+                                .font(.system(size: 11))
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer(minLength: 12)
+                        if totalUnread > 0 {
+                            Text("\(totalUnread)")
+                                .font(.system(size: 11, weight: .semibold, design: .rounded))
+                                .monospacedDigit()
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(.primary.opacity(isUnified ? 0.09 : 0), in: RoundedRectangle(cornerRadius: 7))
+                    .contentShape(RoundedRectangle(cornerRadius: 7))
+                }
+                .buttonStyle(.plain)
+
+                Divider().padding(.vertical, 4)
+            }
+
             ForEach(model.inboxes) { inbox in
                 let isSelected = inbox.id == model.selectedInboxID
                 Button {
@@ -244,19 +291,20 @@ struct TopInboxButton: View {
                 .buttonStyle(.plain)
             }
 
-            if let current = model.selectedInbox {
+            if let currentID = model.selectedInboxID {
+                let currentName = model.isUnified ? "All Inboxes" : (model.selectedInbox?.displayName ?? "this inbox")
                 Divider().padding(.vertical, 4)
-                let isDefault = model.defaultInboxID == current.id
+                let isDefault = model.defaultInboxID == currentID
                 Button {
                     showingPicker = false
-                    model.defaultInboxID = isDefault ? nil : current.id
+                    model.defaultInboxID = isDefault ? nil : currentID
                 } label: {
                     HStack(spacing: 8) {
                         Image(systemName: isDefault ? "pin.slash" : "pin")
                             .font(.system(size: 11))
                             .foregroundStyle(.secondary)
                             .frame(width: 14)
-                        Text(isDefault ? "Stop Opening to \(current.displayName)" : "Always Open to \(current.displayName)")
+                        Text(isDefault ? "Stop Opening to \(currentName)" : "Always Open to \(currentName)")
                             .font(.system(size: 12))
                     }
                     .padding(.horizontal, 10)
@@ -268,23 +316,30 @@ struct TopInboxButton: View {
             }
         }
         .padding(8)
-        .frame(minWidth: 230)
+        .frame(minWidth: 240)
     }
 
     private func pill(showsChevron: Bool) -> some View {
         HStack(spacing: 7) {
-            Text(initial)
-                .font(.system(size: 10.5, weight: .bold, design: .rounded))
-                .foregroundStyle(.primary.opacity(0.9))
-                .frame(width: 20, height: 20)
-                .background(
-                    .primary.opacity(colorScheme == .dark ? 0.12 : 0.09),
-                    in: RoundedRectangle(cornerRadius: 6)
-                )
-                .overlay {
-                    RoundedRectangle(cornerRadius: 6)
-                        .strokeBorder(.primary.opacity(colorScheme == .dark ? 0.12 : 0.06), lineWidth: 0.5)
+            Group {
+                if model.isUnified {
+                    Image(systemName: "tray.2.fill")
+                        .font(.system(size: 10, weight: .semibold))
+                } else {
+                    Text(initial)
+                        .font(.system(size: 10.5, weight: .bold, design: .rounded))
                 }
+            }
+            .foregroundStyle(.primary.opacity(0.9))
+            .frame(width: 20, height: 20)
+            .background(
+                .primary.opacity(colorScheme == .dark ? 0.12 : 0.09),
+                in: RoundedRectangle(cornerRadius: 6)
+            )
+            .overlay {
+                RoundedRectangle(cornerRadius: 6)
+                    .strokeBorder(.primary.opacity(colorScheme == .dark ? 0.12 : 0.06), lineWidth: 0.5)
+            }
 
             Text(shortAddress)
                 .font(.system(size: 12.5, weight: .semibold, design: .rounded))
@@ -440,6 +495,7 @@ private struct TitlebarDoubleClickMonitor: NSViewRepresentable {
         private func handleDoubleClickIfEmptyTitlebar(_ event: NSEvent) -> Bool {
             guard let window, event.window === window,
                   event.clickCount == 2,
+                  window.attachedSheet == nil,
                   !window.styleMask.contains(.fullScreen) else { return false }
 
             let modifiers = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
@@ -452,23 +508,37 @@ private struct TitlebarDoubleClickMonitor: NSViewRepresentable {
                 return false
             }
 
-            // Must be inside the titlebar/toolbar band at the top of the window.
-            let titlebarMinY = window.contentLayoutRect.maxY
+            // Must be inside the titlebar/toolbar band at the top of the window. With
+            // `.toolbarBackgroundVisibility(.hidden, for: .windowToolbar)`, `contentLayoutRect.maxY`
+            // can reach the window's top edge, so also measure from the visible toolbar items.
+            let visibleItemRects: [NSRect] = (window.toolbar?.visibleItems ?? []).compactMap { item in
+                guard item.itemIdentifier != .flexibleSpace,
+                      item.itemIdentifier != .space,
+                      let view = item.view, !view.isHidden else { return nil }
+                return view.convert(view.bounds, to: nil)
+            }
+            let toolbarMinY = visibleItemRects.map(\.minY).min()
+            let fallbackMinY = window.frame.height - 52
+            let titlebarMinY = min(window.contentLayoutRect.maxY, toolbarMinY ?? fallbackMinY)
+
             guard point.y >= titlebarMinY,
                   point.y <= window.frame.height,
                   point.x >= 0,
                   point.x <= window.frame.width else { return false }
 
-            // Never intercept double-clicks on traffic-light buttons or SwiftUI toolbar controls.
+            // Never intercept double-clicks on traffic-light buttons or visible toolbar controls.
             for kind: NSWindow.ButtonType in [.closeButton, .miniaturizeButton, .zoomButton] {
                 if let button = window.standardWindowButton(kind),
                    button.convert(button.bounds, to: nil).insetBy(dx: -4, dy: -4).contains(point) {
                     return false
                 }
             }
+            if visibleItemRects.contains(where: { $0.contains(point) }) {
+                return false
+            }
             if let frameView = window.contentView?.superview,
                let hit = frameView.hitTest(point),
-               isInteractiveControl(hit) {
+               isToolbarControl(hit, in: window) {
                 return false
             }
 
@@ -485,12 +555,15 @@ private struct TitlebarDoubleClickMonitor: NSViewRepresentable {
             }
         }
 
-        private func isInteractiveControl(_ view: NSView) -> Bool {
+        /// True only when `view` is a real control or SwiftUI view inside the titlebar/toolbar
+        /// (ignoring `window.contentView`, which sits behind a transparent full-size toolbar).
+        private func isToolbarControl(_ view: NSView, in window: NSWindow) -> Bool {
+            if let contentView = window.contentView, view.isDescendant(of: contentView) {
+                return false
+            }
             var current: NSView? = view
             while let candidate = current {
                 if candidate is NSControl { return true }
-                // SwiftUI toolbar items (tabs, inbox anchor, ⌘K) are hosted in NSHostingView;
-                // flexible spaces in NSToolbar have no hosting view and should still trigger fill.
                 let name = String(describing: type(of: candidate))
                 if name.contains("Hosting") { return true }
                 current = candidate.superview

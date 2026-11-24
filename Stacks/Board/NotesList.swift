@@ -57,7 +57,7 @@ struct NotesList: View {
 
         return VStack(alignment: .leading, spacing: 8) {
             if !note.text.isEmpty {
-                Text(note.text)
+                Text(NoteText.linkified(note.text))
                     .font(.callout)
                     .lineLimit(6)
                     .multilineTextAlignment(.leading)

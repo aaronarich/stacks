@@ -47,6 +47,9 @@ struct ThreadDetailView: View {
 
     private var laneColor: Color { laneInfo?.color ?? .secondary }
 
+    /// The concrete Resend inbox that owns this thread (works in both single-inbox and All Inboxes mode).
+    private var resolvedInboxID: String? { inboxID ?? model.inboxID(for: threadID) }
+
     var body: some View {
         Group {
             #if os(iOS)
@@ -85,7 +88,7 @@ struct ThreadDetailView: View {
         #if os(macOS)
         // ⇧⌘O still pops the email out; the unlabeled toolbar button for it is gone.
         .background {
-            if inboxID == nil, let current = model.selectedInboxID {
+            if inboxID == nil, let current = resolvedInboxID {
                 Button("Open in New Window") {
                     openWindow(value: ThreadRef(inboxID: current, threadID: threadID))
                     onClose()
@@ -131,10 +134,10 @@ struct ThreadDetailView: View {
         Rectangle()
             .fill(.primary.opacity(colorScheme == .dark ? 0.07 : 0.08))
             .frame(height: 1)
-        if inboxID == nil || inboxID == model.selectedInboxID {
+        if inboxID == nil || inboxID == model.selectedInboxID || model.isUnified {
             NotesPanel(threadID: threadID, isAdding: $addingNote)
         }
-        if let actionInbox = inboxID ?? model.selectedInboxID {
+        if let actionInbox = resolvedInboxID {
             ActionPanel(threadID: threadID, inboxID: actionInbox, isAdding: $addingReminder)
         }
 
@@ -170,7 +173,7 @@ struct ThreadDetailView: View {
     private var replyTargetEmail: ThreadEmail? { listEmail ?? emails.last }
 
     private func startReply(_ kind: ReplyKind) {
-        guard let target = replyTargetEmail, let activeInbox = inboxID ?? model.selectedInboxID else { return }
+        guard let target = replyTargetEmail, let activeInbox = resolvedInboxID else { return }
         #if os(macOS)
         withAnimation(.spring(duration: 0.28, bounce: 0.08)) {
             inlineReplyKind = kind
@@ -293,6 +296,14 @@ struct ThreadDetailView: View {
                         .fixedSize()
                     }
 
+                    if let badge = model.inboxBadge(for: resolvedInboxID) {
+                        InboxBadge(
+                            label: badge.label,
+                            colorHex: badge.colorHex,
+                            fullAddress: model.inbox(for: threadID)?.emailAddress
+                        )
+                    }
+
                     if emails.count > 1 {
                         Text("\(emails.count) messages")
                             .font(.system(size: 11.5, weight: .medium, design: .rounded))
@@ -340,7 +351,7 @@ struct ThreadDetailView: View {
                     Spacer()
 
                     #if os(macOS)
-                    if replyTargetEmail != nil, (inboxID ?? model.selectedInboxID) != nil {
+                    if replyTargetEmail != nil, resolvedInboxID != nil {
                         ReaderPillButton("Reply", systemImage: "arrowshape.turn.up.left", emphasized: inlineReplyKind != nil) {
                             startReply(.reply)
                         }
@@ -361,7 +372,7 @@ struct ThreadDetailView: View {
                         ReaderPillButton("Note", systemImage: "note.text.badge.plus") { addingNote = true }
                             .help("Add a private note, with files if you like")
 
-                        if (inboxID ?? model.selectedInboxID) != nil {
+                        if resolvedInboxID != nil {
                             ReaderPillButton("Remind", systemImage: "bell.badge") { addingReminder = true }
                                 .help("Set a reminder or calendar event for this email")
                         }
@@ -395,7 +406,7 @@ struct ThreadDetailView: View {
                             }
                     }
                     #else
-                    if replyTargetEmail != nil, (inboxID ?? model.selectedInboxID) != nil {
+                    if replyTargetEmail != nil, resolvedInboxID != nil {
                         Menu {
                             Button("Reply", systemImage: "arrowshape.turn.up.left") { startReply(.reply) }
                             Button("Reply All", systemImage: "arrowshape.turn.up.left.2") { startReply(.replyAll) }
@@ -411,7 +422,7 @@ struct ThreadDetailView: View {
                         Button("Add Note", systemImage: "note.text.badge.plus") { addingNote = true }
                             .help("Add a private note, with files if you like")
 
-                        if (inboxID ?? model.selectedInboxID) != nil {
+                        if resolvedInboxID != nil {
                             Button("Add Reminder", systemImage: "bell.badge") { addingReminder = true }
                                 .help("Set a reminder or calendar event for this email")
                         }
@@ -517,7 +528,7 @@ struct ThreadDetailView: View {
                             if index == 0,
                                let replyKind = inlineReplyKind,
                                let target = replyTargetEmail,
-                               let activeInbox = inboxID ?? model.selectedInboxID {
+                               let activeInbox = resolvedInboxID {
                                 InlineReplyCard(
                                     inboxID: activeInbox,
                                     threadID: threadID,

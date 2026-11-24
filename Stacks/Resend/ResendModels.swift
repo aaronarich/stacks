@@ -183,6 +183,7 @@ nonisolated struct InboxDraft: Codable, Identifiable, Hashable, Sendable {
     let cc: [String]
     let bcc: [String]
     let subject: String?
+    let serverSnippet: String?
     let html: String?
     let text: String?
     let threadId: String?
@@ -196,35 +197,114 @@ nonisolated struct InboxDraft: Codable, Identifiable, Hashable, Sendable {
         let filename: String?
         let contentType: String?
         let size: Int?
+
+        init(id: String? = nil, filename: String? = nil, contentType: String? = nil, size: Int? = nil) {
+            self.id = id
+            self.filename = filename
+            self.contentType = contentType
+            self.size = size
+        }
+
+        private enum CodingKeys: String, CodingKey {
+            case id, filename, contentType, size
+        }
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            id = try? c.decodeIfPresent(String.self, forKey: .id)
+            filename = try? c.decodeIfPresent(String.self, forKey: .filename)
+            contentType = try? c.decodeIfPresent(String.self, forKey: .contentType)
+            size = try? c.decodeIfPresent(Int.self, forKey: .size)
+        }
+    }
+
+    init(
+        id: String,
+        type: String = "standalone",
+        to: [String] = [],
+        cc: [String] = [],
+        bcc: [String] = [],
+        subject: String? = nil,
+        serverSnippet: String? = nil,
+        html: String? = nil,
+        text: String? = nil,
+        threadId: String? = nil,
+        replyToEmailId: String? = nil,
+        createdAt: Date? = nil,
+        updatedAt: Date? = nil,
+        attachments: [Attachment] = []
+    ) {
+        self.id = id
+        self.type = type
+        self.to = to
+        self.cc = cc
+        self.bcc = bcc
+        self.subject = subject
+        self.serverSnippet = serverSnippet
+        self.html = html
+        self.text = text
+        self.threadId = threadId
+        self.replyToEmailId = replyToEmailId
+        self.createdAt = createdAt
+        self.updatedAt = updatedAt
+        self.attachments = attachments
     }
 
     private enum CodingKeys: String, CodingKey {
         case id, type, to, cc, bcc, subject, html, text, threadId, replyToEmailId, createdAt, updatedAt, attachments
+        case serverSnippet = "snippet"
     }
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         id = try c.decode(String.self, forKey: .id)
-        type = try c.decodeIfPresent(String.self, forKey: .type) ?? "standalone"
-        to = try c.decodeIfPresent([String].self, forKey: .to) ?? []
-        cc = try c.decodeIfPresent([String].self, forKey: .cc) ?? []
-        bcc = try c.decodeIfPresent([String].self, forKey: .bcc) ?? []
-        subject = try c.decodeIfPresent(String.self, forKey: .subject)
-        html = try c.decodeIfPresent(String.self, forKey: .html)
-        text = try c.decodeIfPresent(String.self, forKey: .text)
-        threadId = try c.decodeIfPresent(String.self, forKey: .threadId)
-        replyToEmailId = try c.decodeIfPresent(String.self, forKey: .replyToEmailId)
-        createdAt = try c.decodeIfPresent(Date.self, forKey: .createdAt)
-        updatedAt = try c.decodeIfPresent(Date.self, forKey: .updatedAt)
-        attachments = try c.decodeIfPresent([Attachment].self, forKey: .attachments) ?? []
+        type = (try? c.decodeIfPresent(String.self, forKey: .type)) ?? "standalone"
+        to = Self.decodeAddresses(from: c, forKey: .to)
+        cc = Self.decodeAddresses(from: c, forKey: .cc)
+        bcc = Self.decodeAddresses(from: c, forKey: .bcc)
+        subject = try? c.decodeIfPresent(String.self, forKey: .subject)
+        serverSnippet = try? c.decodeIfPresent(String.self, forKey: .serverSnippet)
+        html = try? c.decodeIfPresent(String.self, forKey: .html)
+        text = try? c.decodeIfPresent(String.self, forKey: .text)
+        threadId = try? c.decodeIfPresent(String.self, forKey: .threadId)
+        replyToEmailId = try? c.decodeIfPresent(String.self, forKey: .replyToEmailId)
+        createdAt = try? c.decodeIfPresent(Date.self, forKey: .createdAt)
+        updatedAt = try? c.decodeIfPresent(Date.self, forKey: .updatedAt)
+        attachments = (try? c.decodeIfPresent([Attachment].self, forKey: .attachments)) ?? []
+    }
+
+    private static func decodeAddresses(from container: KeyedDecodingContainer<CodingKeys>, forKey key: CodingKeys) -> [String] {
+        if let list = try? container.decodeIfPresent([String].self, forKey: key) { return list }
+        if let single = try? container.decodeIfPresent(String.self, forKey: key), !single.isEmpty { return [single] }
+        return []
     }
 
     var isReply: Bool { type == "reply" || threadId != nil }
 
     var snippet: String {
+        if let serverSnippet, !serverSnippet.isEmpty { return serverSnippet }
         let source = text ?? html?.replacing(#/<[^>]+>/#, with: " ") ?? ""
         let collapsed = source.split(whereSeparator: \.isWhitespace).joined(separator: " ")
         return String(collapsed.prefix(160))
+    }
+
+    /// Plain-text body for editing. Falls back to readable text from `html` for drafts authored
+    /// in Resend's web dashboard (which may store HTML without a separate plain-text copy).
+    var editableBody: String {
+        if let text, !text.isEmpty { return text }
+        guard let html, !html.isEmpty else { return "" }
+        return html
+            .replacing(#/(?i)<br\s*/?>/#, with: "\n")
+            .replacing(#/(?i)</p>\s*<p[^>]*>/#, with: "\n\n")
+            .replacing(#/(?i)</div>\s*<div[^>]*>/#, with: "\n")
+            .replacing(#/<[^>]+>/#, with: "")
+            .replacing("&nbsp;", with: " ")
+            .replacing("&amp;", with: "&")
+            .replacing("&lt;", with: "<")
+            .replacing("&gt;", with: ">")
+            .replacing("&quot;", with: "\"")
+            .replacing("&#39;", with: "'")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
     }
 }
 

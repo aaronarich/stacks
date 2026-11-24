@@ -87,7 +87,7 @@ struct BoardView: View {
         NavigationStack {
             content
                 .environment(\.boardTextScale, boardTextScale)
-                .navigationTitle(model.selectedInbox?.displayName ?? "Stacks")
+                .navigationTitle(model.isUnified ? "All Inboxes" : (model.selectedInbox?.displayName ?? "Stacks"))
                 #if os(iOS)
                 // A large title costs a phone a fifth of its screen, and it was being drawn over
                 // the open email's subject.
@@ -218,7 +218,7 @@ struct BoardView: View {
             LaneEditor(mode: mode)
         }
         .sheet(item: $model.composeRequest) { seed in
-            ComposeSheet(seed: seed, defaultInboxID: model.selectedInboxID ?? "")
+            ComposeSheet(seed: seed, defaultInboxID: model.composeDefaultInboxID ?? "")
         }
         #if os(iOS)
         .sheet(isPresented: $showingSettings) {
@@ -244,7 +244,11 @@ struct BoardView: View {
             guard let ref else { return }
             actions.requestedThread = nil
             Task {
-                if ref.inboxID != model.selectedInboxID { await model.switchInbox(to: ref.inboxID) }
+                if !model.isUnified, ref.inboxID != model.selectedInboxID {
+                    await model.switchInbox(to: ref.inboxID)
+                } else if model.isUnified, model.thread(ref.threadID) == nil {
+                    await model.switchInbox(to: ref.inboxID)
+                }
                 selectedThreadID = ref.threadID
             }
         }
@@ -619,7 +623,7 @@ struct BoardView: View {
                 Task { await model.setRead(!thread.read, threadID: thread.id) }
             })
             #if os(macOS)
-            if let inboxID = model.selectedInboxID {
+            if let inboxID = model.inboxID(for: thread.id) {
                 items.append(PaletteItem(id: "pop-out", title: "Open in New Window", subtitle: subject, systemImage: "macwindow.on.rectangle", keywords: "pop out popout detach separate") {
                     openWindow(value: ThreadRef(inboxID: inboxID, threadID: thread.id))
                     selectedThreadID = nil
@@ -659,6 +663,11 @@ struct BoardView: View {
         for lane in model.lanes {
             items.append(PaletteItem(id: "edit-\(lane.id)", title: "Edit Lane: \(lane.name)", systemImage: "pencil", keywords: "rename color description") {
                 laneEditor = .edit(lane)
+            })
+        }
+        if model.inboxes.count > 1, !model.isUnified {
+            items.append(PaletteItem(id: "inbox-all", title: "Switch to All Inboxes", subtitle: "\(model.inboxes.count) mailboxes combined", systemImage: "tray.2.fill", keywords: "unified all mailboxes accounts") {
+                Task { await model.switchInbox(to: AppModel.allInboxesID) }
             })
         }
         for inbox in model.inboxes where inbox.id != model.selectedInboxID {

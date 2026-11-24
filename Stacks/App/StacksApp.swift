@@ -43,6 +43,13 @@ struct StacksApp: App {
                     .keyboardShortcut("s", modifiers: [.command, .shift])
                     .disabled(model.sortProgress != nil)
                 Divider()
+                if model.inboxes.count > 1 {
+                    Toggle("All Inboxes", isOn: Binding(
+                        get: { model.isUnified },
+                        set: { if $0 { Task { await model.switchInbox(to: AppModel.allInboxesID) } } }
+                    ))
+                    .keyboardShortcut("0", modifiers: [.command, .option])
+                }
                 ForEach(Array(model.inboxes.prefix(9).enumerated()), id: \.element.id) { index, inbox in
                     Toggle(inbox.displayName, isOn: Binding(
                         get: { inbox.id == model.selectedInboxID },
@@ -88,7 +95,7 @@ private struct ComposeCommands: Commands {
         CommandGroup(replacing: .newItem) {
             Button("New Message") { model.openNewCompose() }
                 .keyboardShortcut("n")
-                .disabled(!model.hasResendKey || model.selectedInboxID == nil)
+                .disabled(!model.hasResendKey || model.composeDefaultInboxID == nil)
         }
     }
 }

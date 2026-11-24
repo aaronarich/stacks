@@ -43,8 +43,16 @@ struct ThreadCard: View {
 
             let merged = model.mergeCount(for: thread.id)
             let noteCount = model.notes(for: thread.id).count
-            if thread.hasAttachment || thread.emailCount > 1 || decision != nil || merged > 1 || noteCount > 0 {
+            let inboxBadge = model.inboxBadge(for: model.inboxID(for: thread.id))
+            if thread.hasAttachment || thread.emailCount > 1 || decision != nil || merged > 1 || noteCount > 0 || inboxBadge != nil {
                 HStack(spacing: 8) {
+                    if let inboxBadge {
+                        InboxBadge(
+                            label: inboxBadge.label,
+                            colorHex: inboxBadge.colorHex,
+                            fullAddress: model.inbox(for: thread.id)?.emailAddress
+                        )
+                    }
                     if thread.hasAttachment {
                         Image(systemName: "paperclip")
                     }

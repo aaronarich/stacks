@@ -50,7 +50,7 @@ struct ComposeSheet: View {
             _bccText = State(initialValue: draft.bcc.joined(separator: ", "))
             _showCcBcc = State(initialValue: !draft.cc.isEmpty || !draft.bcc.isEmpty)
             _subjectText = State(initialValue: draft.subject ?? "")
-            _bodyText = State(initialValue: draft.text ?? "")
+            _bodyText = State(initialValue: draft.editableBody)
             _existingDraftAttachments = State(initialValue: draft.attachments)
             _draftID = State(initialValue: draft.id)
             _draftStatus = State(initialValue: "Resumed from Resend Drafts")

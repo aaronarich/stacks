@@ -6,6 +6,21 @@ struct InboxPicker: View {
 
     var body: some View {
         Menu {
+            if model.inboxes.count > 1 {
+                Button {
+                    Task { await model.switchInbox(to: AppModel.allInboxesID) }
+                } label: {
+                    let unread = model.inboxes.reduce(0) { $0 + $1.unread }
+                    let label = unread > 0 ? "All Inboxes (\(unread))" : "All Inboxes"
+                    if model.isUnified {
+                        Label(label, systemImage: "checkmark")
+                    } else {
+                        Text(label)
+                    }
+                }
+                Divider()
+            }
+
             ForEach(model.inboxes) { inbox in
                 Button {
                     Task { await model.switchInbox(to: inbox.id) }
@@ -18,19 +33,20 @@ struct InboxPicker: View {
                 }
             }
 
-            if let current = model.selectedInbox {
+            if let currentID = model.selectedInboxID {
+                let currentName = model.isUnified ? "All Inboxes" : (model.selectedInbox?.displayName ?? "this inbox")
                 Divider()
-                if model.defaultInboxID == current.id {
-                    Button("Stop Opening to \(current.displayName)") { model.defaultInboxID = nil }
+                if model.defaultInboxID == currentID {
+                    Button("Stop Opening to \(currentName)") { model.defaultInboxID = nil }
                 } else {
-                    Button("Always Open to \(current.displayName)") { model.defaultInboxID = current.id }
+                    Button("Always Open to \(currentName)") { model.defaultInboxID = currentID }
                 }
             }
         } label: {
-            Label(model.selectedInbox?.displayName ?? "Inbox", systemImage: "tray.2")
+            Label(model.isUnified ? "All Inboxes" : (model.selectedInbox?.displayName ?? "Inbox"), systemImage: "tray.2")
                 .labelStyle(.titleAndIcon)
         }
-        .help("Switch inbox (⌘1–⌘9)")
+        .help("Switch inbox (⌥⌘0, ⌘1–⌘9)")
     }
 
     private func title(for inbox: Inbox) -> String {

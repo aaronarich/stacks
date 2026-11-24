@@ -16,7 +16,7 @@ struct TodoBoard: View {
     @Binding var selectedThreadID: String?
 
     var body: some View {
-        let inboxID = model.selectedInboxID
+        let inboxID = model.isUnified ? nil : model.selectedInboxID
 
         ScrollView(.horizontal) {
             HStack(alignment: .top, spacing: 14) {
@@ -135,7 +135,7 @@ struct TodoBoard: View {
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                 }
-                if stage == .suggested, let inboxID = model.selectedInboxID {
+                if stage == .suggested, let inboxID = model.inboxID(for: item.id) ?? item.record.inboxID {
                     HStack(spacing: 12) {
                         if actions.working.contains(item.id) {
                             ProgressView().controlSize(.mini)

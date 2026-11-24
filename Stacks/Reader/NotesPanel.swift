@@ -64,7 +64,7 @@ struct NotesPanel: View {
             HStack(alignment: .firstTextBaseline) {
                 Image(systemName: "note.text").foregroundStyle(.secondary)
                 if !note.text.isEmpty {
-                    Text(note.text)
+                    Text(NoteText.linkified(note.text))
                         .textSelection(.enabled)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 } else {
@@ -149,6 +149,27 @@ struct NotesPanel: View {
         draft = ""
         pendingFiles = []
         isAdding = false
+    }
+}
+
+/// Turns http(s) and mailto URLs inside plain note text into clickable links.
+nonisolated enum NoteText {
+    private static let linkDetector = try? NSDataDetector(types: NSTextCheckingResult.CheckingType.link.rawValue)
+
+    static func linkified(_ text: String) -> AttributedString {
+        var result = AttributedString(text)
+        guard let detector = linkDetector else { return result }
+        let nsRange = NSRange(text.startIndex..<text.endIndex, in: text)
+        for match in detector.matches(in: text, range: nsRange) {
+            guard let url = match.url,
+                  let scheme = url.scheme?.lowercased(),
+                  ["http", "https", "mailto"].contains(scheme),
+                  let stringRange = Range(match.range, in: text),
+                  let attributedRange = Range(stringRange, in: result) else { continue }
+            result[attributedRange].link = url
+            result[attributedRange].underlineStyle = .single
+        }
+        return result
     }
 }
 

@@ -56,6 +56,33 @@ struct LaneChips: View {
     }
 }
 
+/// Subtle mailbox pill shown only in unified ("All Inboxes") mode so you can see at a glance
+/// which Resend inbox a card, row, draft, or open email belongs to.
+struct InboxBadge: View {
+    let label: String
+    let colorHex: String
+    var fullAddress: String? = nil
+
+    private var color: Color { Color(hex: colorHex) }
+
+    var body: some View {
+        HStack(spacing: 4) {
+            Circle()
+                .fill(color)
+                .frame(width: 5.5, height: 5.5)
+            Text(label)
+                .lineLimit(1)
+        }
+        .font(.system(size: 10.5, weight: .semibold, design: .rounded))
+        .foregroundStyle(.primary.opacity(0.82))
+        .padding(.horizontal, 6.5)
+        .padding(.vertical, 2)
+        .background(color.opacity(0.14), in: Capsule())
+        .fixedSize()
+        .help(fullAddress ?? label)
+    }
+}
+
 /// One email in a list: who it's from and what about, then the lane it's in, a short note
 /// about it, when it came, and whatever the list adds at the end (a way back to Inbox).
 struct MailRow<Accessory: View>: View {
@@ -83,10 +110,19 @@ struct MailRow<Accessory: View>: View {
             }
 
             VStack(alignment: .leading, spacing: 3) {
-                Text(model.senderName(of: thread))
-                    .font(.subheadline.weight(thread.read ? .medium : .bold))
-                    .foregroundStyle(thread.read ? .secondary : .primary)
-                    .lineLimit(1)
+                HStack(spacing: 6) {
+                    Text(model.senderName(of: thread))
+                        .font(.subheadline.weight(thread.read ? .medium : .bold))
+                        .foregroundStyle(thread.read ? .secondary : .primary)
+                        .lineLimit(1)
+                    if let badge = model.inboxBadge(for: model.inboxID(for: thread.id)) {
+                        InboxBadge(
+                            label: badge.label,
+                            colorHex: badge.colorHex,
+                            fullAddress: model.inbox(for: thread.id)?.emailAddress
+                        )
+                    }
+                }
                 Text(thread.subject?.isEmpty == false ? thread.subject! : "(no subject)")
                     .font(.callout.weight(thread.read ? .regular : .semibold))
                     .foregroundStyle(thread.read ? .secondary : .primary)

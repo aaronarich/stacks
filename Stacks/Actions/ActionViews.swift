@@ -31,7 +31,7 @@ struct ActionChip: View {
                 if !record.isAdded {
                     if actions.working.contains(thread.id) {
                         ProgressView().controlSize(.mini)
-                    } else if let inboxID = model.selectedInboxID {
+                    } else if let inboxID = model.inboxID(for: thread.id) {
                         Button(suggestion.kind.goesToCalendar ? "Add to Calendar" : "Remind Me") {
                             Task { await actions.add(threadID: thread.id, inboxID: inboxID, app: model) }
                         }
@@ -78,7 +78,9 @@ struct ActionPanel: View {
             }
         }
         .task(id: threadID) {
-            if actions.record(for: threadID) == nil, inboxID == model.selectedInboxID, let thread = model.thread(threadID) {
+            if actions.record(for: threadID) == nil,
+               (inboxID == model.selectedInboxID || model.isUnified),
+               let thread = model.thread(threadID) {
                 await actions.read(thread, inboxID: inboxID, app: model)
             }
         }

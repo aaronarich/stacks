@@ -41,6 +41,8 @@ struct SettingsView: View {
                             Task { await model.switchInbox(to: id) }
                         }
                     )) {
+                        Text("All Inboxes").tag(AppModel.allInboxesID)
+                        Divider()
                         ForEach(model.inboxes) { inbox in
                             Text(inbox.displayName).tag(inbox.id)
                         }
@@ -51,6 +53,7 @@ struct SettingsView: View {
                         set: { model.defaultInboxID = $0.isEmpty ? nil : $0 }
                     )) {
                         Text("Last used inbox").tag("")
+                        Text("All Inboxes").tag(AppModel.allInboxesID)
                         Divider()
                         ForEach(model.inboxes) { inbox in
                             Text(inbox.displayName).tag(inbox.id)

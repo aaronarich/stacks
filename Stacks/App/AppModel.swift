@@ -44,6 +44,8 @@ enum RefreshInterval: Int, CaseIterable, Identifiable {
 final class AppModel {
     /// Labels whose names start with this are Stacks bookkeeping (e.g. "stacks/triaged"), not lanes.
     static let reservedLabelPrefix = "stacks/"
+    /// Sentinel inbox ID representing the unified "All Inboxes" view across every connected mailbox.
+    static let allInboxesID = "__all_inboxes__"
     private static let selectedInboxKey = "selectedInboxID"
     private static let defaultInboxKey = "defaultInboxID"
     static let autoSortKey = "autoSortNewMail"
@@ -95,6 +97,8 @@ final class AppModel {
     /// Unsent drafts stored in Resend for the selected inbox.
     private(set) var drafts: [InboxDraft] = []
     private(set) var loadingDrafts = false
+    private(set) var draftsError: String?
+    @ObservationIgnored private var draftsRefreshRequested = false
     /// Incremented after sending a reply/forward so any open reader reloads live messages.
     private(set) var threadReloadToken: [String: Int] = [:]
 
@@ -123,6 +127,18 @@ final class AppModel {
     @ObservationIgnored private var emailMemory: [String: CachedThreadEmails] = [:]
     @ObservationIgnored private var prefetchTask: Task<Void, Never>?
 
+    // MARK: Unified ("All Inboxes") ownership maps
+
+    /// Which Resend inbox owns each loaded thread (board, folder, search). Used in unified mode.
+    private(set) var threadInboxID: [String: String] = [:]
+    /// Which Resend inbox owns each loaded draft. Used in unified mode.
+    private(set) var draftInboxID: [String: String] = [:]
+    /// Each inbox's raw Resend labels in unified mode, so moves map merged lane names back to the
+    /// thread's own inbox label ID.
+    private(set) var labelsByInbox: [String: [InboxLabel]] = [:]
+    /// Per-inbox annotations when in unified mode, so notes still save under the right inbox.
+    private var annotationsByInbox: [String: Annotations] = [:]
+
     init() {
         let key = Keychain.read(.resendAPIKey)
         client = key.map { ResendClient(apiKey: $0) }
@@ -140,15 +156,57 @@ final class AppModel {
     }
 
     private func restoreLocal(inboxID: String?) {
+        folderThreads = [:]
+        drafts = []
+        draftsError = nil
+        decisions = [:]
+        offBoard = [:]
+        threadInboxID = [:]
+        draftInboxID = [:]
+        labelsByInbox = [:]
+        annotationsByInbox = [:]
+
+        if inboxID == Self.allInboxesID, inboxes.count > 1 {
+            var allLabels: [InboxLabel] = []
+            var allThreads: [ThreadSummary] = []
+            var mergedNames: [String: String] = [:]
+            var combinedAnnotations = Annotations()
+            for inbox in inboxes {
+                if let snapshot = LocalStore.loadBoard(inboxID: inbox.id) {
+                    labelsByInbox[inbox.id] = snapshot.labels
+                    allLabels += snapshot.labels
+                    for thread in snapshot.threads {
+                        threadInboxID[thread.id] = inbox.id
+                        allThreads.append(thread)
+                    }
+                }
+                for (address, name) in LocalStore.loadSenderNames(inboxID: inbox.id) {
+                    mergedNames[address] = name
+                }
+                let inboxNotes = AnnotationStore.load(inboxID: inbox.id)
+                annotationsByInbox[inbox.id] = inboxNotes
+                combinedAnnotations.notes += inboxNotes.notes
+                combinedAnnotations.merges += inboxNotes.merges
+            }
+            labels = allLabels
+            threads = allThreads.sorted { $0.receivedAt > $1.receivedAt }
+            senderNames = mergedNames
+            annotations = combinedAnnotations
+            triageMemory = LocalStore.loadTriageMemory(inboxID: Self.allInboxesID)
+            stats = LocalStore.loadStats(inboxID: Self.allInboxesID) ?? MailStats()
+            prefetchEmails(inboxID: Self.allInboxesID)
+            return
+        }
+
         let snapshot = inboxID.flatMap(LocalStore.loadBoard(inboxID:))
         labels = snapshot?.labels ?? []
         threads = snapshot?.threads ?? []
+        if let inboxID {
+            labelsByInbox[inboxID] = labels
+            for thread in threads { threadInboxID[thread.id] = inboxID }
+        }
         triageMemory = inboxID.map(LocalStore.loadTriageMemory(inboxID:)) ?? TriageMemory()
         senderNames = inboxID.map(LocalStore.loadSenderNames(inboxID:)) ?? [:]
-        folderThreads = [:]
-        drafts = []
-        decisions = [:]
-        offBoard = [:]
         annotations = inboxID.map(AnnotationStore.load(inboxID:)) ?? Annotations()
         if let inboxID, let saved = LocalStore.loadStats(inboxID: inboxID) {
             stats = saved
@@ -166,7 +224,7 @@ final class AppModel {
     /// Folds in what the other device saved to iCloud. Runs when an inbox loads and whenever
     /// iCloud delivers a change.
     func mergeFromCloud() {
-        guard hasResendKey, let inboxID = selectedInboxID else { return }
+        guard hasResendKey, !isUnified, let inboxID = selectedInboxID else { return }
 
         if let remote = CloudStore.laneSettings(inboxID: inboxID) {
             let merged = laneSettings.merged(with: remote)
@@ -205,13 +263,30 @@ final class AppModel {
         }
     }
 
-    private func saveAnnotations() {
-        guard let selectedInboxID else { return }
+    private func saveAnnotations(for threadID: String? = nil) {
+        if isUnified, let threadID, let owner = inboxID(for: threadID) {
+            var perInbox = annotationsByInbox[owner] ?? AnnotationStore.load(inboxID: owner)
+            perInbox.notes = annotations.notes.filter { self.inboxID(for: $0.threadID) == owner }
+            perInbox.deletedNotes = annotations.deletedNotes
+            annotationsByInbox[owner] = perInbox
+            AnnotationStore.save(perInbox, inboxID: owner)
+            CloudStore.setAnnotations(perInbox, inboxID: owner)
+            return
+        }
+        guard let selectedInboxID, !isUnified else { return }
         AnnotationStore.save(annotations, inboxID: selectedInboxID)
         CloudStore.setAnnotations(annotations, inboxID: selectedInboxID)
     }
 
     private func saveBoard() {
+        if isUnified {
+            for inbox in inboxes {
+                let inboxThreads = threads.filter { threadInboxID[$0.id] == inbox.id }
+                let inboxLabels = labelsByInbox[inbox.id] ?? []
+                LocalStore.saveBoard(BoardSnapshot(labels: inboxLabels, threads: inboxThreads, savedAt: .now), inboxID: inbox.id)
+            }
+            return
+        }
         guard let selectedInboxID else { return }
         LocalStore.saveBoard(BoardSnapshot(labels: labels, threads: threads, savedAt: .now), inboxID: selectedInboxID)
     }
@@ -229,9 +304,107 @@ final class AppModel {
 
     // MARK: Derived state
 
-    var selectedInbox: Inbox? { inboxes.first { $0.id == selectedInboxID } }
+    /// True when viewing all connected mailboxes merged together on one board.
+    var isUnified: Bool { selectedInboxID == Self.allInboxesID && inboxes.count > 1 }
+
+    var selectedInbox: Inbox? { isUnified ? nil : inboxes.first { $0.id == selectedInboxID } }
+
+    /// A concrete inbox ID suitable for starting a brand-new message (defaults to the first inbox in unified mode).
+    var composeDefaultInboxID: String? { isUnified ? inboxes.first?.id : selectedInboxID }
+
+    /// The Resend inbox that owns a given thread (resolves per-thread in unified mode).
+    func inboxID(for threadID: String) -> String? {
+        if isUnified { return threadInboxID[threadID] }
+        return selectedInboxID
+    }
+
+    /// The `Inbox` object that owns a given thread.
+    func inbox(for threadID: String) -> Inbox? {
+        guard let id = inboxID(for: threadID) else { return nil }
+        return inboxes.first { $0.id == id }
+    }
+
+    /// The Resend inbox that owns a given draft.
+    func inboxID(forDraft draftID: String) -> String? {
+        if isUnified { return draftInboxID[draftID] }
+        return selectedInboxID
+    }
+
+    /// The `Inbox` object that owns a given draft.
+    func inbox(forDraft draftID: String) -> Inbox? {
+        guard let id = inboxID(forDraft: draftID) else { return nil }
+        return inboxes.first { $0.id == id }
+    }
+
+    /// Short label & palette index for subtle mailbox pills in unified mode. `nil` in single-inbox mode.
+    func inboxBadge(for inboxID: String?) -> (label: String, colorHex: String)? {
+        guard isUnified, let inboxID,
+              let index = inboxes.firstIndex(where: { $0.id == inboxID }) else { return nil }
+        let inbox = inboxes[index]
+        let short: String
+        if let name = inbox.name, !name.isEmpty {
+            short = name
+        } else if let local = inbox.emailAddress.split(separator: "@").first, !local.isEmpty {
+            short = String(local)
+        } else {
+            short = inbox.emailAddress
+        }
+        let palette = ["#38A3FF", "#A855F7", "#22C55E", "#F97316", "#EC4899", "#14B8A6"]
+        return (short, palette[index % palette.count])
+    }
+
+    private static let unifiedLanePrefix = "unified:"
+
+    private static func unifiedLaneID(forName name: String) -> String {
+        unifiedLanePrefix + name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    }
+
+    /// Maps every raw Resend label ID to its lane ID (identity in single-inbox mode; canonical
+    /// name-based ID in unified mode so matching lanes across mailboxes share one column).
+    private var labelToLaneID: [String: String] {
+        var map: [String: String] = [:]
+        if isUnified {
+            for label in labels where !label.name.lowercased().hasPrefix(Self.reservedLabelPrefix) {
+                map[label.id] = Self.unifiedLaneID(forName: label.name)
+            }
+        } else {
+            for label in labels where !label.name.lowercased().hasPrefix(Self.reservedLabelPrefix) {
+                map[label.id] = label.id
+            }
+        }
+        return map
+    }
 
     var lanes: [Lane] {
+        if isUnified {
+            var seen = Set<String>()
+            var grouped: [Lane] = []
+            // Preserve each inbox's saved lane order while merging lanes with matching names.
+            for inbox in inboxes {
+                let settings = LaneSettingsStore.load(inboxID: inbox.id)
+                let inboxLabels = (labelsByInbox[inbox.id] ?? [])
+                    .filter { !$0.name.lowercased().hasPrefix(Self.reservedLabelPrefix) }
+                    .sorted { a, b in
+                        let ia = settings.order.firstIndex(of: a.id) ?? .max
+                        let ib = settings.order.firstIndex(of: b.id) ?? .max
+                        return ia != ib ? ia < ib : a.createdAt < b.createdAt
+                    }
+                for label in inboxLabels {
+                    let id = Self.unifiedLaneID(forName: label.name)
+                    if seen.insert(id).inserted {
+                        let desc = laneSettings.descriptions[id] ?? settings.descriptions[label.id] ?? ""
+                        grouped.append(Lane(id: id, name: label.name, colorHex: label.color, description: desc))
+                    }
+                }
+            }
+            let unifiedOrder = laneSettings.order
+            if unifiedOrder.isEmpty { return grouped }
+            return grouped.sorted { a, b in
+                let ia = unifiedOrder.firstIndex(of: a.id) ?? .max
+                let ib = unifiedOrder.firstIndex(of: b.id) ?? .max
+                return ia != ib ? ia < ib : false
+            }
+        }
         let order = laneSettings.order
         return labels
             .filter { !$0.name.lowercased().hasPrefix(Self.reservedLabelPrefix) }
@@ -255,8 +428,8 @@ final class AppModel {
 
     var hasUnsortedMail: Bool {
         if annotations.merges.isEmpty {
-            let laneIDs = Set(lanes.map(\.id))
-            return threads.contains { thread in !thread.labels.contains { laneIDs.contains($0.id) } }
+            let map = labelToLaneID
+            return threads.contains { thread in !thread.labels.contains { map[$0.id] != nil } }
         }
         return !threads(in: .inbox).isEmpty
     }
@@ -276,13 +449,13 @@ final class AppModel {
     /// The cards in a column. A merged group shows as one card: its most recently active thread,
     /// unread if any thread in the group is.
     func threads(in column: Column) -> [ThreadSummary] {
+        let map = labelToLaneID
         let matching: [ThreadSummary]
         switch column {
         case .inbox:
-            let laneIDs = Set(lanes.map(\.id))
-            matching = threads.filter { thread in !thread.labels.contains { laneIDs.contains($0.id) } }
-        case .lane(let labelID):
-            matching = threads.filter { thread in thread.labels.contains { $0.id == labelID } }
+            matching = threads.filter { thread in !thread.labels.contains { map[$0.id] != nil } }
+        case .lane(let laneID):
+            matching = threads.filter { thread in thread.labels.contains { map[$0.id] == laneID } }
         }
         guard !annotations.merges.isEmpty else { return matching }
 
@@ -408,7 +581,7 @@ final class AppModel {
                 id: UUID().uuidString, threadID: threadID, text: text, attachments: attachments, createdAt: .now, modifiedAt: .now
             )
             annotations.notes.append(note)
-            saveAnnotations()
+            saveAnnotations(for: threadID)
             return noteStep(note, title: "Add Note")
         }
     }
@@ -422,7 +595,7 @@ final class AppModel {
     private func removeNote(_ note: ThreadNote) {
         annotations.notes.removeAll { $0.id == note.id }
         annotations.deletedNotes[note.id] = .now
-        saveAnnotations()
+        saveAnnotations(for: note.threadID)
         moveNoteFiles(note.attachments, aside: true)
     }
 
@@ -435,7 +608,7 @@ final class AppModel {
         )
         annotations.notes.append(restored)
         annotations.notes.sort { ($0.createdAt, $0.id) < ($1.createdAt, $1.id) }
-        saveAnnotations()
+        saveAnnotations(for: note.threadID)
         moveNoteFiles(note.attachments, aside: false)
         return noteStep(restored, title: title)
     }
@@ -461,8 +634,8 @@ final class AppModel {
 
     /// The lane a thread currently sits in.
     func column(of thread: ThreadSummary) -> Column {
-        let laneIDs = Set(lanes.map(\.id))
-        return thread.labels.first { laneIDs.contains($0.id) }.map { .lane($0.id) } ?? .inbox
+        let map = labelToLaneID
+        return thread.labels.compactMap { map[$0.id] }.first.map { .lane($0) } ?? .inbox
     }
 
     // MARK: Setup
@@ -499,10 +672,16 @@ final class AppModel {
         hasResendKey = false
         inboxes = []
         labels = []
+        labelsByInbox = [:]
         threads = []
+        threadInboxID = [:]
+        drafts = []
+        draftInboxID = [:]
+        draftsError = nil
         decisions = [:]
         triageMemory = TriageMemory()
         annotations = Annotations()
+        annotationsByInbox = [:]
         offBoard = [:]
         prefetchTask?.cancel()
         emailMemory = [:]
@@ -549,17 +728,40 @@ final class AppModel {
     private func performRefresh(_ client: ResendClient) async {
         do {
             inboxes = try await client.listInboxes()
-            if selectedInboxID == nil || !inboxes.contains(where: { $0.id == selectedInboxID }) {
+            if selectedInboxID == nil || (selectedInboxID != Self.allInboxesID && !inboxes.contains(where: { $0.id == selectedInboxID })) {
+                selectInbox(inboxes.first?.id)
+            } else if selectedInboxID == Self.allInboxesID, inboxes.count <= 1 {
                 selectInbox(inboxes.first?.id)
             }
             guard let inboxID = selectedInboxID else { return }
 
+            if isUnified {
+                await performUnifiedRefresh(client)
+                return
+            }
+
             async let fetchedLabels = client.listLabels(inboxID: inboxID)
             async let fetchedThreads = client.recentThreads(inboxID: inboxID)
-            let (newLabels, newThreads) = try await (fetchedLabels, fetchedThreads)
+            async let fetchedDrafts: Result<[InboxDraft], Error> = {
+                do { return .success(try await client.listDrafts(inboxID: inboxID)) }
+                catch { return .failure(error) }
+            }()
+            let (newLabels, newThreads, draftResult) = try await (fetchedLabels, fetchedThreads, fetchedDrafts)
             guard inboxID == selectedInboxID else { return }
             labels = newLabels
+            labelsByInbox = [inboxID: newLabels]
             threads = newThreads
+            threadInboxID = Dictionary(uniqueKeysWithValues: newThreads.map { ($0.id, inboxID) })
+            switch draftResult {
+            case .success(let list):
+                drafts = Self.sortedDrafts(list)
+                draftInboxID = Dictionary(uniqueKeysWithValues: list.map { ($0.id, inboxID) })
+                draftsError = nil
+            case .failure(let error) where !(error is CancellationError):
+                draftsError = error.localizedDescription
+            case .failure:
+                break
+            }
             lastRefreshed = .now
             didRefresh(inboxID: inboxID)
         } catch is CancellationError {
@@ -567,6 +769,93 @@ final class AppModel {
         } catch {
             errorMessage = error.localizedDescription
         }
+    }
+
+    private func performUnifiedRefresh(_ client: ResendClient) async {
+        let targets = inboxes
+        struct InboxBatch: Sendable {
+            let inboxID: String
+            let labels: [InboxLabel]
+            let threads: [ThreadSummary]
+            let drafts: Result<[InboxDraft], Error>
+        }
+        var batches: [InboxBatch] = []
+        var firstError: Error?
+
+        await withTaskGroup(of: Result<InboxBatch, Error>.self) { group in
+            for inbox in targets {
+                group.addTask {
+                    do {
+                        async let labels = client.listLabels(inboxID: inbox.id)
+                        async let threads = client.recentThreads(inboxID: inbox.id)
+                        async let drafts: Result<[InboxDraft], Error> = {
+                            do { return .success(try await client.listDrafts(inboxID: inbox.id)) }
+                            catch { return .failure(error) }
+                        }()
+                        return .success(InboxBatch(
+                            inboxID: inbox.id,
+                            labels: try await labels,
+                            threads: try await threads,
+                            drafts: await drafts
+                        ))
+                    } catch {
+                        return .failure(error)
+                    }
+                }
+            }
+            for await result in group {
+                switch result {
+                case .success(let batch): batches.append(batch)
+                case .failure(let error) where !(error is CancellationError):
+                    if firstError == nil { firstError = error }
+                case .failure: break
+                }
+            }
+        }
+
+        guard selectedInboxID == Self.allInboxesID else { return }
+        if batches.isEmpty, let firstError {
+            errorMessage = firstError.localizedDescription
+            return
+        }
+
+        var allLabels: [InboxLabel] = []
+        var allThreads: [ThreadSummary] = []
+        var allDrafts: [InboxDraft] = []
+        var newLabelsByInbox: [String: [InboxLabel]] = [:]
+        var newThreadInbox = threadInboxID
+        var newDraftInbox: [String: String] = [:]
+        var draftError: String?
+
+        for batch in batches {
+            newLabelsByInbox[batch.inboxID] = batch.labels
+            allLabels += batch.labels
+            for thread in batch.threads {
+                newThreadInbox[thread.id] = batch.inboxID
+                allThreads.append(thread)
+            }
+            switch batch.drafts {
+            case .success(let list):
+                for draft in list {
+                    newDraftInbox[draft.id] = batch.inboxID
+                    allDrafts.append(draft)
+                }
+            case .failure(let error) where !(error is CancellationError):
+                draftError = draftError ?? error.localizedDescription
+            case .failure:
+                break
+            }
+        }
+
+        labels = allLabels
+        labelsByInbox = newLabelsByInbox
+        threads = allThreads.sorted { $0.receivedAt > $1.receivedAt }
+        threadInboxID = newThreadInbox
+        drafts = Self.sortedDrafts(allDrafts)
+        draftInboxID = newDraftInbox
+        draftsError = allDrafts.isEmpty ? draftError : nil
+        lastRefreshed = .now
+        didRefresh(inboxID: Self.allInboxesID)
     }
 
     /// Saves the fresh board, forgets threads that left it, and sorts whatever arrived.
@@ -577,8 +866,10 @@ final class AppModel {
 
         let loaded = Set(threads.map(\.id))
         offBoard = offBoard.filter { !loaded.contains($0.key) }
-        emailMemory = emailMemory.filter { key, _ in
-            !key.hasPrefix("\(inboxID)/") || loaded.contains(String(key.dropFirst(inboxID.count + 1)))
+        if !isUnified {
+            emailMemory = emailMemory.filter { key, _ in
+                !key.hasPrefix("\(inboxID)/") || loaded.contains(String(key.dropFirst(inboxID.count + 1)))
+            }
         }
         prefetchEmails(inboxID: inboxID)
         if triageMemory.handled == nil {
@@ -590,14 +881,15 @@ final class AppModel {
         }
         saveTriageMemory()
 
-        Task.detached(priority: .utility) {
-            LocalStore.pruneThreadEmails(inboxID: inboxID, keeping: loaded)
+        if !isUnified {
+            Task.detached(priority: .utility) {
+                LocalStore.pruneThreadEmails(inboxID: inboxID, keeping: loaded)
+            }
         }
         if autoSortEnabled {
             Task { await sortNewMail() }
         }
         Task { await expireOldMail() }
-        Task { await loadDrafts(quiet: true) }
     }
 
     /// A thread's messages. Served from disk while the thread is unchanged since they were saved;
@@ -622,7 +914,7 @@ final class AppModel {
     }
 
     private func learnSenderNames(from emails: [ThreadEmail], inboxID: String) {
-        guard inboxID == selectedInboxID else { return }
+        guard inboxID == selectedInboxID || isUnified else { return }
         var names = senderNames
         // Oldest first, so the name on the latest email wins if a sender changed theirs.
         for email in emails where email.direction == "inbound" {
@@ -635,10 +927,11 @@ final class AppModel {
 
     /// A thread's messages if they're already in memory and current: no waiting, no spinner.
     func readyEmails(in threadID: String, inboxID: String? = nil) -> [ThreadEmail]? {
-        guard let inboxID = inboxID ?? selectedInboxID, inboxID == selectedInboxID else { return nil }
         var all: [ThreadEmail] = []
         for id in members(of: threadID) {
-            guard let summary = thread(id), let held = emailMemory["\(inboxID)/\(id)"], held.matches(summary) else { return nil }
+            guard let owner = inboxID ?? self.inboxID(for: id),
+                  let summary = thread(id),
+                  let held = emailMemory["\(owner)/\(id)"], held.matches(summary) else { return nil }
             all += held.emails
         }
         return all.sorted { $0.receivedAt < $1.receivedAt }
@@ -649,17 +942,21 @@ final class AppModel {
     /// you open it. Only Resend is contacted: no images are fetched, so no sender sees anything.
     private func prefetchEmails(inboxID: String) {
         prefetchTask?.cancel()
-        let ids = threads.map(\.id).filter { emailMemory["\(inboxID)/\($0)"] == nil }
+        let ids: [(threadID: String, ownerID: String)] = threads.compactMap { thread in
+            let owner = isUnified ? (threadInboxID[thread.id] ?? "") : inboxID
+            guard !owner.isEmpty, emailMemory["\(owner)/\(thread.id)"] == nil else { return nil }
+            return (thread.id, owner)
+        }
         guard !ids.isEmpty else { return }
         prefetchTask = Task { [weak self] in
             // A few at a time: well under Resend's 10 requests a second, and room for your own clicks.
             await withTaskGroup(of: Void.self) { group in
                 var next = ids.makeIterator()
                 func start() {
-                    guard let id = next.next() else { return }
+                    guard let pair = next.next() else { return }
                     group.addTask { [weak self] in
                         guard !Task.isCancelled, let self, await self.selectedInboxID == inboxID else { return }
-                        _ = try? await self.emailsOfOne(id, inboxID: inboxID)
+                        _ = try? await self.emailsOfOne(pair.threadID, inboxID: pair.ownerID)
                     }
                 }
                 for _ in 0..<3 { start() }
@@ -672,9 +969,9 @@ final class AppModel {
     }
 
     private func emailsOfOne(_ threadID: String, inboxID: String?, forceRefresh: Bool = false) async throws -> [ThreadEmail] {
-        guard let client, let inboxID = inboxID ?? selectedInboxID else { return [] }
+        guard let client, let inboxID = inboxID ?? self.inboxID(for: threadID) else { return [] }
         let key = "\(inboxID)/\(threadID)"
-        let summary = inboxID == selectedInboxID ? thread(threadID) : nil
+        let summary = (inboxID == selectedInboxID || isUnified) ? thread(threadID) : nil
         if !forceRefresh, let held = emailMemory[key], let summary, held.matches(summary) { return held.emails }
         // Decoding a saved thread can take a moment for long HTML; keep it off the main thread.
         let cached: CachedThreadEmails? = if forceRefresh {
@@ -785,12 +1082,31 @@ final class AppModel {
 
     /// `example` is the filing the sorter learned from this move, if it learned one.
     private func moveOne(threadID: String, to column: Column, byUser: Bool) async -> (moved: Bool, example: FilingExample?) {
-        guard let client, let inboxID = selectedInboxID, let original = thread(threadID) else { return (false, nil) }
+        guard let client, let inboxID = inboxID(for: threadID), let original = thread(threadID) else { return (false, nil) }
 
-        let laneIDs = Set(lanes.map(\.id))
-        var newLabels = original.labels.filter { !laneIDs.contains($0.id) }
-        if case .lane(let labelID) = column, let label = labels.first(where: { $0.id == labelID }) {
-            newLabels.append(label.asThreadLabel)
+        let map = labelToLaneID
+        var newLabels = original.labels.filter { map[$0.id] == nil }
+        if case .lane(let targetLaneID) = column {
+            if isUnified {
+                let inboxLabels = labelsByInbox[inboxID] ?? []
+                if let match = inboxLabels.first(where: { Self.unifiedLaneID(forName: $0.name) == targetLaneID }) {
+                    newLabels.append(match.asThreadLabel)
+                } else if let targetLane = lane(targetLaneID) {
+                    // This mailbox doesn't have a matching label yet; create it so the card can land there.
+                    do {
+                        let newID = try await client.createLabel(inboxID: inboxID, name: targetLane.name, color: targetLane.colorHex)
+                        let created = InboxLabel(id: newID, name: targetLane.name, color: targetLane.colorHex, createdAt: .now)
+                        labelsByInbox[inboxID, default: []].append(created)
+                        labels.append(created)
+                        newLabels.append(created.asThreadLabel)
+                    } catch {
+                        errorMessage = "Couldn't create lane '\(targetLane.name)' in that inbox. \(error.localizedDescription)"
+                        return (false, nil)
+                    }
+                }
+            } else if let label = labels.first(where: { $0.id == targetLaneID }) {
+                newLabels.append(label.asThreadLabel)
+            }
         }
         guard Set(newLabels.map(\.id)) != Set(original.labels.map(\.id)) else { return (false, nil) }
 
@@ -800,7 +1116,7 @@ final class AppModel {
             updateThread(threadID) { $0.labels = confirmed }
             saveBoard()
             var example: FilingExample?
-            if byUser, inboxID == selectedInboxID {
+            if byUser, inboxID == selectedInboxID || isUnified {
                 var laneID: String?
                 if case .lane(let id) = column { laneID = id }
                 if let sender = original.sender?.address, !sender.isEmpty {
@@ -845,7 +1161,7 @@ final class AppModel {
     }
 
     private func setReadOne(_ read: Bool, threadID: String) async -> Bool {
-        guard let client, let inboxID = selectedInboxID, let original = thread(threadID), original.read != read else { return false }
+        guard let client, let inboxID = inboxID(for: threadID), let original = thread(threadID), original.read != read else { return false }
         updateThread(threadID) { $0.read = read }
         do {
             try await client.updateThread(inboxID: inboxID, threadID: threadID, read: read)
@@ -988,13 +1304,37 @@ final class AppModel {
 
     /// Loads (or reloads) Sent, Archive, Spam or Trash for browsing.
     func loadFolder(_ folder: Folder) async {
-        guard let client, let inboxID = selectedInboxID, !loadingFolders.contains(folder) else { return }
+        guard let client, let active = selectedInboxID, !loadingFolders.contains(folder) else { return }
         loadingFolders.insert(folder)
         defer { loadingFolders.remove(folder) }
         do {
-            let found = try await client.recentThreads(inboxID: inboxID, folders: [folder], maxPages: 2)
-            guard inboxID == selectedInboxID else { return }
-            folderThreads[folder] = found
+            if isUnified {
+                let targets = inboxes
+                var merged: [ThreadSummary] = []
+                var ownership = threadInboxID
+                await withTaskGroup(of: (String, [ThreadSummary])?.self) { group in
+                    for inbox in targets {
+                        group.addTask {
+                            guard let list = try? await client.recentThreads(inboxID: inbox.id, folders: [folder], maxPages: 2) else { return nil }
+                            return (inbox.id, list)
+                        }
+                    }
+                    for await pair in group {
+                        if let (ownerID, list) = pair {
+                            for item in list { ownership[item.id] = ownerID }
+                            merged += list
+                        }
+                    }
+                }
+                guard selectedInboxID == active else { return }
+                threadInboxID = ownership
+                folderThreads[folder] = merged.sorted { $0.receivedAt > $1.receivedAt }
+            } else {
+                let found = try await client.recentThreads(inboxID: active, folders: [folder], maxPages: 2)
+                guard active == selectedInboxID else { return }
+                for item in found { threadInboxID[item.id] = active }
+                folderThreads[folder] = found
+            }
         } catch is CancellationError {
         } catch {
             errorMessage = "Couldn't load \(folder.title). \(error.localizedDescription)"
@@ -1005,32 +1345,80 @@ final class AppModel {
 
     /// Opens the floating Compose sheet for a new message.
     func openNewCompose(inboxID: String? = nil) {
-        composeRequest = .new(inboxID: inboxID ?? selectedInboxID)
+        composeRequest = .new(inboxID: inboxID ?? composeDefaultInboxID)
     }
 
-    /// Loads unsent drafts stored in Resend for the selected inbox.
+    /// Loads unsent drafts stored in Resend for the selected inbox (or all inboxes in unified mode).
     func loadDrafts(quiet: Bool = false) async {
-        guard let client, let inboxID = selectedInboxID, !loadingDrafts else { return }
+        guard let client, let active = selectedInboxID else { return }
+        if loadingDrafts {
+            draftsRefreshRequested = true
+            return
+        }
         loadingDrafts = true
         defer { loadingDrafts = false }
-        do {
-            let fetched = try await client.listDrafts(inboxID: inboxID)
-            guard inboxID == selectedInboxID else { return }
-            drafts = fetched.sorted {
-                ($0.updatedAt ?? $0.createdAt ?? .distantPast) > ($1.updatedAt ?? $1.createdAt ?? .distantPast)
+        repeat {
+            draftsRefreshRequested = false
+            do {
+                if isUnified {
+                    let targets = inboxes
+                    var merged: [InboxDraft] = []
+                    var ownership: [String: String] = [:]
+                    var firstError: Error?
+                    await withTaskGroup(of: (String, Result<[InboxDraft], Error>).self) { group in
+                        for inbox in targets {
+                            group.addTask {
+                                do { return (inbox.id, .success(try await client.listDrafts(inboxID: inbox.id))) }
+                                catch { return (inbox.id, .failure(error)) }
+                            }
+                        }
+                        for await (ownerID, result) in group {
+                            switch result {
+                            case .success(let list):
+                                for draft in list { ownership[draft.id] = ownerID }
+                                merged += list
+                            case .failure(let error) where !(error is CancellationError):
+                                if firstError == nil { firstError = error }
+                            case .failure: break
+                            }
+                        }
+                    }
+                    guard selectedInboxID == active else { return }
+                    drafts = Self.sortedDrafts(merged)
+                    draftInboxID = ownership
+                    draftsError = merged.isEmpty ? firstError?.localizedDescription : nil
+                    if merged.isEmpty, let firstError, !quiet {
+                        errorMessage = "Couldn't load drafts. \(firstError.localizedDescription)"
+                    }
+                } else {
+                    let fetched = try await client.listDrafts(inboxID: active)
+                    guard active == selectedInboxID else { return }
+                    drafts = Self.sortedDrafts(fetched)
+                    draftInboxID = Dictionary(uniqueKeysWithValues: fetched.map { ($0.id, active) })
+                    draftsError = nil
+                }
+            } catch is CancellationError {
+                return
+            } catch {
+                guard active == selectedInboxID else { return }
+                draftsError = error.localizedDescription
+                if !quiet { errorMessage = "Couldn't load drafts. \(error.localizedDescription)" }
             }
-        } catch is CancellationError {
-        } catch {
-            if !quiet { errorMessage = "Couldn't load drafts. \(error.localizedDescription)" }
+        } while draftsRefreshRequested && active == selectedInboxID
+    }
+
+    private static func sortedDrafts(_ list: [InboxDraft]) -> [InboxDraft] {
+        list.sorted {
+            ($0.updatedAt ?? $0.createdAt ?? .distantPast) > ($1.updatedAt ?? $1.createdAt ?? .distantPast)
         }
     }
 
     /// Fetches a draft's full body from Resend and opens it in the Compose sheet.
     func resumeDraft(_ draft: InboxDraft) async {
-        guard let client, let inboxID = selectedInboxID else { return }
+        guard let client, let inboxID = inboxID(forDraft: draft.id) else { return }
         do {
             let full = try await client.getDraft(inboxID: inboxID, draftID: draft.id)
-            guard inboxID == selectedInboxID else { return }
+            guard inboxID == selectedInboxID || isUnified else { return }
             upsertLocalDraft(full, inboxID: inboxID)
             composeRequest = .draft(full, inboxID: inboxID)
         } catch is CancellationError {
@@ -1053,13 +1441,13 @@ final class AppModel {
         replyToEmailID: String? = nil,
         attachments: [OutgoingAttachment] = []
     ) async throws -> InboxDraft {
-        guard let client, let inboxID = inboxID ?? selectedInboxID else {
+        guard let client, let inboxID = inboxID ?? composeDefaultInboxID else {
             throw ResendError.invalidResponse
         }
         let html = body.isEmpty ? nil : ComposeFormat.html(fromPlainText: body)
-        let saved: InboxDraft
+        let savedID: String
         if let draftID {
-            saved = try await client.updateDraft(
+            savedID = try await client.updateDraft(
                 inboxID: inboxID,
                 draftID: draftID,
                 to: to,
@@ -1071,7 +1459,7 @@ final class AppModel {
                 attachments: attachments.isEmpty ? nil : attachments
             )
         } else {
-            saved = try await client.createDraft(
+            savedID = try await client.createDraft(
                 inboxID: inboxID,
                 to: to,
                 cc: cc,
@@ -1084,20 +1472,38 @@ final class AppModel {
                 attachments: attachments
             )
         }
+        let existingAttachments = draftID.flatMap { id in drafts.first { $0.id == id }?.attachments } ?? []
+        let savedAttachments = attachments.isEmpty
+            ? existingAttachments
+            : attachments.map { InboxDraft.Attachment(filename: $0.filename, contentType: $0.contentType, size: $0.size) }
+        let saved = InboxDraft(
+            id: savedID,
+            type: threadID == nil ? "standalone" : "reply",
+            to: to,
+            cc: cc,
+            bcc: bcc,
+            subject: subject.isEmpty ? nil : subject,
+            html: html,
+            text: body.isEmpty ? nil : body,
+            threadId: threadID,
+            replyToEmailId: replyToEmailID,
+            updatedAt: .now,
+            attachments: savedAttachments
+        )
         upsertLocalDraft(saved, inboxID: inboxID)
         return saved
     }
 
     /// Deletes an unsent draft from Resend.
     func deleteDraft(id: String, inboxID: String? = nil, quiet: Bool = false) async {
-        guard let client, let inboxID = inboxID ?? selectedInboxID else { return }
+        guard let client, let inboxID = inboxID ?? self.inboxID(forDraft: id) else { return }
         let removed = drafts.first { $0.id == id }
-        if inboxID == selectedInboxID { drafts.removeAll { $0.id == id } }
+        if inboxID == selectedInboxID || isUnified { drafts.removeAll { $0.id == id } }
         do {
             try await client.deleteDraft(inboxID: inboxID, draftID: id)
         } catch is CancellationError {
         } catch {
-            if let removed, inboxID == selectedInboxID {
+            if let removed, inboxID == selectedInboxID || isUnified {
                 upsertLocalDraft(removed, inboxID: inboxID)
             }
             if !quiet { errorMessage = "Couldn't delete draft. \(error.localizedDescription)" }
@@ -1116,13 +1522,13 @@ final class AppModel {
         body: String,
         attachments: [OutgoingAttachment]
     ) async throws {
-        guard let client, let inboxID = inboxID ?? selectedInboxID else {
+        guard let client, let inboxID = inboxID ?? composeDefaultInboxID else {
             throw ResendError.invalidResponse
         }
         let html = ComposeFormat.html(fromPlainText: body)
-        let prepared: InboxDraft
+        let preparedID: String
         if let draftID {
-            prepared = try await client.updateDraft(
+            preparedID = try await client.updateDraft(
                 inboxID: inboxID,
                 draftID: draftID,
                 to: to,
@@ -1134,7 +1540,7 @@ final class AppModel {
                 attachments: attachments.isEmpty ? nil : attachments
             )
         } else {
-            prepared = try await client.createDraft(
+            preparedID = try await client.createDraft(
                 inboxID: inboxID,
                 to: to,
                 cc: cc,
@@ -1145,9 +1551,9 @@ final class AppModel {
                 attachments: attachments
             )
         }
-        _ = try await client.sendDraft(inboxID: inboxID, draftID: prepared.id)
-        if inboxID == selectedInboxID {
-            drafts.removeAll { $0.id == prepared.id }
+        _ = try await client.sendDraft(inboxID: inboxID, draftID: preparedID)
+        if inboxID == selectedInboxID || isUnified {
+            drafts.removeAll { $0.id == preparedID }
             if folderThreads[.sent] != nil { Task { await loadFolder(.sent) } }
         }
     }
@@ -1166,7 +1572,7 @@ final class AppModel {
         body: String,
         attachments: [OutgoingAttachment]
     ) async throws {
-        guard let client, let inboxID = inboxID ?? selectedInboxID else {
+        guard let client, let inboxID = inboxID ?? self.inboxID(for: threadID) else {
             throw ResendError.invalidResponse
         }
         let html = ComposeFormat.html(fromPlainText: body)
@@ -1200,7 +1606,7 @@ final class AppModel {
         body: String,
         attachments: [OutgoingAttachment]
     ) async throws {
-        guard let client, let inboxID = inboxID ?? selectedInboxID else {
+        guard let client, let inboxID = inboxID ?? self.inboxID(for: threadID) else {
             throw ResendError.invalidResponse
         }
         let trimmed = body.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1223,7 +1629,8 @@ final class AppModel {
     }
 
     private func upsertLocalDraft(_ draft: InboxDraft, inboxID: String) {
-        guard inboxID == selectedInboxID else { return }
+        guard inboxID == selectedInboxID || isUnified else { return }
+        draftInboxID[draft.id] = inboxID
         drafts.removeAll { $0.id == draft.id }
         drafts.insert(draft, at: 0)
     }
@@ -1231,7 +1638,7 @@ final class AppModel {
     private func didSendInThread(threadID: String, inboxID: String) {
         emailMemory.removeValue(forKey: "\(inboxID)/\(threadID)")
         threadReloadToken[threadID, default: 0] += 1
-        if inboxID == selectedInboxID, folderThreads[.sent] != nil {
+        if (inboxID == selectedInboxID || isUnified), folderThreads[.sent] != nil {
             Task { await loadFolder(.sent) }
         }
     }
@@ -1256,7 +1663,7 @@ final class AppModel {
     }
 
     private func takeOffBoard(threadID: String, to folder: Folder) async -> Removal? {
-        guard let client, let inboxID = selectedInboxID, var moving = thread(threadID), moving.folder != folder else { return nil }
+        guard let client, let inboxID = inboxID(for: threadID), var moving = thread(threadID), moving.folder != folder else { return nil }
         // Wherever it is now (the board, a folder being browsed, or just open from search), it
         // leaves at once and shows up in the folder it's going to, if that one is loaded.
         let boardIndex = threads.firstIndex { $0.id == threadID }
@@ -1286,8 +1693,8 @@ final class AppModel {
     /// Undoes `takeOffBoard`: the thread returns to the folder it came from, and shows again on
     /// the board, in the folder list, or as the search result it was.
     private func putBack(_ removal: Removal) async -> Bool {
-        guard let client, let inboxID = selectedInboxID else { return false }
         let id = removal.thread.id
+        guard let client, let inboxID = inboxID(for: id) else { return false }
         // Keep anything that changed since (read in the Trash list, say), but not where it is.
         let current = thread(id)
         if let current, current.folder == removal.thread.folder { return false }
@@ -1392,7 +1799,7 @@ final class AppModel {
                     needsModel += 1
                     continue
                 } else {
-                    let emails = try await emails(in: thread.id, inboxID: inboxID)
+                    let emails = try await emails(in: thread.id, inboxID: self.inboxID(for: thread.id))
                     guard let email = emails.last(where: { $0.direction == "inbound" }) ?? emails.last else { continue }
                     let sender = EmailAddress(parsing: email.from).address
                     let precedents = triageMemory.examples(relevantTo: sender, validLanes: laneIDs, limit: 12).map { example in
@@ -1530,9 +1937,33 @@ final class AppModel {
 
     /// Searches the text of every email in Inbox and Archive for the words typed.
     func searchMail(_ text: String?, sender: String? = nil, startDate: String? = nil, endDate: String? = nil) async throws -> [ThreadSummary] {
-        guard let client, let inboxID = selectedInboxID else { return [] }
-        let found = try await client.searchThreads(inboxID: inboxID, text: text, sender: sender, startDate: startDate, endDate: endDate)
-        guard inboxID == selectedInboxID else { return [] }
+        guard let client, let active = selectedInboxID else { return [] }
+        if isUnified {
+            let targets = inboxes
+            var merged: [ThreadSummary] = []
+            var seen = Set<String>()
+            await withTaskGroup(of: (String, [ThreadSummary])?.self) { group in
+                for inbox in targets {
+                    group.addTask {
+                        guard let list = try? await client.searchThreads(inboxID: inbox.id, text: text, sender: sender, startDate: startDate, endDate: endDate) else { return nil }
+                        return (inbox.id, list)
+                    }
+                }
+                for await pair in group {
+                    if let (ownerID, list) = pair {
+                        for item in list where seen.insert(item.id).inserted {
+                            threadInboxID[item.id] = ownerID
+                            merged.append(thread(item.id) ?? item)
+                        }
+                    }
+                }
+            }
+            guard selectedInboxID == active else { return [] }
+            return merged.sorted { $0.receivedAt > $1.receivedAt }
+        }
+        let found = try await client.searchThreads(inboxID: active, text: text, sender: sender, startDate: startDate, endDate: endDate)
+        guard active == selectedInboxID else { return [] }
+        for item in found { threadInboxID[item.id] = active }
         // The search index can lag by a minute; the board's copy of a thread is the current one.
         return found.map { thread($0.id) ?? $0 }
     }
@@ -1580,10 +2011,11 @@ final class AppModel {
     }
 
     private func bringBack(_ archived: ThreadSummary) async -> UndoStep? {
-        guard let client, let inboxID = selectedInboxID else { return nil }
+        guard let client, let inboxID = inboxID(for: archived.id) else { return nil }
+        let active = selectedInboxID
         do {
             try await client.updateThread(inboxID: inboxID, threadID: archived.id, folder: .inbox)
-            guard inboxID == selectedInboxID else { return nil }
+            guard selectedInboxID == active else { return nil }
             var thread = self.thread(archived.id) ?? archived
             let from = thread.folder
             let title = from == .spam ? "Not Spam" : "Move to Inbox"
@@ -1615,13 +2047,38 @@ final class AppModel {
     // MARK: Lane management
 
     func createLane(name: String, colorHex: String, description: String) async -> Bool {
-        guard let client, let inboxID = selectedInboxID else { return false }
+        guard let client, let active = selectedInboxID else { return false }
+        if isUnified {
+            do {
+                for inbox in inboxes {
+                    let existing = labelsByInbox[inbox.id]?.first { Self.unifiedLaneID(forName: $0.name) == Self.unifiedLaneID(forName: name) }
+                    if existing == nil {
+                        let newID = try await client.createLabel(inboxID: inbox.id, name: name, color: colorHex)
+                        var perInbox = LaneSettingsStore.load(inboxID: inbox.id)
+                        perInbox.descriptions[newID] = description
+                        LaneSettingsStore.save(perInbox, inboxID: inbox.id)
+                        let fresh = try await client.listLabels(inboxID: inbox.id)
+                        labelsByInbox[inbox.id] = fresh
+                    }
+                }
+                let unifiedID = Self.unifiedLaneID(forName: name)
+                laneSettings.order = lanes.map(\.id).filter { $0 != unifiedID } + [unifiedID]
+                laneSettings.descriptions[unifiedID] = description
+                saveLaneSettings()
+                labels = inboxes.flatMap { labelsByInbox[$0.id] ?? [] }
+                return true
+            } catch {
+                errorMessage = error.localizedDescription
+                return false
+            }
+        }
         do {
-            let id = try await client.createLabel(inboxID: inboxID, name: name, color: colorHex)
+            let id = try await client.createLabel(inboxID: active, name: name, color: colorHex)
             laneSettings.order = lanes.map(\.id) + [id]
             laneSettings.descriptions[id] = description
             saveLaneSettings()
-            labels = try await client.listLabels(inboxID: inboxID)
+            labels = try await client.listLabels(inboxID: active)
+            labelsByInbox[active] = labels
             return true
         } catch {
             errorMessage = error.localizedDescription
@@ -1630,12 +2087,40 @@ final class AppModel {
     }
 
     func updateLane(_ lane: Lane, name: String, colorHex: String, description: String) async -> Bool {
-        guard let client, let inboxID = selectedInboxID else { return false }
+        guard let client, let active = selectedInboxID else { return false }
+        if isUnified {
+            do {
+                let targetKey = Self.unifiedLaneID(forName: lane.name)
+                let newKey = Self.unifiedLaneID(forName: name)
+                for inbox in inboxes {
+                    guard let match = labelsByInbox[inbox.id]?.first(where: { Self.unifiedLaneID(forName: $0.name) == targetKey }) else { continue }
+                    if name != match.name || colorHex.uppercased() != match.color.uppercased() {
+                        try await client.updateLabel(inboxID: inbox.id, labelID: match.id, name: name, color: colorHex)
+                        labelsByInbox[inbox.id] = try await client.listLabels(inboxID: inbox.id)
+                    }
+                    var perInbox = LaneSettingsStore.load(inboxID: inbox.id)
+                    perInbox.descriptions[match.id] = description
+                    LaneSettingsStore.save(perInbox, inboxID: inbox.id)
+                }
+                if targetKey != newKey {
+                    laneSettings.order = laneSettings.order.map { $0 == targetKey ? newKey : $0 }
+                    laneSettings.descriptions[targetKey] = nil
+                }
+                laneSettings.descriptions[newKey] = description
+                saveLaneSettings()
+                labels = inboxes.flatMap { labelsByInbox[$0.id] ?? [] }
+                return true
+            } catch {
+                errorMessage = error.localizedDescription
+                return false
+            }
+        }
         do {
             if name != lane.name || colorHex.uppercased() != lane.colorHex.uppercased() {
-                try await client.updateLabel(inboxID: inboxID, labelID: lane.id, name: name, color: colorHex)
-                labels = try await client.listLabels(inboxID: inboxID)
-                threads = try await client.recentThreads(inboxID: inboxID)
+                try await client.updateLabel(inboxID: active, labelID: lane.id, name: name, color: colorHex)
+                labels = try await client.listLabels(inboxID: active)
+                labelsByInbox[active] = labels
+                threads = try await client.recentThreads(inboxID: active)
             }
             laneSettings.descriptions[lane.id] = description
             saveLaneSettings()
@@ -1648,10 +2133,34 @@ final class AppModel {
 
     /// Deleting the label sends its threads back to Inbox; Resend removes it from every thread.
     func deleteLane(_ lane: Lane) async {
-        guard let client, let inboxID = selectedInboxID else { return }
+        guard let client, let active = selectedInboxID else { return }
+        if isUnified {
+            do {
+                let targetKey = Self.unifiedLaneID(forName: lane.name)
+                var removedLabelIDs = Set<String>()
+                for inbox in inboxes {
+                    guard let match = labelsByInbox[inbox.id]?.first(where: { Self.unifiedLaneID(forName: $0.name) == targetKey }) else { continue }
+                    try await client.deleteLabel(inboxID: inbox.id, labelID: match.id)
+                    removedLabelIDs.insert(match.id)
+                    labelsByInbox[inbox.id]?.removeAll { $0.id == match.id }
+                }
+                labels.removeAll { removedLabelIDs.contains($0.id) }
+                for index in threads.indices {
+                    threads[index].labels.removeAll { removedLabelIDs.contains($0.id) }
+                }
+                laneSettings.order.removeAll { $0 == lane.id }
+                laneSettings.descriptions[lane.id] = nil
+                laneSettings.expiry?[lane.id] = nil
+                saveLaneSettings()
+            } catch {
+                errorMessage = error.localizedDescription
+            }
+            return
+        }
         do {
-            try await client.deleteLabel(inboxID: inboxID, labelID: lane.id)
+            try await client.deleteLabel(inboxID: active, labelID: lane.id)
             labels.removeAll { $0.id == lane.id }
+            labelsByInbox[active] = labels
             for index in threads.indices {
                 threads[index].labels.removeAll { $0.id == lane.id }
             }

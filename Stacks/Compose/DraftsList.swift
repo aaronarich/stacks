@@ -36,6 +36,18 @@ struct DraftsList: View {
 
             if model.loadingDrafts && model.drafts.isEmpty {
                 ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if let error = model.draftsError, model.drafts.isEmpty {
+                ContentUnavailableView {
+                    Label("Couldn't load drafts", systemImage: "exclamationmark.triangle")
+                } description: {
+                    Text(error)
+                } actions: {
+                    Button("Try Again") {
+                        Task { await model.loadDrafts() }
+                    }
+                    .buttonStyle(.borderedProminent)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if shown.isEmpty {
                 QuietEmptyState(
                     title: filter.isEmpty ? "No drafts" : "No matching drafts",
@@ -95,6 +107,17 @@ struct DraftsList: View {
                 .frame(maxWidth: 240)
             }
             Button {
+                Task { await model.loadDrafts() }
+            } label: {
+                Image(systemName: "arrow.clockwise")
+                    .font(.system(size: 12.5, weight: .medium))
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .disabled(model.loadingDrafts)
+            .help("Refresh drafts")
+
+            Button {
                 model.openNewCompose()
             } label: {
                 Label("New Message", systemImage: "square.and.pencil")
@@ -117,6 +140,14 @@ struct DraftsList: View {
                         .padding(.horizontal, 7)
                         .padding(.vertical, 2)
                         .background((draft.isReply ? Color.blue : Color.orange).opacity(0.16), in: Capsule())
+
+                    if let badge = model.inboxBadge(for: model.inboxID(forDraft: draft.id)) {
+                        InboxBadge(
+                            label: badge.label,
+                            colorHex: badge.colorHex,
+                            fullAddress: model.inbox(forDraft: draft.id)?.emailAddress
+                        )
+                    }
 
                     Text(draft.to.isEmpty ? (draft.isReply ? "Thread reply" : "No recipients") : "To \(draft.to.joined(separator: ", "))")
                         .font(.system(size: 13, weight: .semibold))

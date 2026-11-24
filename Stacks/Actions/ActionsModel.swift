@@ -56,7 +56,7 @@ final class ActionsModel {
     /// pausing while sorting runs (both use the on-device model). Then applies automatic lanes.
     func scan(app: AppModel) async {
         await syncReminders()
-        guard !isScanning, let inboxID = app.selectedInboxID else { return }
+        guard !isScanning, let active = app.selectedInboxID else { return }
         isScanning = true
         defer { isScanning = false }
 
@@ -66,8 +66,9 @@ final class ActionsModel {
             while app.sortProgress != nil, !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(1))
             }
-            guard !Task.isCancelled, inboxID == app.selectedInboxID else { return }
-            await read(thread, inboxID: inboxID, app: app)
+            guard !Task.isCancelled, active == app.selectedInboxID else { return }
+            guard let owner = app.inboxID(for: thread.id) else { continue }
+            await read(thread, inboxID: owner, app: app)
         }
         await applyAutomatic(app: app)
     }
@@ -157,11 +158,12 @@ final class ActionsModel {
 
     /// Adds pending suggestions for threads sitting in automatic lanes.
     func applyAutomatic(app: AppModel) async {
-        guard !autoLanes.isEmpty, let inboxID = app.selectedInboxID else { return }
+        guard !autoLanes.isEmpty else { return }
         for thread in app.threads {
-            guard let record = records[thread.id], record.isPending, !autoFailed.contains(thread.id),
+            guard let owner = app.inboxID(for: thread.id),
+                  let record = records[thread.id], record.isPending, !autoFailed.contains(thread.id),
                   case .lane(let laneID) = app.column(of: thread), autoLanes.contains(laneID) else { continue }
-            await add(threadID: thread.id, inboxID: inboxID, app: app, automatic: true)
+            await add(threadID: thread.id, inboxID: owner, app: app, automatic: true)
         }
     }
 
@@ -179,8 +181,8 @@ final class ActionsModel {
     func items(in stage: ActionStage, inboxID: String?) -> [ActionItem] {
         let found = records.compactMap { threadID, record -> ActionItem? in
             guard record.stage == stage, let suggestion = record.suggestion else { return nil }
-            // Records from before inboxes were noted show everywhere.
-            guard record.inboxID == nil || record.inboxID == inboxID else { return nil }
+            // `inboxID == nil` (unified mode) shows items from all inboxes; legacy records with no inbox show everywhere.
+            guard inboxID == nil || record.inboxID == nil || record.inboxID == inboxID else { return nil }
             return ActionItem(id: threadID, record: record, suggestion: suggestion)
         }
         if stage == .completed {

@@ -181,6 +181,7 @@ nonisolated struct ResendClient: Sendable {
         try await send("GET", ["inboxes", inboxID, "drafts", draftID])
     }
 
+    /// Creates a draft and returns its new (or existing reply) draft ID.
     func createDraft(
         inboxID: String,
         to: [String] = [],
@@ -192,7 +193,7 @@ nonisolated struct ResendClient: Sendable {
         threadID: String? = nil,
         replyToEmailID: String? = nil,
         attachments: [OutgoingAttachment] = []
-    ) async throws -> InboxDraft {
+    ) async throws -> String {
         let body = CreateDraftBody(
             to: to.isEmpty ? nil : to,
             cc: cc.isEmpty ? nil : cc,
@@ -204,9 +205,11 @@ nonisolated struct ResendClient: Sendable {
             replyToEmailId: replyToEmailID,
             attachments: attachments.isEmpty ? nil : attachments.map(AttachmentBody.init)
         )
-        return try await send("POST", ["inboxes", inboxID, "drafts"], body: body)
+        let ref: ObjectRef = try await send("POST", ["inboxes", inboxID, "drafts"], body: body)
+        return ref.id
     }
 
+    /// Updates an existing unsent draft and returns its draft ID.
     func updateDraft(
         inboxID: String,
         draftID: String,
@@ -217,7 +220,7 @@ nonisolated struct ResendClient: Sendable {
         text: String? = nil,
         html: String? = nil,
         attachments: [OutgoingAttachment]? = nil
-    ) async throws -> InboxDraft {
+    ) async throws -> String {
         let body = UpdateDraftBody(
             to: to,
             cc: cc,
@@ -227,7 +230,8 @@ nonisolated struct ResendClient: Sendable {
             html: html,
             attachments: attachments?.map(AttachmentBody.init)
         )
-        return try await send("PATCH", ["inboxes", inboxID, "drafts", draftID], body: body)
+        let ref: ObjectRef = try await send("PATCH", ["inboxes", inboxID, "drafts", draftID], body: body)
+        return ref.id
     }
 
     func deleteDraft(inboxID: String, draftID: String) async throws {

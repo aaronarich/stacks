@@ -76,7 +76,7 @@ struct LaneColumn: View {
                         // single click still opens it at once instead of waiting to see if a
                         // second click follows.
                         .simultaneousGesture(TapGesture(count: 2).onEnded {
-                            guard selection.isEmpty, !SelectionKeys.extending, let inboxID = model.selectedInboxID else { return }
+                            guard selection.isEmpty, !SelectionKeys.extending, let inboxID = model.inboxID(for: thread.id) else { return }
                             openWindow(value: ThreadRef(inboxID: inboxID, threadID: thread.id))
                             selectedThreadID = nil
                         })
@@ -301,7 +301,7 @@ struct ThreadMenu: View {
     private var single: some View {
         let current = model.column(of: thread)
         #if os(macOS)
-        if let inboxID = model.selectedInboxID {
+        if let inboxID = model.inboxID(for: thread.id) {
             Button("Open in New Window", systemImage: "macwindow.on.rectangle") {
                 openWindow(value: ThreadRef(inboxID: inboxID, threadID: thread.id))
             }
