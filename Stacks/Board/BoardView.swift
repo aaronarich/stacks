@@ -114,9 +114,15 @@ struct BoardView: View {
                 }
                 .onChange(of: openItem) { _, item in
                     if let item { readerItem = item }
+                    #if os(macOS)
                     withAnimation(reduceMotion ? .easeOut(duration: 0.18) : .spring(duration: 0.28, bounce: 0)) {
                         readerOpen = item != nil
                     }
+                    #else
+                    // Let UIKit's native 120Hz sheet/inspector transition drive the presentation
+                    // without a competing SwiftUI spring animation.
+                    readerOpen = item != nil
+                    #endif
                 }
                 .task {
                     EmailWebView.warmUp()
@@ -151,16 +157,18 @@ struct BoardView: View {
                     get: { readerOpen },
                     set: { if !$0 { closeReader() } }
                 )) {
-                    switch readerItem {
-                    case nil:
-                        EmptyView()
-                    case .archive(let id):
-                        ArchiveMessageView(id: id) { closeReader() }
-                            .inspectorColumnWidth(min: 800, ideal: 860, max: 1400)
-                    case .thread(let id):
-                        threadReader(id)
-                            .inspectorColumnWidth(min: 800, ideal: 860, max: 1400)
+                    Group {
+                        switch readerItem {
+                        case nil:
+                            EmptyView()
+                        case .archive(let id):
+                            ArchiveMessageView(id: id) { closeReader() }
+                        case .thread(let id):
+                            threadReader(id)
+                        }
                     }
+                    .inspectorColumnWidth(min: 440, ideal: 680, max: 1100)
+                    .presentationCornerRadius(24)
                 }
                 #endif
         }
@@ -921,10 +929,15 @@ struct BoardView: View {
 
         ToolbarItem(placement: .navigation) {
             let unread = model.unreadCards.count
+            let draftCount = model.drafts.count
             Picker("Show", selection: $place) {
-                ForEach(Place.all, id: \.self) { place in
-                    // The New tab says how much is waiting in it.
-                    Label(place == .new && unread > 0 ? "New (\(unread))" : place.title, systemImage: place.systemImage).tag(place)
+                ForEach(Place.all, id: \.self) { option in
+                    let title: String = switch option {
+                    case .new where unread > 0: "New (\(unread))"
+                    case .drafts where draftCount > 0: "Drafts (\(draftCount))"
+                    default: option.title
+                    }
+                    Label(title, systemImage: option.systemImage).tag(option)
                 }
             }
             .pickerStyle(.menu)
@@ -932,64 +945,99 @@ struct BoardView: View {
 
         if let progress = model.sortProgress {
             ToolbarItem(placement: .primaryAction) {
-                HStack(spacing: 8) {
+                HStack(spacing: 6) {
                     Image(systemName: "wand.and.sparkles")
                         .foregroundStyle(.tint)
-                    Text("Sorting \(min(progress.done + 1, progress.total)) of \(progress.total)…")
+                    Text("\(min(progress.done + 1, progress.total))/\(progress.total)")
                         .font(.system(.callout, design: .rounded, weight: .medium))
                         .monospacedDigit()
                         .contentTransition(.numericText(value: Double(progress.done)))
                         .animation(.snappy, value: progress.done)
                         .fixedSize()
-                        // Light passes through the words for as long as the sorter is reading.
-                        // The pill sits in the toolbar's own capsule, so it gets no border.
                         .shimmers()
                     ProgressView(value: Double(progress.done), total: Double(progress.total))
                         .progressViewStyle(.circular)
                         .controlSize(.small)
                 }
-                .padding(.horizontal, 12)
-            }
-        } else {
-            ToolbarItem(placement: .primaryAction) {
-                Button {
-                    Task { await model.sortInbox() }
-                } label: {
-                    Label("Sort Inbox", systemImage: "wand.and.sparkles")
-                }
+                .padding(.horizontal, 8)
             }
         }
 
-        ToolbarSpacer(.fixed, placement: .primaryAction)
-
         ToolbarItemGroup(placement: .primaryAction) {
+            Button {
+                showingPalette = true
+            } label: {
+                Label("Search", systemImage: "magnifyingglass")
+            }
+
             Button {
                 model.openNewCompose()
             } label: {
                 Label("New Message", systemImage: "square.and.pencil")
             }
 
-            Button {
-                laneEditor = .create
-            } label: {
-                Label("New Lane", systemImage: "rectangle.stack.badge.plus")
-            }
+            if sizeClass == .compact {
+                Menu {
+                    Button {
+                        Task { await model.sortInbox() }
+                    } label: {
+                        Label("Sort Inbox", systemImage: "wand.and.sparkles")
+                    }
+                    .disabled(model.sortProgress != nil)
 
-            Button {
-                Task { await model.refresh() }
-            } label: {
-                if model.isRefreshing {
-                    ProgressView().controlSize(.small)
-                } else {
-                    Label("Refresh", systemImage: "arrow.clockwise")
+                    Button {
+                        laneEditor = .create
+                    } label: {
+                        Label("New Lane…", systemImage: "rectangle.stack.badge.plus")
+                    }
+
+                    Button {
+                        Task { await model.refresh() }
+                    } label: {
+                        Label(model.isRefreshing ? "Refreshing…" : "Refresh", systemImage: "arrow.clockwise")
+                    }
+                    .disabled(model.isRefreshing)
+
+                    Divider()
+
+                    Button {
+                        showingSettings = true
+                    } label: {
+                        Label("Settings", systemImage: "gearshape")
+                    }
+                } label: {
+                    Label("More", systemImage: "ellipsis.circle")
                 }
-            }
-            .disabled(model.isRefreshing)
+            } else {
+                Button {
+                    Task { await model.sortInbox() }
+                } label: {
+                    Label("Sort Inbox", systemImage: "wand.and.sparkles")
+                }
+                .disabled(model.sortProgress != nil)
 
-            Button {
-                showingSettings = true
-            } label: {
-                Label("Settings", systemImage: "gearshape")
+                Button {
+                    laneEditor = .create
+                } label: {
+                    Label("New Lane", systemImage: "rectangle.stack.badge.plus")
+                }
+
+                Button {
+                    Task { await model.refresh() }
+                } label: {
+                    if model.isRefreshing {
+                        ProgressView().controlSize(.small)
+                    } else {
+                        Label("Refresh", systemImage: "arrow.clockwise")
+                    }
+                }
+                .disabled(model.isRefreshing)
+
+                Button {
+                    showingSettings = true
+                } label: {
+                    Label("Settings", systemImage: "gearshape")
+                }
             }
         }
     }
@@ -1057,18 +1105,36 @@ struct ThreadPager: View {
             if position != id { withAnimation(.smooth(duration: 0.3)) { position = id } }
         }
         .overlay(alignment: .bottom) { island }
+        .sensoryFeedback(.selection, trigger: current)
     }
 
     private func commit() {
         if let position, position != current, ids.contains(position) { onSelect(position) }
     }
 
-    /// Note, reminder, spam, and trash for the open email. Trash is the tap; touch and hold
-    /// offers Archive instead.
+    /// Reply, note, reminder, spam, and trash for the open email right within thumb reach.
+    /// Tap Reply to reply; touch and hold for Reply All or Forward. Trash is the tap; touch and
+    /// hold offers Archive instead.
     @ViewBuilder
     private var island: some View {
         let onBoard = model.thread(current)?.folder == .inbox
-        HStack(spacing: 26) {
+        HStack(spacing: 22) {
+            Menu {
+                Button("Reply", systemImage: "arrowshape.turn.up.left") {
+                    model.replyRequest = ReplyRequest(threadID: current, kind: .reply)
+                }
+                Button("Reply All", systemImage: "arrowshape.turn.up.left.2") {
+                    model.replyRequest = ReplyRequest(threadID: current, kind: .replyAll)
+                }
+                Button("Forward", systemImage: "arrowshape.turn.up.right") {
+                    model.replyRequest = ReplyRequest(threadID: current, kind: .forward)
+                }
+            } label: {
+                Label("Reply", systemImage: "arrowshape.turn.up.left")
+            } primaryAction: {
+                model.replyRequest = ReplyRequest(threadID: current, kind: .reply)
+            }
+
             Button("Add Note", systemImage: "note.text.badge.plus") { model.noteRequest = current }
             Button("Add Reminder", systemImage: "bell.badge") { model.reminderRequest = current }
             if onBoard {
@@ -1087,8 +1153,8 @@ struct ThreadPager: View {
         // White on the dark glass (black in light mode): the accent blue was too faint to read.
         .tint(.primary)
         .foregroundStyle(.primary)
-        .padding(.horizontal, 26)
-        .padding(.vertical, 14)
+        .padding(.horizontal, 24)
+        .padding(.vertical, 13)
         .glassEffect(.regular.interactive(), in: .capsule)
         .padding(.bottom, 10)
         // Out of the way while you're typing a note or a reminder title.
@@ -1101,6 +1167,8 @@ struct ThreadPager: View {
 #if os(iOS)
 struct CompactBoard: View {
     @Environment(AppModel.self) private var model
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Binding var selectedThreadID: String?
     @Binding var laneEditor: LaneEditor.Mode?
     @Binding var selection: Set<String>
@@ -1108,6 +1176,10 @@ struct CompactBoard: View {
 
     var body: some View {
         let visibleColumns = model.boardColumns
+        let activeColor = ColumnInfo(column: current, model: model).color
+        let countsByColumn: [Column: [ThreadSummary]] = Dictionary(
+            uniqueKeysWithValues: visibleColumns.map { ($0, model.threads(in: $0)) }
+        )
 
         Group {
             if visibleColumns.isEmpty {
@@ -1122,39 +1194,60 @@ struct CompactBoard: View {
                         ScrollView(.horizontal, showsIndicators: false) {
                             HStack(spacing: 8) {
                                 ForEach(visibleColumns) { column in
-                                    chip(for: column).id(column.id)
+                                    let unread = countsByColumn[column]?.count { !$0.read } ?? 0
+                                    chip(for: column, unread: unread).id(column.id)
                                 }
                             }
                             .padding(.horizontal, 16)
                             .padding(.vertical, 8)
                         }
                         .onChange(of: current) { _, column in
-                            withAnimation { proxy.scrollTo(column.id, anchor: .center) }
+                            withAnimation(reduceMotion ? nil : .snappy(duration: 0.25)) {
+                                proxy.scrollTo(column.id, anchor: .center)
+                            }
                         }
                     }
 
                     TabView(selection: $current) {
                         ForEach(visibleColumns) { column in
-                            list(for: column).tag(column)
+                            list(for: column, threads: countsByColumn[column] ?? []).tag(column)
                         }
                     }
                     .tabViewStyle(.page(indexDisplayMode: .never))
                 }
             }
         }
-        .background(Color.canvasBackground)
+        .background {
+            ZStack(alignment: .top) {
+                Color.canvasBackground
+                // Subtle Lane Light pool that smoothly cross-fades to match the active lane.
+                EllipticalGradient(
+                    colors: [
+                        activeColor.opacity(colorScheme == .dark ? 0.16 : 0.08),
+                        activeColor.opacity(0),
+                    ],
+                    center: .top,
+                    startRadiusFraction: 0,
+                    endRadiusFraction: 0.55
+                )
+                .frame(height: 180)
+                .allowsHitTesting(false)
+                .animation(reduceMotion ? nil : .smooth(duration: 0.35), value: current)
+            }
+            .ignoresSafeArea(edges: .bottom)
+        }
+        .sensoryFeedback(.selection, trigger: current)
         .onChange(of: visibleColumns, initial: true) { _, columns in
             if let first = columns.first, !columns.contains(current) { current = first }
         }
     }
 
     /// A lane's chip: its dot glows while the lane holds unread mail, and says how much.
-    private func chip(for column: Column) -> some View {
+    private func chip(for column: Column, unread: Int) -> some View {
         let info = ColumnInfo(column: column, model: model)
         let isCurrent = column == current
-        let unread = model.threads(in: column).count { !$0.read }
         return Button {
-            withAnimation { current = column }
+            withAnimation(reduceMotion ? nil : .snappy(duration: 0.28)) { current = column }
         } label: {
             HStack(spacing: 6) {
                 if unread > 0 {
@@ -1181,8 +1274,8 @@ struct CompactBoard: View {
         .buttonStyle(.plain)
     }
 
-    private func list(for column: Column) -> some View {
-        List(model.threads(in: column)) { thread in
+    private func list(for column: Column, threads: [ThreadSummary]) -> some View {
+        List(threads) { thread in
             ThreadCard(thread: thread, isSelected: thread.id == selectedThreadID, decision: model.decisions[thread.id], isMarked: selection.contains(thread.id))
                 .contentShape(Rectangle())
                 .onTapGesture {
@@ -1193,13 +1286,16 @@ struct CompactBoard: View {
                     }
                 }
                 .contextMenu { ThreadMenu(thread: thread, selection: $selection) { selectedThreadID = $0 } }
-                .swipeActions(edge: .trailing) {
+                .swipeActions(edge: .trailing, allowsFullSwipe: true) {
                     Button("Archive", systemImage: "archivebox") {
                         Task { await model.archive(threadID: thread.id) }
                     }
                     .tint(.indigo)
+                    Button("Trash", systemImage: "trash", role: .destructive) {
+                        Task { await model.trash(threadID: thread.id) }
+                    }
                 }
-                .swipeActions(edge: .leading) {
+                .swipeActions(edge: .leading, allowsFullSwipe: true) {
                     Button(thread.read ? "Unread" : "Read", systemImage: thread.read ? "envelope.badge" : "envelope.open") {
                         Task { await model.setRead(!thread.read, threadID: thread.id) }
                     }
@@ -1212,7 +1308,7 @@ struct CompactBoard: View {
         .listStyle(.plain)
         .scrollContentBackground(.hidden)
         .overlay {
-            if model.threads(in: column).isEmpty {
+            if threads.isEmpty {
                 if column == .inbox {
                     ContentUnavailableView {
                         Label {

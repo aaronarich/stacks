@@ -416,7 +416,7 @@ struct ThreadDetailView: View {
                             }
                     }
                     #else
-                    if replyTargetEmail != nil, resolvedInboxID != nil {
+                    if !actionsInIsland, replyTargetEmail != nil, resolvedInboxID != nil {
                         Menu {
                             Button("Reply", systemImage: "arrowshape.turn.up.left") { startReply(.reply) }
                             Button("Reply All", systemImage: "arrowshape.turn.up.left.2") { startReply(.replyAll) }

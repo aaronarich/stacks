@@ -56,12 +56,19 @@ struct EmailWebView {
         coordinator.zoom = zoom
         coordinator.onHeight = contentHeight.map { binding in
             { height in
-                if abs(binding.wrappedValue - height) > 1 { binding.wrappedValue = height }
+                if abs(binding.wrappedValue - height) > 1 {
+                    var transaction = Transaction()
+                    transaction.disablesAnimations = true
+                    withTransaction(transaction) {
+                        binding.wrappedValue = height
+                    }
+                }
             }
         }
         (webView as? FittingWebView)?.passesScrollToParent = contentHeight != nil
         #if os(iOS)
         webView.scrollView.isScrollEnabled = contentHeight == nil
+        webView.scrollView.bounces = contentHeight == nil
         #endif
         if webView.pageZoom != zoom {
             webView.pageZoom = zoom

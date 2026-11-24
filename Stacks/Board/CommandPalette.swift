@@ -187,7 +187,11 @@ struct CommandPalette: View {
                     Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
                     TextField("Search mail or run a command", text: $query)
                         .textFieldStyle(.plain)
+                        #if os(iOS)
+                        .font(.body)
+                        #else
                         .font(.title3)
+                        #endif
                         .focused($searchFocused)
                         .autocorrectionDisabled()
                         #if os(iOS)
@@ -201,6 +205,18 @@ struct CommandPalette: View {
                             onDismiss()
                             return .handled
                         }
+                    #if os(iOS)
+                    if !query.isEmpty {
+                        Button("Clear", systemImage: "xmark.circle.fill") { query = "" }
+                            .labelStyle(.iconOnly)
+                            .foregroundStyle(.secondary)
+                            .buttonStyle(.plain)
+                    }
+                    Button("Cancel", action: onDismiss)
+                        .font(.subheadline.weight(.medium))
+                        .buttonStyle(.plain)
+                        .foregroundStyle(.secondary)
+                    #endif
                 }
                 .padding(14)
 
@@ -224,7 +240,12 @@ struct CommandPalette: View {
                             }
                             .padding(6)
                         }
+                        #if os(iOS)
+                        .scrollDismissesKeyboard(.interactively)
+                        .frame(maxHeight: 280)
+                        #else
                         .frame(maxHeight: 380)
+                        #endif
                         .onChange(of: highlighted) { _, id in
                             if let id { proxy.scrollTo(id) }
                         }
@@ -257,7 +278,11 @@ struct CommandPalette: View {
             .auroraBorder(RoundedRectangle(cornerRadius: 14), isActive: smartStatus == .thinking || status?.busy == true)
             .shadow(color: .black.opacity(0.22), radius: 36, y: 14)
             .padding(.horizontal, 16)
+            #if os(iOS)
+            .padding(.top, 12)
+            #else
             .padding(.top, 60)
+            #endif
             // The panel comes into focus as it settles: a small drop, a touch of scale, blur clearing.
             .opacity(appeared ? 1 : 0)
             .scaleEffect(appeared || reduceMotion ? 1 : 0.965, anchor: .top)

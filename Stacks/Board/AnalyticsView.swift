@@ -7,8 +7,19 @@ import SwiftUI
 struct AnalyticsView: View {
     @Environment(AppModel.self) private var model
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    #if os(iOS)
+    @Environment(\.horizontalSizeClass) private var sizeClass
+    #endif
     @State private var period: Period = .week
     @State private var selectedDate: Date?
+
+    private var isCompact: Bool {
+        #if os(iOS)
+        sizeClass == .compact
+        #else
+        false
+        #endif
+    }
 
     enum Period: String, CaseIterable, Identifiable {
         case week = "7 Days", month = "30 Days", all = "All Time"
@@ -29,18 +40,20 @@ struct AnalyticsView: View {
         let summary = Summary(stats: model.stats, period: period)
 
         VStack(spacing: 0) {
-            HStack(spacing: 10) {
-                Image(systemName: "chart.bar.xaxis").foregroundStyle(.secondary)
-                Text("Analytics").font(.system(.title2, design: .rounded, weight: .bold))
-                Spacer()
-                Picker("Period", selection: $period) {
-                    ForEach(Period.allCases) { Text($0.rawValue).tag($0) }
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 10) {
+                    Image(systemName: "chart.bar.xaxis").foregroundStyle(.secondary)
+                    Text("Analytics").font(.system(.title2, design: .rounded, weight: .bold))
+                    Spacer()
+                    if !isCompact {
+                        periodPicker.fixedSize()
+                    }
                 }
-                .pickerStyle(.segmented)
-                .labelsHidden()
-                .fixedSize()
+                if isCompact {
+                    periodPicker
+                }
             }
-            .padding(.horizontal, 20)
+            .padding(.horizontal, isCompact ? 16 : 20)
             .padding(.vertical, 12)
             Divider()
 
@@ -73,6 +86,14 @@ struct AnalyticsView: View {
     }
 
     // MARK: Headline numbers
+
+    private var periodPicker: some View {
+        Picker("Period", selection: $period) {
+            ForEach(Period.allCases) { Text($0.rawValue).tag($0) }
+        }
+        .pickerStyle(.segmented)
+        .labelsHidden()
+    }
 
     private func tiles(_ summary: Summary) -> some View {
         LazyVGrid(columns: [GridItem(.adaptive(minimum: 170), spacing: 10)], spacing: 10) {

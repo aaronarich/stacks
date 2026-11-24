@@ -25,6 +25,7 @@ struct ComposeSheet: View {
     @State private var draftStatus: String?
     @State private var isSending = false
     @State private var isSavingDraft = false
+    @State private var didFinish = false
     @State private var errorMessage: String?
     @State private var pickingFiles = false
     @State private var autoSaveTask: Task<Void, Never>?
@@ -143,7 +144,39 @@ struct ComposeSheet: View {
         .onChange(of: subjectText) { scheduleAutoSave() }
         .onChange(of: bodyText) { scheduleAutoSave() }
         .onChange(of: attachments) { scheduleAutoSave() }
-        .onDisappear { autoSaveTask?.cancel() }
+        .onDisappear {
+            autoSaveTask?.cancel()
+            // On iPhone, swiping down the sheet shouldn't silently drop an unsent message.
+            if !didFinish && hasUnsavedContent && !isSending && !(isThreadReply && replyKind == .forward) && draftStatus == nil {
+                let to = ComposeFormat.parseAddresses(toText)
+                let cc = ComposeFormat.parseAddresses(ccText)
+                let bcc = ComposeFormat.parseAddresses(bccText)
+                let subject = subjectText
+                let body = bodyText
+                let files = attachments
+                let inbox = selectedInboxID
+                let existingID = draftID
+                let replyCtx = replyContext
+                let app = model
+                Task {
+                    _ = try? await app.saveDraft(
+                        inboxID: inbox,
+                        draftID: existingID,
+                        to: replyCtx != nil ? [] : to,
+                        cc: cc,
+                        bcc: bcc,
+                        subject: subject,
+                        body: body,
+                        threadID: replyCtx?.threadID,
+                        replyToEmailID: replyCtx?.replyToEmailID,
+                        attachments: files
+                    )
+                }
+            }
+        }
+        #if os(iOS)
+        .scrollDismissesKeyboard(.interactively)
+        #endif
         .fileImporter(
             isPresented: $pickingFiles,
             allowedContentTypes: [.item],
@@ -555,6 +588,7 @@ struct ComposeSheet: View {
     }
 
     private func discard() {
+        didFinish = true
         autoSaveTask?.cancel()
         if let id = draftID {
             Task { await model.deleteDraft(id: id, inboxID: selectedInboxID, quiet: true) }
@@ -633,6 +667,7 @@ struct ComposeSheet: View {
                         attachments: attachments
                     )
                 }
+                didFinish = true
                 isSending = false
                 dismiss()
             } catch {

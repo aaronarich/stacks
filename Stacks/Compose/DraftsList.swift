@@ -68,6 +68,7 @@ struct DraftsList: View {
                     .frame(maxWidth: 820)
                     .frame(maxWidth: .infinity)
                 }
+                .refreshable { await model.loadDrafts() }
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
@@ -76,58 +77,73 @@ struct DraftsList: View {
     }
 
     private var header: some View {
-        HStack(spacing: 10) {
-            Image(systemName: "doc.text").foregroundStyle(.secondary)
-            Text("Drafts").font(.system(.title2, design: .rounded, weight: .bold))
-            if !model.drafts.isEmpty {
-                Text("\(model.drafts.count)")
-                    .font(.system(.subheadline, design: .rounded, weight: .medium))
-                    .monospacedDigit()
-                    .foregroundStyle(.secondary)
-            }
-            if model.loadingDrafts && !model.drafts.isEmpty {
-                ProgressView().controlSize(.small)
-            }
-            Spacer()
-            if !model.drafts.isEmpty || !filter.isEmpty {
-                HStack(spacing: 6) {
-                    Image(systemName: "line.3.horizontal.decrease").foregroundStyle(.secondary)
-                    TextField("Filter drafts", text: $filter)
-                        .textFieldStyle(.plain)
-                        .autocorrectionDisabled()
-                    if !filter.isEmpty {
-                        Button("Clear", systemImage: "xmark.circle.fill") { filter = "" }
-                            .labelStyle(.iconOnly)
-                            .buttonStyle(.borderless)
+        VStack(spacing: 8) {
+            HStack(spacing: 10) {
+                Image(systemName: "doc.text").foregroundStyle(.secondary)
+                Text("Drafts").font(.system(.title2, design: .rounded, weight: .bold))
+                if !model.drafts.isEmpty {
+                    Text("\(model.drafts.count)")
+                        .font(.system(.subheadline, design: .rounded, weight: .medium))
+                        .monospacedDigit()
+                        .foregroundStyle(.secondary)
+                }
+                if model.loadingDrafts && !model.drafts.isEmpty {
+                    ProgressView().controlSize(.small)
+                }
+                Spacer()
+                if !isCompact, !model.drafts.isEmpty || !filter.isEmpty {
+                    filterField
+                        .frame(maxWidth: 240)
+                }
+                Button {
+                    Task { await model.loadDrafts() }
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                        .font(.system(size: 12.5, weight: .medium))
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(model.loadingDrafts)
+                .help("Refresh drafts")
+
+                Button {
+                    model.openNewCompose()
+                } label: {
+                    if isCompact {
+                        Image(systemName: "square.and.pencil")
+                            .font(.system(size: 13, weight: .semibold))
+                    } else {
+                        Label("New Message", systemImage: "square.and.pencil")
+                            .font(.system(size: 12.5, weight: .semibold, design: .rounded))
                     }
                 }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 6)
-                .background(.fill.tertiary, in: Capsule())
-                .frame(maxWidth: 240)
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
             }
-            Button {
-                Task { await model.loadDrafts() }
-            } label: {
-                Image(systemName: "arrow.clockwise")
-                    .font(.system(size: 12.5, weight: .medium))
-            }
-            .buttonStyle(.bordered)
-            .controlSize(.small)
-            .disabled(model.loadingDrafts)
-            .help("Refresh drafts")
 
-            Button {
-                model.openNewCompose()
-            } label: {
-                Label("New Message", systemImage: "square.and.pencil")
-                    .font(.system(size: 12.5, weight: .semibold, design: .rounded))
+            if isCompact, !model.drafts.isEmpty || !filter.isEmpty {
+                filterField
             }
-            .buttonStyle(.borderedProminent)
-            .controlSize(.small)
         }
-        .padding(.horizontal, 20)
+        .padding(.horizontal, isCompact ? 16 : 20)
         .padding(.vertical, 12)
+    }
+
+    private var filterField: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "line.3.horizontal.decrease").foregroundStyle(.secondary)
+            TextField("Filter drafts", text: $filter)
+                .textFieldStyle(.plain)
+                .autocorrectionDisabled()
+            if !filter.isEmpty {
+                Button("Clear", systemImage: "xmark.circle.fill") { filter = "" }
+                    .labelStyle(.iconOnly)
+                    .buttonStyle(.borderless)
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .background(.fill.tertiary, in: Capsule())
     }
 
     private func draftRow(_ draft: InboxDraft) -> some View {

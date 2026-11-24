@@ -83,6 +83,7 @@ struct FolderList: View {
                     // Another folder or lane is another list: its rows are made afresh, so they deal in.
                     .id("\(folder.rawValue) \(lane?.id ?? "")")
                 }
+                .refreshable { await model.loadFolder(folder) }
             }
         }
         // The header stays at the top whatever is (or isn't) below it.
@@ -128,38 +129,47 @@ struct FolderList: View {
     }
 
     private func header(count: Int?) -> some View {
-        HStack(spacing: 10) {
-            Image(systemName: folder.systemImage).foregroundStyle(.secondary)
-            Text(folder.title).font(.system(.title2, design: .rounded, weight: .bold))
-            if let count, count > 0 {
-                Text(count >= 200 ? "200+" : "\(count)")
-                    .font(.system(.subheadline, design: .rounded, weight: .medium))
-                    .monospacedDigit()
-                    .foregroundStyle(.secondary)
-            }
-            if model.loadingFolders.contains(folder), count != nil { ProgressView().controlSize(.small) }
-            Spacer()
-            // Nothing to filter in an empty folder.
-            if (count ?? 0) > 0 || !filter.isEmpty {
-                HStack(spacing: 6) {
-                    Image(systemName: "line.3.horizontal.decrease").foregroundStyle(.secondary)
-                    TextField("Filter by sender or subject", text: $filter)
-                        .textFieldStyle(.plain)
-                        .autocorrectionDisabled()
-                    if !filter.isEmpty {
-                        Button("Clear", systemImage: "xmark.circle.fill") { filter = "" }
-                            .labelStyle(.iconOnly)
-                            .buttonStyle(.borderless)
-                    }
+        VStack(spacing: 8) {
+            HStack(spacing: 10) {
+                Image(systemName: folder.systemImage).foregroundStyle(.secondary)
+                Text(folder.title).font(.system(.title2, design: .rounded, weight: .bold))
+                if let count, count > 0 {
+                    Text(count >= 200 ? "200+" : "\(count)")
+                        .font(.system(.subheadline, design: .rounded, weight: .medium))
+                        .monospacedDigit()
+                        .foregroundStyle(.secondary)
                 }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 6)
-                .background(.fill.tertiary, in: Capsule())
-                .frame(maxWidth: 280)
+                if model.loadingFolders.contains(folder), count != nil { ProgressView().controlSize(.small) }
+                Spacer()
+                // Nothing to filter in an empty folder.
+                if !isCompact, (count ?? 0) > 0 || !filter.isEmpty {
+                    filterField
+                        .frame(maxWidth: 280)
+                }
+            }
+            if isCompact, (count ?? 0) > 0 || !filter.isEmpty {
+                filterField
             }
         }
-        .padding(.horizontal, 20)
+        .padding(.horizontal, isCompact ? 16 : 20)
         .padding(.vertical, 12)
+    }
+
+    private var filterField: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "line.3.horizontal.decrease").foregroundStyle(.secondary)
+            TextField("Filter by sender or subject", text: $filter)
+                .textFieldStyle(.plain)
+                .autocorrectionDisabled()
+            if !filter.isEmpty {
+                Button("Clear", systemImage: "xmark.circle.fill") { filter = "" }
+                    .labelStyle(.iconOnly)
+                    .buttonStyle(.borderless)
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .background(.fill.tertiary, in: Capsule())
     }
 
     private func row(_ thread: ThreadSummary) -> some View {

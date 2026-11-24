@@ -13,6 +13,11 @@ struct TodoBoard: View {
     @Environment(\.boardTextScale) private var scale
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    #if os(iOS)
+    @Environment(\.horizontalSizeClass) private var sizeClass
+    @State private var currentStage: ActionStage = .suggested
+    #endif
     @Binding var selectedThreadID: String?
 
     var body: some View {
@@ -20,14 +25,20 @@ struct TodoBoard: View {
         let liveIDs: Set<String>? = (model.lastRefreshed != nil || !model.threads.isEmpty)
             ? Set(model.threads.map(\.id))
             : nil
+        let itemsByStage: [ActionStage: [ActionItem]] = Dictionary(
+            uniqueKeysWithValues: ActionStage.allCases.map { ($0, actions.items(in: $0, inboxID: inboxID, liveThreadIDs: liveIDs)) }
+        )
 
-        ScrollView(.horizontal) {
-            HStack(alignment: .top, spacing: 14) {
-                ForEach(ActionStage.allCases, id: \.self) { stage in
-                    column(stage, items: actions.items(in: stage, inboxID: inboxID, liveThreadIDs: liveIDs))
-                }
+        Group {
+            #if os(iOS)
+            if sizeClass == .compact {
+                compactTodoPager(itemsByStage: itemsByStage)
+            } else {
+                wideColumns(itemsByStage: itemsByStage)
             }
-            .padding(16)
+            #else
+            wideColumns(itemsByStage: itemsByStage)
+            #endif
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .background(Color.canvasBackground)
@@ -46,6 +57,107 @@ struct TodoBoard: View {
             actions.pruneStaleSuggestions(app: model)
         }
     }
+
+    private func wideColumns(itemsByStage: [ActionStage: [ActionItem]]) -> some View {
+        ScrollView(.horizontal) {
+            HStack(alignment: .top, spacing: 14) {
+                ForEach(ActionStage.allCases, id: \.self) { stage in
+                    column(stage, items: itemsByStage[stage] ?? [])
+                }
+            }
+            .padding(16)
+        }
+    }
+
+    #if os(iOS)
+    private func compactTodoPager(itemsByStage: [ActionStage: [ActionItem]]) -> some View {
+        VStack(spacing: 0) {
+            ScrollViewReader { proxy in
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(ActionStage.allCases, id: \.self) { stage in
+                            let count = itemsByStage[stage]?.count ?? 0
+                            let isSelected = stage == currentStage
+                            Button {
+                                withAnimation(reduceMotion ? nil : .snappy(duration: 0.28)) { currentStage = stage }
+                            } label: {
+                                HStack(spacing: 6) {
+                                    Circle().fill(stage.color).frame(width: 8, height: 8)
+                                    Text(stage.title)
+                                    if count > 0 {
+                                        Text("\(count)")
+                                            .fontWeight(.bold)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                }
+                                .font(.system(.subheadline, design: .rounded, weight: isSelected ? .bold : .medium))
+                                .monospacedDigit()
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 6)
+                                .background(isSelected ? AnyShapeStyle(stage.color.opacity(0.24)) : AnyShapeStyle(.fill.tertiary), in: Capsule())
+                                .overlay { Capsule().strokeBorder(stage.color.opacity(isSelected ? 0.6 : 0), lineWidth: 1) }
+                            }
+                            .buttonStyle(.plain)
+                            .id(stage)
+                        }
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 8)
+                }
+                .onChange(of: currentStage) { _, stage in
+                    withAnimation(reduceMotion ? nil : .snappy(duration: 0.25)) {
+                        proxy.scrollTo(stage, anchor: .center)
+                    }
+                }
+            }
+
+            TabView(selection: $currentStage) {
+                ForEach(ActionStage.allCases, id: \.self) { stage in
+                    let stageItems = itemsByStage[stage] ?? []
+                    List(stageItems) { item in
+                        card(item, stage: stage)
+                            .onTapGesture { selectedThreadID = item.id }
+                            .swipeActions(edge: .trailing, allowsFullSwipe: true) {
+                                if stage == .suggested {
+                                    Button("Dismiss", systemImage: "xmark", role: .destructive) {
+                                        if selectedThreadID == item.id { selectedThreadID = nil }
+                                        actions.dismiss(threadID: item.id)
+                                    }
+                                } else if item.record.reminderID != nil {
+                                    let done = stage == .completed
+                                    Button(done ? "Undo" : "Done", systemImage: done ? "arrow.uturn.backward" : "checkmark") {
+                                        actions.setCompleted(!done, threadID: item.id)
+                                    }
+                                    .tint(done ? .orange : .green)
+                                }
+                            }
+                            .listRowSeparator(.hidden)
+                            .listRowBackground(Color.clear)
+                            .listRowInsets(EdgeInsets(top: 4, leading: 12, bottom: 4, trailing: 12))
+                    }
+                    .listStyle(.plain)
+                    .scrollContentBackground(.hidden)
+                    .overlay {
+                        if stageItems.isEmpty {
+                            Text(stage.emptyText)
+                                .font(.scaled(.callout, scale, design: .rounded))
+                                .foregroundStyle(.tertiary)
+                                .multilineTextAlignment(.center)
+                                .padding(28)
+                        }
+                    }
+                    .refreshable {
+                        actions.pruneStaleSuggestions(app: model)
+                        await actions.syncReminders()
+                    }
+                    .tag(stage)
+                }
+            }
+            .tabViewStyle(.page(indexDisplayMode: .never))
+        }
+        .sensoryFeedback(.selection, trigger: currentStage)
+    }
+    #endif
 
     private func column(_ stage: ActionStage, items: [ActionItem]) -> some View {
         VStack(alignment: .leading, spacing: 0) {
