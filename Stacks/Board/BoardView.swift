@@ -91,10 +91,9 @@ struct BoardView: View {
                 .navigationBarTitleDisplayMode(.inline)
                 #endif
                 #if os(macOS)
-                // With several inboxes the picker already names the open one, so the title would
-                // repeat it. (The window keeps its title for the Window menu and Mission Control.)
-                .navigationSubtitle(model.inboxes.count > 1 ? "" : model.selectedInbox?.emailAddress ?? "")
-                .toolbar(removing: model.inboxes.count > 1 ? .title : nil)
+                // The top bar carries Stacks' own name. (The window keeps its title for the Window
+                // menu and Mission Control.)
+                .toolbar(removing: .title)
                 #endif
                 .toolbar { toolbar }
                 .onChange(of: place) {
@@ -174,6 +173,7 @@ struct BoardView: View {
         .animation(.smooth(duration: 0.25), value: showingPalette)
         #if os(macOS)
         .focusedSceneValue(\.showCommandPalette) { showingPalette.toggle() }
+        .focusedSceneValue(\.laneEditor, $laneEditor)
         #else
         // No menu bar on iPhone; iPad keyboards still get ⌘K.
         .background {
@@ -693,6 +693,69 @@ struct BoardView: View {
         }
     }
 
+    #if os(macOS)
+    /// The Mac's top bar, drawn by Stacks (`TopBar.swift`): the name and the tabs. Each sits in
+    /// the toolbar without the system's backing.
+    @ToolbarContentBuilder
+    private var toolbar: some ToolbarContent {
+        ToolbarItem(placement: .navigation) {
+            Text("Stacks")
+                .font(.system(size: 15, weight: .heavy, design: .rounded))
+                .padding(.leading, 6)
+                .padding(.trailing, 2)
+                .accessibilityAddTraits(.isHeader)
+        }
+        .sharedBackgroundVisibility(.hidden)
+
+        if model.inboxes.count > 1 {
+            ToolbarItem(placement: .navigation) {
+                InboxPicker()
+            }
+        }
+
+        ToolbarItem(placement: .navigation) {
+            TopTabs(tabs: tabs, selection: $place)
+        }
+        .sharedBackgroundVisibility(.hidden)
+
+        // Nothing to press up here: Sort Inbox, New Lane and Refresh are in the menu bar and on
+        // the keyboard. While the sorter runs, its progress shows.
+        if let progress = model.sortProgress {
+            ToolbarItem(placement: .primaryAction) {
+                HStack(spacing: 8) {
+                    Image(systemName: "sparkle")
+                    Text("Sorting \(min(progress.done + 1, progress.total)) of \(progress.total)…")
+                        .monospacedDigit()
+                        .contentTransition(.numericText(value: Double(progress.done)))
+                        .animation(.snappy, value: progress.done)
+                        .fixedSize()
+                        // Light passes through the words for as long as the sorter is reading.
+                        .shimmers()
+                    ProgressView(value: Double(progress.done), total: Double(progress.total))
+                        .progressViewStyle(.circular)
+                        .controlSize(.small)
+                }
+                .font(.system(size: 12.5, weight: .semibold, design: .rounded))
+                .padding(.horizontal, 13)
+                .frame(height: 30)
+                .background(.primary.opacity(0.09), in: Capsule())
+                // And travels round the pill's rim.
+                .auroraBorder(Capsule(), isActive: true)
+            }
+            .sharedBackgroundVisibility(.hidden)
+        }
+    }
+
+    /// The places as tabs. New carries its count; the folders are symbols until picked.
+    private var tabs: [TopTab<Place>] {
+        Place.all.map { place in
+            var tab = TopTab(id: place, title: place.title, systemImage: place.systemImage)
+            if place == .new { tab.badge = model.unreadCards.count }
+            if case .folder = place { tab.iconOnly = true }
+            return tab
+        }
+    }
+    #else
     @ToolbarContentBuilder
     private var toolbar: some ToolbarContent {
         if model.inboxes.count > 1 {
@@ -709,13 +772,7 @@ struct BoardView: View {
                     Label(place == .new && unread > 0 ? "New (\(unread))" : place.title, systemImage: place.systemImage).tag(place)
                 }
             }
-            #if os(macOS)
-            .pickerStyle(.segmented)
-            .labelStyle(.titleOnly)
-            #else
             .pickerStyle(.menu)
-            #endif
-            .help("Switch between the board, new mail, your notes and to-dos, analytics, and mail that has left the board")
         }
 
         if let progress = model.sortProgress {
@@ -745,7 +802,6 @@ struct BoardView: View {
                 } label: {
                     Label("Sort Inbox", systemImage: "wand.and.sparkles")
                 }
-                .help("Sort Inbox into lanes (⇧⌘S)")
             }
         }
 
@@ -769,15 +825,14 @@ struct BoardView: View {
             }
             .disabled(model.isRefreshing)
 
-            #if os(iOS)
             Button {
                 showingSettings = true
             } label: {
                 Label("Settings", systemImage: "gearshape")
             }
-            #endif
         }
     }
+    #endif
 }
 
 #if os(iOS)

@@ -37,6 +37,13 @@ just lands. Lanes with unread mail that are scrolled out of view show as beacons
 window (`Board/LaneBeacons.swift`): the lane's name and count over a halo of its color, which ripples
 when more arrives. Click one to scroll to its lane. On iPhone the lane chips carry the dot and count.
 
+**The top bar** (Mac, `Board/TopBar.swift`). Stacks' name, then the tabs: Board, New (with its
+count), Notes, To-Dos, Analytics, and Archive, Spam and Trash as symbols that spell themselves out
+once picked. The highlight slides to the tab you pick. There are no buttons: *Sort Inbox* (⇧⌘S,
+Inbox menu), *New Lane…* (⇧⌘N, File menu) and *Refresh* (⌘R, View menu) are in the menu bar, and
+all three are in ⌘K. While the sorter runs, its progress shows on the right. With more than one
+inbox the inbox menu sits after the name. iPhone and iPad keep the system toolbar, with the tabs in a menu.
+
 **New tab.** Next to Board; its title carries the count. Every unread email on the board in one
 list, newest first, each with the lane it's in and, where the sorter put it there, who decided
 (*Known sender*, *On-device AI*, *Claude*, or *Left for you* for mail it read and left in Inbox).
@@ -169,9 +176,10 @@ and open in the normal reader. The archive is read-only (no lanes, sorting, or r
 stays on the device that imported it. Imports resume per folder and skip messages already stored,
 so stopping and re-running is safe.
 
-**Archive, Spam, Trash.** The toolbar switches between the board and a plain list of each folder
-(`Board/FolderList.swift`), with a filter by sender or subject and a way back to the board on every
-row. ⌘K searches Spam as well as Inbox and Archive. *Mark as Spam* (**!**, the card menu, ⌘K)
+**Archive, Spam, Trash.** The top bar switches between the board and a list of each folder
+(`Board/FolderList.swift`) in the same light as the New tab: each email carries its lane's color,
+and chips above the list narrow it to one lane. There's a filter by sender or subject and a way
+back to the board on every row. ⌘K searches Spam as well as Inbox and Archive. *Mark as Spam* (**!**, the card menu, ⌘K)
 moves a thread to Resend's spam folder and remembers the sender, whose later mail goes straight to
 Spam; *Not Spam* brings it back and marks the sender as trusted for good. With "Catch spam while
 sorting" on (Settings), the sorter can also answer "spam": only a high-confidence verdict moves
@@ -185,7 +193,7 @@ words as typed match nothing. Archived results show their lane and an "Archived"
 *Move to Inbox* on the row, in the reader, and in the thread menu.
 
 **Shortcuts.** ⌘K command palette (search mail, move/archive the open thread, switch inbox…),
-⇧⌘O open the current email in its own window (Mac), ⇧⌘S Sort Inbox, ⌘R refresh. Gmail-style
+⇧⌘O open the current email in its own window (Mac), ⇧⌘S Sort Inbox, ⇧⌘N New Lane, ⌘R refresh. Gmail-style
 single keys act on the open email: **E** archives, **Delete** moves it to Resend's trash (deleted for
 good after 30 days); either one then opens the next email in the lane, **J/→/↓** and **K/←/↑** open the next and previous email in the same lane. On
 iPhone, swipe left or right on an open email to do the same. The keys are ignored while a text

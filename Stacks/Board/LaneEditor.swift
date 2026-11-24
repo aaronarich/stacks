@@ -1,5 +1,23 @@
 import SwiftUI
 
+extension FocusedValues {
+    /// The frontmost board window's lane editor sheet (set by `BoardView`), so the menu bar can open it.
+    @Entry var laneEditor: Binding<LaneEditor.Mode?>?
+}
+
+/// File → New Lane… (⇧⌘N). Disabled when the front window isn't a board (e.g. a popped-out email).
+struct LaneCommands: Commands {
+    @FocusedValue(\.laneEditor) private var editor
+
+    var body: some Commands {
+        CommandGroup(after: .newItem) {
+            Button("New Lane…") { editor?.wrappedValue = .create }
+                .keyboardShortcut("n", modifiers: [.command, .shift])
+                .disabled(editor == nil)
+        }
+    }
+}
+
 struct LaneEditor: View {
     enum Mode: Identifiable, Hashable {
         case create

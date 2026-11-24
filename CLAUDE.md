@@ -40,9 +40,15 @@ the owner running it in Xcode; say plainly when something is compiled but not ru
   and the open email are a rim and halo of the lane's color. Lanes scrolled out of view with
   unread mail show as beacons on that edge (`Board/LaneBeacons.swift`), which replaced the plain
   blue edge glow the owner found dull. The pieces are in `Support/LaneLight.swift` and
-  `Support/Glow.swift`; use them rather than inventing new effects. So far only the board, the
-  beacons and the New tab have it: To-Dos, Notes, the folder lists, the palette and the reader
-  still glow in the accent color.
+  `Support/Glow.swift`; use them rather than inventing new effects. The board, the
+  beacons, the New tab and the folder lists have it (the two lists share `MailRow` and
+  `LaneChips` in `Board/MailList.swift`); To-Dos, Notes, the palette and the reader still glow
+  in the accent color.
+- **The Mac's top bar is Stacks' own** (`Board/TopBar.swift`): the name and tabs with a sliding
+  highlight, and no buttons (the owner had Sort Inbox, New Lane and Refresh taken out: they're
+  menu-bar commands with shortcuts, and in ⌘K). They're ordinary toolbar items with
+  `.sharedBackgroundVisibility(.hidden)`, so the system doesn't put its own backing behind them.
+  iPhone and iPad keep the system toolbar and a menu for the tabs.
 - **Motion answers an action** and stays soft (glows and blurs, springs rather than snaps; the
   owner asked for soft, then for less boring). Mail that's filed dissolves into light, crosses
   the board as a comet (`CometView`, launched in `BoardView.launchComets`), and unfolds and blooms

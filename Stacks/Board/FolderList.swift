@@ -1,14 +1,34 @@
 import SwiftUI
 
-/// Archive, Spam or Trash as a plain list, newest first. The board is for mail you're working
-/// through; this is for finding something that already left it, and for rescuing mail from Spam.
+/// Archive, Spam or Trash as a list, newest first, in the same light as the New tab: each email
+/// carries its lane's color, and the chips above narrow the list to one lane. The board is for
+/// mail you're working through; this is for finding something that already left it, and for
+/// rescuing mail from Spam.
 struct FolderList: View {
     @Environment(AppModel.self) private var model
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    #if os(iOS)
+    @Environment(\.horizontalSizeClass) private var sizeClass
+    #endif
     let folder: Folder
     @Binding var selectedThreadID: String?
+    /// Words typed into the filter field.
     @State private var filter = ""
+    /// The lane picked from the chips, if any.
+    @State private var lane: Column?
+    /// True while the list is new (just opened, just loaded, another lane picked), so its rows deal in.
+    @State private var dealing = true
 
-    private var shown: [ThreadSummary] {
+    private var isCompact: Bool {
+        #if os(iOS)
+        sizeClass == .compact
+        #else
+        false
+        #endif
+    }
+
+    /// The folder's mail that matches the words typed.
+    private var matching: [ThreadSummary] {
         let all = model.folderThreads[folder] ?? []
         let words = filter.lowercased().split(whereSeparator: \.isWhitespace)
         guard !words.isEmpty else { return all }
@@ -20,32 +40,48 @@ struct FolderList: View {
 
     var body: some View {
         let loaded = model.folderThreads[folder]
-        let shown = shown
+        let matching = matching
+        let shown = lane.map { picked in matching.filter { model.column(of: $0) == picked } } ?? matching
+        // Only real lanes get a chip: mail with no lane that has left the board isn't "in Inbox".
+        let chips = model.lanes.compactMap { item -> LaneChip? in
+            let column = Column.lane(item.id)
+            let count = matching.count { model.column(of: $0) == column }
+            guard count > 0 || column == lane else { return nil }
+            return LaneChip(column: column, info: ColumnInfo(column: column, model: model), count: count)
+        }
 
         VStack(spacing: 0) {
             header(count: loaded?.count)
+            if !chips.isEmpty {
+                LaneChips(chips: chips, filter: $lane, noun: noun)
+            }
             Divider()
 
             if loaded == nil {
                 ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if shown.isEmpty {
                 QuietEmptyState(
-                    title: filter.isEmpty ? emptyTitle : "No matches",
-                    detail: filter.isEmpty ? emptyDetail : "Nothing loaded here matches. Press ⌘K to search the full text of all mail, \(folder.title) included.",
-                    systemImage: filter.isEmpty ? folder.systemImage : "magnifyingglass"
+                    title: filter.isEmpty && lane == nil ? emptyTitle : "No matches",
+                    detail: filter.isEmpty && lane == nil ? emptyDetail : "Nothing loaded here matches. Press ⌘K to search the full text of all mail, \(folder.title) included.",
+                    systemImage: filter.isEmpty && lane == nil ? folder.systemImage : "magnifyingglass"
                 )
             } else {
                 ScrollView {
-                    LazyVStack(spacing: 0) {
-                        ForEach(shown) { thread in
+                    LazyVStack(spacing: 6) {
+                        ForEach(Array(shown.enumerated()), id: \.element.id) { index, thread in
                             row(thread)
-                                .transition(.blurReplace.combined(with: .scale(0.97)))
-                            Divider().padding(.leading, 30)
+                                .dealsIn(index: index, isActive: dealing)
+                                // Mail sent back to Inbox dissolves into light, like mail filed on the board.
+                                .transition(reduceMotion ? .opacity : .filed(delayed: false))
                         }
                     }
+                    .padding(.horizontal, isCompact ? 12 : 16)
+                    .padding(.vertical, isCompact ? 8 : 16)
                     .frame(maxWidth: 820)
                     .frame(maxWidth: .infinity)
-                    .animation(.smooth(duration: 0.3), value: shown.map(\.id))
+                    .animation(.spring(duration: 0.5, bounce: 0.28), value: shown.map(\.id))
+                    // Another folder or lane is another list: its rows are made afresh, so they deal in.
+                    .id("\(folder.rawValue) \(lane?.id ?? "")")
                 }
             }
         }
@@ -54,6 +90,22 @@ struct FolderList: View {
         .background(Color.columnBackground.opacity(0.4))
         // Reloads each time the folder is shown, so it reflects what just happened on the board.
         .task(id: "\(folder.rawValue) \(model.selectedInboxID ?? "")") { await model.loadFolder(folder) }
+        .onChange(of: folder) { lane = nil }
+        .task(id: "\(folder.rawValue) \(lane?.id ?? "") \(loaded != nil)") {
+            dealing = true
+            // Nothing to deal until the folder has loaded; stay ready for when it does.
+            guard loaded != nil else { return }
+            try? await Task.sleep(for: .seconds(0.9))
+            dealing = false
+        }
+    }
+
+    private var noun: String {
+        switch folder {
+        case .spam: "spam"
+        case .trash: "mail in Trash"
+        default: "archived mail"
+        }
     }
 
     private var emptyTitle: String {
@@ -86,21 +138,21 @@ struct FolderList: View {
             Spacer()
             // Nothing to filter in an empty folder.
             if (count ?? 0) > 0 || !filter.isEmpty {
-            HStack(spacing: 6) {
-                Image(systemName: "line.3.horizontal.decrease").foregroundStyle(.secondary)
-                TextField("Filter by sender or subject", text: $filter)
-                    .textFieldStyle(.plain)
-                    .autocorrectionDisabled()
-                if !filter.isEmpty {
-                    Button("Clear", systemImage: "xmark.circle.fill") { filter = "" }
-                        .labelStyle(.iconOnly)
-                        .buttonStyle(.borderless)
+                HStack(spacing: 6) {
+                    Image(systemName: "line.3.horizontal.decrease").foregroundStyle(.secondary)
+                    TextField("Filter by sender or subject", text: $filter)
+                        .textFieldStyle(.plain)
+                        .autocorrectionDisabled()
+                    if !filter.isEmpty {
+                        Button("Clear", systemImage: "xmark.circle.fill") { filter = "" }
+                            .labelStyle(.iconOnly)
+                            .buttonStyle(.borderless)
+                    }
                 }
-            }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 6)
-            .background(.fill.tertiary, in: Capsule())
-            .frame(maxWidth: 280)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(.fill.tertiary, in: Capsule())
+                .frame(maxWidth: 280)
             }
         }
         .padding(.horizontal, 20)
@@ -108,56 +160,26 @@ struct FolderList: View {
     }
 
     private func row(_ thread: ThreadSummary) -> some View {
-        let isSelected = thread.id == selectedThreadID
-        let lane = ColumnInfo(column: model.column(of: thread), model: model)
+        let isOpen = selectedThreadID.map { model.members(of: $0).contains(thread.id) } ?? false
+        let info = ColumnInfo(column: model.column(of: thread), model: model)
+        let sortedOut = folder == .spam && model.decisions[thread.id]?.isSpam == true
 
-        return HStack(alignment: .firstTextBaseline, spacing: 10) {
-            Circle()
-                .fill(.tint)
-                .frame(width: 7, height: 7)
-                .opacity(thread.read ? 0 : 1)
-
-            VStack(alignment: .leading, spacing: 3) {
-                HStack(alignment: .firstTextBaseline) {
-                    Text(model.senderName(of: thread))
-                        .font(.subheadline.weight(thread.read ? .medium : .bold))
-                        .lineLimit(1)
-                    if lane.lane != nil {
-                        Text(lane.title)
-                            .font(.system(.caption2, design: .rounded, weight: .semibold))
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 1)
-                            .background(lane.color.opacity(0.22), in: Capsule())
-                    }
-                    if folder == .spam, model.decisions[thread.id]?.isSpam == true {
-                        Label("Moved by the sorter", systemImage: "wand.and.sparkles")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                            .help(model.decisions[thread.id]?.reason ?? "")
-                    }
-                    Spacer(minLength: 8)
-                    Text(thread.receivedAt.mailboxStyle)
-                        .font(.system(.caption, design: .rounded))
-                        .monospacedDigit()
-                        .foregroundStyle(.secondary)
-                }
-                Text(thread.subject?.isEmpty == false ? thread.subject! : "(no subject)")
-                    .font(.callout)
-                    .foregroundStyle(thread.read ? .secondary : .primary)
-                    .lineLimit(1)
-            }
-
+        return MailRow(
+            thread: thread,
+            info: info,
+            isOpen: isOpen,
+            isCompact: isCompact,
+            showsLane: info.lane != nil,
+            note: sortedOut ? "Moved by the sorter" : nil,
+            noteHelp: sortedOut ? model.decisions[thread.id]?.reason ?? "" : ""
+        ) {
             Button(folder == .spam ? "Not Spam" : "Move to Inbox") {
-                if isSelected { selectedThreadID = nil }
+                if isOpen { selectedThreadID = nil }
                 Task { await model.unarchive(thread) }
             }
             .controlSize(.small)
             .fixedSize()
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 10)
-        .background(isSelected ? AnyShapeStyle(.tint.opacity(0.16)) : AnyShapeStyle(.clear), in: RoundedRectangle(cornerRadius: 8))
-        .contentShape(Rectangle())
         .onTapGesture { selectedThreadID = thread.id }
         .contextMenu { ThreadMenu(thread: thread) }
     }

@@ -21,6 +21,7 @@ struct StacksApp: App {
         .commands {
             UndoCommands(model: model)
             PaletteCommands()
+            LaneCommands()
             CommandGroup(after: .toolbar) {
                 Button("Refresh") { Task { await model.refresh() } }
                     .keyboardShortcut("r")

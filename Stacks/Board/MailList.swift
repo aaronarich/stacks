@@ -1,0 +1,149 @@
+import SwiftUI
+
+/// The pieces the plain mail lists share (the New tab, and Archive, Spam and Trash): a row of
+/// lane chips to narrow the list, and the row that shows one email in its lane's light.
+
+/// A lane as a chip above a list: its dot, its name, and how much of the list is in it.
+struct LaneChip: Identifiable {
+    let column: Column
+    let info: ColumnInfo
+    let count: Int
+    var id: String { column.id }
+}
+
+/// Chips for the lanes a list's mail is in. Picking one shows only that lane's mail; picking
+/// it again goes back to everything.
+struct LaneChips: View {
+    let chips: [LaneChip]
+    @Binding var filter: Column?
+    /// What the list holds, for the tooltip: "new mail", "archived mail".
+    var noun = "mail"
+
+    var body: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                ForEach(chips) { chip in
+                    let picked = filter == chip.column
+                    Button {
+                        filter = picked ? nil : chip.column
+                    } label: {
+                        HStack(spacing: 7) {
+                            GlowDot(color: chip.info.color)
+                            Text(chip.info.title)
+                            Text("\(chip.count)")
+                                .foregroundStyle(.secondary)
+                                .contentTransition(.numericText(value: Double(chip.count)))
+                                .animation(.snappy, value: chip.count)
+                                .pops(onIncreaseOf: chip.count)
+                        }
+                        .font(.system(.subheadline, design: .rounded, weight: picked ? .bold : .semibold))
+                        .monospacedDigit()
+                        .padding(.horizontal, 11)
+                        .padding(.vertical, 6)
+                        .background(chip.info.color.opacity(picked ? 0.3 : 0.14), in: Capsule())
+                        .overlay { Capsule().strokeBorder(chip.info.color.opacity(picked ? 0.7 : 0), lineWidth: 1) }
+                        .contentShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .opacity(filter == nil || picked ? 1 : 0.5)
+                    .help(picked ? "Show \(noun) from every lane" : "Show only \(noun) in \(chip.info.title)")
+                }
+            }
+            .padding(.horizontal, 20)
+            .padding(.bottom, 12)
+            .animation(.smooth(duration: 0.25), value: filter)
+        }
+    }
+}
+
+/// One email in a list: who it's from and what about, then the lane it's in, a short note
+/// about it, when it came, and whatever the list adds at the end (a way back to Inbox).
+struct MailRow<Accessory: View>: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    let thread: ThreadSummary
+    let info: ColumnInfo
+    let isOpen: Bool
+    let isCompact: Bool
+    /// Whether to name the lane. Mail that has left the board with no lane isn't "in Inbox".
+    var showsLane = true
+    /// A line under the lane: who sorted it, or why it's here.
+    var note: String? = nil
+    var noteHelp = ""
+    @ViewBuilder var accessory: Accessory
+    @State private var hovering = false
+
+    var body: some View {
+        HStack(spacing: 12) {
+            // Mail you've read keeps its place, with its light out.
+            if thread.read {
+                Circle().fill(info.color.opacity(0.3)).frame(width: 7, height: 7)
+            } else {
+                GlowDot(color: info.color).accessibilityLabel("Unread")
+            }
+
+            VStack(alignment: .leading, spacing: 3) {
+                Text(model.senderName(of: thread))
+                    .font(.subheadline.weight(thread.read ? .medium : .bold))
+                    .foregroundStyle(thread.read ? .secondary : .primary)
+                    .lineLimit(1)
+                Text(thread.subject?.isEmpty == false ? thread.subject! : "(no subject)")
+                    .font(.callout.weight(thread.read ? .regular : .semibold))
+                    .foregroundStyle(thread.read ? .secondary : .primary)
+                    .lineLimit(1)
+                if isCompact, showsLane { laneChip }
+            }
+
+            Spacer(minLength: 8)
+
+            if !isCompact, showsLane || note != nil {
+                VStack(alignment: .trailing, spacing: 4) {
+                    if showsLane { laneChip }
+                    if let note {
+                        Text(note)
+                            .font(.system(.caption2, design: .rounded, weight: .medium))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .help(noteHelp)
+                    }
+                }
+            }
+            Text(thread.receivedAt.mailboxStyle)
+                .font(.system(.caption, design: .rounded))
+                .monospacedDigit()
+                .foregroundStyle(.secondary)
+                .frame(minWidth: 52, alignment: .trailing)
+            accessory
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .background(Color.cardBackground.opacity(thread.read ? 0.55 : 1), in: RoundedRectangle(cornerRadius: 12))
+        .overlay {
+            RoundedRectangle(cornerRadius: 12)
+                .strokeBorder(info.color.opacity(isOpen ? 0.95 : hovering ? 0.6 : thread.read ? 0.08 : 0.2), lineWidth: isOpen ? 1.5 : 1)
+        }
+        .softGlow(info.color, cornerRadius: 12, radius: 12, opacity: isOpen ? 0.45 : hovering ? 0.3 : 0)
+        .offset(x: hovering && !reduceMotion ? 3 : 0)
+        .contentShape(RoundedRectangle(cornerRadius: 12))
+        .animation(.spring(duration: 0.35, bounce: 0.4), value: hovering)
+        .animation(.smooth(duration: 0.3), value: isOpen)
+        .onHover { hovering = $0 }
+    }
+
+    /// The lane the email is in, in that lane's color.
+    private var laneChip: some View {
+        Text(info.title)
+            .font(.system(.caption, design: .rounded, weight: .bold))
+            .lineLimit(1)
+            .padding(.horizontal, 9)
+            .padding(.vertical, 4)
+            .background(info.color.opacity(0.22), in: Capsule())
+            .accessibilityLabel("In \(info.title)")
+    }
+}
+
+extension MailRow where Accessory == EmptyView {
+    init(thread: ThreadSummary, info: ColumnInfo, isOpen: Bool, isCompact: Bool, showsLane: Bool = true, note: String? = nil, noteHelp: String = "") {
+        self.init(thread: thread, info: info, isOpen: isOpen, isCompact: isCompact, showsLane: showsLane, note: note, noteHelp: noteHelp) { EmptyView() }
+    }
+}
