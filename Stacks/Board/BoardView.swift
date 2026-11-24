@@ -19,13 +19,14 @@ struct BoardView: View {
 
     /// What the window is showing: the board, one of the collected views, or a folder.
     private enum Place: Hashable {
-        case board, notes, todos, analytics, folder(Folder)
+        case board, new, notes, todos, analytics, folder(Folder)
 
-        static let all: [Place] = [.board, .notes, .todos, .analytics, .folder(.archive), .folder(.spam), .folder(.trash)]
+        static let all: [Place] = [.board, .new, .notes, .todos, .analytics, .folder(.archive), .folder(.spam), .folder(.trash)]
 
         var title: String {
             switch self {
             case .board: "Board"
+            case .new: "New"
             case .notes: "Notes"
             case .todos: "To-Dos"
             case .analytics: "Analytics"
@@ -36,6 +37,7 @@ struct BoardView: View {
         var systemImage: String {
             switch self {
             case .board: "rectangle.split.3x1"
+            case .new: "envelope.badge"
             case .notes: "note.text"
             case .todos: "checklist"
             case .analytics: "chart.bar.xaxis"
@@ -63,6 +65,13 @@ struct BoardView: View {
     }
     /// Cards picked for bulk actions (⌘-click, ⇧-click for a range, or "Select" in a card's menu).
     @State private var selection: Set<String> = []
+    /// The New tab's list as it's showing, top to bottom, so J, K and a swipe can step through it.
+    @State private var newMailOrder: [String] = []
+    /// Where cards and lanes are on the board, for the comets that fly between them.
+    @State private var flights = BoardFlights()
+    /// Comets in the air: mail on its way to the lane it was just filed into.
+    @State private var comets: [Comet] = []
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     #if os(macOS)
     @Environment(\.openWindow) private var openWindow
     @Environment(\.openSettings) private var openSettings
@@ -247,6 +256,7 @@ struct BoardView: View {
     private var content: some View {
         switch place {
         case .board: board
+        case .new: NewMailList(selectedThreadID: $selectedThreadID, order: $newMailOrder)
         case .notes: NotesList(selectedThreadID: $selectedThreadID)
         case .todos: TodoBoard(selectedThreadID: $selectedThreadID)
         case .analytics: AnalyticsView()
@@ -268,25 +278,42 @@ struct BoardView: View {
     }
 
     private var columns: some View {
-        ScrollView(.horizontal) {
-            HStack(alignment: .top, spacing: 14) {
-                ForEach(model.columns) { column in
-                    LaneColumn(column: column, selectedThreadID: $selectedThreadID, laneEditor: $laneEditor, selection: $selection)
-                        .reportsLaneFrame(column)
+        let visibleColumns = model.boardColumns
+
+        return ScrollViewReader { scroller in
+            ScrollView(.horizontal) {
+                HStack(alignment: .top, spacing: 14) {
+                    ForEach(visibleColumns) { column in
+                        LaneColumn(column: column, selectedThreadID: $selectedThreadID, laneEditor: $laneEditor, selection: $selection, flights: flights)
+                            .reportsLaneFrame(column)
+                            .id(column.id)
+                            .transition(reduceMotion ? .opacity : .scale(scale: 0.95).combined(with: .opacity))
+                    }
+                    Button {
+                        laneEditor = .create
+                    } label: {
+                        Label("New Lane", systemImage: "plus")
+                            .frame(width: 160, height: 44)
+                    }
+                    .buttonStyle(.bordered)
                 }
-                Button {
-                    laneEditor = .create
-                } label: {
-                    Label("New Lane", systemImage: "plus")
-                        .frame(width: 160, height: 44)
+                .animation(reduceMotion ? .easeOut(duration: 0.2) : .spring(duration: 0.45, bounce: 0.14), value: visibleColumns)
+                .padding(16)
+                .coordinateSpace(.named("board"))
+                // Mail that's filed crosses the board as a point of light, over the lanes.
+                .overlay {
+                    ZStack {
+                        ForEach(comets) { CometView(comet: $0) }
+                    }
+                    .allowsHitTesting(false)
                 }
-                .buttonStyle(.bordered)
             }
-            .padding(16)
-            .coordinateSpace(.named("board"))
+            // Lanes with unread mail that are scrolled out of view show as beacons on that edge.
+            .laneBeacons(beaconItems) { id in
+                withAnimation(.spring(duration: 0.5, bounce: 0.15)) { scroller.scrollTo(id, anchor: .center) }
+            }
         }
-        // A glow on the edge where lanes with unread mail are scrolled out of view.
-        .unreadEdgeGlow(unread: unreadColumns)
+        .onChange(of: placements) { old, new in launchComets(from: old, to: new) }
         .background(Color.columnBackground.opacity(0.4))
         // Clicking empty board space closes the open email. Cards and buttons handle their own clicks.
         .contentShape(Rectangle())
@@ -312,9 +339,53 @@ struct BoardView: View {
         .animation(.smooth(duration: 0.3), value: shown)
     }
 
-    /// Lanes holding mail you haven't read.
-    private var unreadColumns: Set<Column> {
-        Set(model.columns.filter { column in model.threads(in: column).contains { !$0.read } })
+    private var beaconItems: [LaneBeaconItem] {
+        model.boardColumns.map { column in
+            let info = ColumnInfo(column: column, model: model)
+            return LaneBeaconItem(id: column.id, title: info.title, color: info.color, unread: model.threads(in: column).count { !$0.read })
+        }
+    }
+
+    /// Which lane each card on the board is in, by thread ID.
+    private var placements: [String: String] {
+        var lanes: [String: String] = [:]
+        for column in model.columns {
+            for thread in model.threads(in: column) { lanes[thread.id] = column.id }
+        }
+        return lanes
+    }
+
+    /// Sends a comet for each card that changed lanes, from where the card was to the top of
+    /// its new lane. Cards a drag carried there don't get one.
+    private func launchComets(from old: [String: String], to new: [String: String]) {
+        let carried = flights.carried
+        // Cleared a little later, not now: the lanes still have to read it as they redraw.
+        Task {
+            try? await Task.sleep(for: .seconds(1))
+            flights.carried.subtract(carried)
+            flights.cards = flights.cards.filter { new[$0.key] != nil }
+        }
+        guard !reduceMotion else { return }
+
+        var launched: [Comet] = []
+        for (id, laneID) in new {
+            guard let was = old[id], was != laneID, !carried.contains(id) else { continue }
+            guard let target = flights.lanes[laneID], let source = flights.lanes[was] else { continue }
+            // The card's own last position if it was on screen in its old lane; otherwise the top of that lane.
+            let card = flights.cards[id].flatMap { $0.intersects(source) ? $0 : nil }
+            let from = card.map { CGPoint(x: $0.midX, y: $0.midY) } ?? CGPoint(x: source.midX, y: source.minY + 80)
+            let column = model.columns.first { $0.id == laneID } ?? .inbox
+            launched.append(Comet(from: from, to: CGPoint(x: target.midX, y: target.minY + 80), color: ColumnInfo(column: column, model: model).color))
+            // A big move is a shower, not a storm.
+            if launched.count == 8 { break }
+        }
+        guard !launched.isEmpty else { return }
+        comets += launched
+        let ids = Set(launched.map(\.id))
+        Task {
+            try? await Task.sleep(for: .seconds(CometView.duration + 0.3))
+            comets.removeAll { ids.contains($0.id) }
+        }
     }
 
     /// Shown while cards are picked. Labels collapse to icons when the window is too narrow for them.
@@ -528,8 +599,14 @@ struct BoardView: View {
         Task { await model.unarchive(thread) }
     }
 
-    /// The list the open email sits in: the folder being browsed, or its lane on the board.
+    /// The list the open email sits in: the New tab's list or the folder being browsed, or its
+    /// lane on the board.
     private func stack(around thread: ThreadSummary) -> [ThreadSummary] {
+        if place == .new {
+            let group = model.members(of: thread.id)
+            let list = newMailOrder.compactMap(model.thread)
+            if list.contains(where: { group.contains($0.id) }) { return list }
+        }
         if let mailbox, let list = model.folderThreads[mailbox], list.contains(where: { $0.id == thread.id }) { return list }
         return model.threads(in: model.column(of: thread))
     }
@@ -625,9 +702,11 @@ struct BoardView: View {
         }
 
         ToolbarItem(placement: .navigation) {
+            let unread = model.unreadCards.count
             Picker("Show", selection: $place) {
                 ForEach(Place.all, id: \.self) { place in
-                    Label(place.title, systemImage: place.systemImage).tag(place)
+                    // The New tab says how much is waiting in it.
+                    Label(place == .new && unread > 0 ? "New (\(unread))" : place.title, systemImage: place.systemImage).tag(place)
                 }
             }
             #if os(macOS)
@@ -636,7 +715,7 @@ struct BoardView: View {
             #else
             .pickerStyle(.menu)
             #endif
-            .help("Switch between the board, your notes and to-dos, analytics, and mail that has left the board")
+            .help("Switch between the board, new mail, your notes and to-dos, analytics, and mail that has left the board")
         }
 
         if let progress = model.sortProgress {
@@ -812,51 +891,75 @@ struct CompactBoard: View {
     @State private var current: Column = .inbox
 
     var body: some View {
-        VStack(spacing: 0) {
-            ScrollViewReader { proxy in
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 8) {
-                        ForEach(model.columns) { column in
-                            chip(for: column).id(column.id)
+        let visibleColumns = model.boardColumns
+
+        Group {
+            if visibleColumns.isEmpty {
+                QuietEmptyState(
+                    title: "All sorted",
+                    detail: "Unsorted mail shows up in Inbox. Create a lane to start organizing.",
+                    systemImage: "sparkles"
+                )
+            } else {
+                VStack(spacing: 0) {
+                    ScrollViewReader { proxy in
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 8) {
+                                ForEach(visibleColumns) { column in
+                                    chip(for: column).id(column.id)
+                                }
+                            }
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 8)
+                        }
+                        .onChange(of: current) { _, column in
+                            withAnimation { proxy.scrollTo(column.id, anchor: .center) }
                         }
                     }
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 8)
-                }
-                .onChange(of: current) { _, column in
-                    withAnimation { proxy.scrollTo(column.id, anchor: .center) }
-                }
-            }
 
-            TabView(selection: $current) {
-                ForEach(model.columns) { column in
-                    list(for: column).tag(column)
+                    TabView(selection: $current) {
+                        ForEach(visibleColumns) { column in
+                            list(for: column).tag(column)
+                        }
+                    }
+                    .tabViewStyle(.page(indexDisplayMode: .never))
                 }
             }
-            .tabViewStyle(.page(indexDisplayMode: .never))
         }
-        .onChange(of: model.columns) { _, columns in
-            if !columns.contains(current) { current = .inbox }
+        .onChange(of: visibleColumns, initial: true) { _, columns in
+            if let first = columns.first, !columns.contains(current) { current = first }
         }
     }
 
+    /// A lane's chip: its dot glows while the lane holds unread mail, and says how much.
     private func chip(for column: Column) -> some View {
         let info = ColumnInfo(column: column, model: model)
         let isCurrent = column == current
+        let unread = model.threads(in: column).count { !$0.read }
         return Button {
             withAnimation { current = column }
         } label: {
             HStack(spacing: 6) {
-                Circle().fill(info.color).frame(width: 8, height: 8)
+                if unread > 0 {
+                    GlowDot(color: info.color, size: 8)
+                } else {
+                    Circle().fill(info.color.opacity(0.45)).frame(width: 8, height: 8)
+                }
                 Text(info.title)
-                Text("\(model.threads(in: column).count)")
-                    .foregroundStyle(.secondary)
+                if unread > 0 {
+                    Text("\(unread)")
+                        .fontWeight(.heavy)
+                        .contentTransition(.numericText(value: Double(unread)))
+                        .animation(.snappy, value: unread)
+                        .pops(onIncreaseOf: unread)
+                }
             }
             .font(.system(.subheadline, design: .rounded, weight: isCurrent ? .bold : .medium))
             .monospacedDigit()
             .padding(.horizontal, 12)
             .padding(.vertical, 6)
-            .background(isCurrent ? AnyShapeStyle(info.color.opacity(0.2)) : AnyShapeStyle(.fill.tertiary), in: Capsule())
+            .background(isCurrent ? AnyShapeStyle(info.color.opacity(0.24)) : AnyShapeStyle(.fill.tertiary), in: Capsule())
+            .overlay { Capsule().strokeBorder(info.color.opacity(isCurrent ? 0.6 : 0), lineWidth: 1) }
         }
         .buttonStyle(.plain)
     }

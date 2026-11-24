@@ -44,6 +44,9 @@ nonisolated struct MailStats: Codable, Hashable, Sendable {
         let date: Date
         let sorter: Sorter
         let outcome: Outcome
+        /// The lane it was filed into, so the New tab can tell the sorter's filing from a move
+        /// you made afterwards. Missing on records saved before this was kept.
+        var laneID: String? = nil
 
         var moved: Bool { outcome != .stayed }
     }

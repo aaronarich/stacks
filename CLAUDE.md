@@ -33,13 +33,24 @@ the owner running it in Xcode; say plainly when something is compiled but not ru
 - **Sans-serif only** (the owner tried a serif and rejected it). Mail text is plain San
   Francisco; rounded (`design: .rounded`) is for what Stacks says about it: lane names, counts,
   chips. Board text goes through `Font.scaled(_:_:weight:design:)`.
-- **Motion answers an action** (a card filed, a lane targeted, the palette opening) and is soft:
-  glows and blurs rather than hard outlines and snaps (the owner asked for this). The shared
-  pieces are in `Support/Glow.swift` (`softGlow`, `auroraBorder`, `shimmers`, `breathingGlow`) and
-  `Board/UnreadEdgeGlow.swift`; use them rather than inventing new effects. Continuous motion
-  only runs while something is happening (sorting, a search out, unread mail off-screen), plus
-  the empty Inbox's quiet breath. `SparkleBurst` plays on cards the sorter just filed
-  (`AppModel.justSorted`). All of it must respect Reduce Motion.
+- **The look is "Lane Light"** (the owner picked it from three mocked-up directions, Nov 2026,
+  after trying and rejecting a flat, color-blocked one called Signal): everything takes its
+  light from its lane's color, never the system accent. Unread mail carries a glowing dot
+  (`GlowDot`), a lane's color pools at the top of its column (`LanePool`), and hover, selection
+  and the open email are a rim and halo of the lane's color. Lanes scrolled out of view with
+  unread mail show as beacons on that edge (`Board/LaneBeacons.swift`), which replaced the plain
+  blue edge glow the owner found dull. The pieces are in `Support/LaneLight.swift` and
+  `Support/Glow.swift`; use them rather than inventing new effects. So far only the board, the
+  beacons and the New tab have it: To-Dos, Notes, the folder lists, the palette and the reader
+  still glow in the accent color.
+- **Motion answers an action** and stays soft (glows and blurs, springs rather than snaps; the
+  owner asked for soft, then for less boring). Mail that's filed dissolves into light, crosses
+  the board as a comet (`CometView`, launched in `BoardView.launchComets`), and unfolds and blooms
+  where it lands while the lane's light flares; counts pop when they grow; a beacon ripples when
+  its lane gets mail; the New tab's rows deal in. A card dragged by hand gets no comet
+  (`BoardFlights.carried`). Continuous motion only runs while something is happening (sorting,
+  a search out, a beacon's breathing halo), plus the empty Inbox's quiet breath. All of it must
+  respect Reduce Motion.
 - Optimistic updates: change local state, call Resend, roll back and set `errorMessage` on failure.
 
 ## Things that are easy to get wrong

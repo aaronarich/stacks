@@ -81,7 +81,7 @@ final class AppModel {
     @ObservationIgnored private var unsubscribeChecked: Set<String> = []
     /// Senders you unsubscribed from this run, so the button can say so.
     private(set) var unsubscribedSenders: Set<String> = []
-    /// Threads the sorter filed a moment ago; their cards sparkle as they land.
+    /// Threads the sorter filed a moment ago; their rows catch the light as they land.
     private(set) var justSorted: Set<String> = []
 
     /// Set to a thread ID to make its reader open the note composer (from ⌘K).
@@ -235,6 +235,22 @@ final class AppModel {
 
     var columns: [Column] { [.inbox] + lanes.map { .lane($0.id) } }
 
+    /// The stacks shown on the board. Inbox only appears while it has unsorted mail, so an
+    /// empty Inbox doesn't take up space. Menus and ⌘K still use `columns` so mail can always
+    /// be moved back to Inbox.
+    var boardColumns: [Column] {
+        let laneColumns = lanes.map { Column.lane($0.id) }
+        return hasUnsortedMail ? [.inbox] + laneColumns : laneColumns
+    }
+
+    var hasUnsortedMail: Bool {
+        if annotations.merges.isEmpty {
+            let laneIDs = Set(lanes.map(\.id))
+            return threads.contains { thread in !thread.labels.contains { laneIDs.contains($0.id) } }
+        }
+        return !threads(in: .inbox).isEmpty
+    }
+
     func lane(_ id: String) -> Lane? { lanes.first { $0.id == id } }
 
     /// A thread on the board, or one opened from search that isn't on it (archived mail).
@@ -274,6 +290,23 @@ final class AppModel {
             var card = thread
             card.read = !unreadGroups.contains(group.id)
             return card
+        }
+    }
+
+    /// The cards on the board that hold unread mail, across every lane.
+    var unreadCards: [ThreadSummary] {
+        columns.flatMap { threads(in: $0) }.filter { !$0.read }
+    }
+
+    /// Who put this thread where it is, for the New tab: the sorter that filed it, or "Left for
+    /// you" when the sorter read it and left it in Inbox. `nil` when the sorter had no part in
+    /// where it is now (it hasn't been read yet, or you moved it since).
+    func sortCredit(for thread: ThreadSummary) -> String? {
+        guard let record = stats.sorts[thread.id] else { return nil }
+        switch (record.outcome, column(of: thread)) {
+        case (.stayed, .inbox): return "Left for you"
+        case (.lane, .lane(let laneID)) where record.laneID == laneID: return record.sorter.title
+        default: return nil
         }
     }
 
@@ -1152,7 +1185,12 @@ final class AppModel {
                 }
                 if let problem = decision.claudeError { claudeErrors.append(problem) }
                 if inboxID == selectedInboxID {
-                    let record = MailStats.SortRecord(date: .now, sorter: MailStats.Sorter(decision.source), outcome: outcome)
+                    let record = MailStats.SortRecord(
+                        date: .now,
+                        sorter: MailStats.Sorter(decision.source),
+                        outcome: outcome,
+                        laneID: outcome == .lane ? decision.laneID : nil
+                    )
                     stats.sorts[thread.id] = record
                     if record.moved { movedRecords[thread.id] = record }
                 }

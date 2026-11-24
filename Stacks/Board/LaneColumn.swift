@@ -6,9 +6,18 @@ struct LaneColumn: View {
     @Binding var selectedThreadID: String?
     @Binding var laneEditor: LaneEditor.Mode?
     @Binding var selection: Set<String>
+    /// Where cards and lanes are, for the comets that fly between them.
+    let flights: BoardFlights
 
     @Environment(\.boardTextScale) private var scale
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var isDropTarget = false
+    /// Cards that landed here a moment ago; they bloom.
+    @State private var arrived: Set<String> = []
+    /// Goes up each time mail lands here, which flares the light at the top of the lane.
+    @State private var landings = 0
+    /// How long the flare waits, so it meets a card that's arriving behind a comet.
+    @State private var flareDelay = 0.0
     #if os(macOS)
     @Environment(\.openWindow) private var openWindow
     #endif
@@ -55,8 +64,11 @@ struct LaneColumn: View {
                             thread: thread,
                             isSelected: thread.id == selectedThreadID,
                             decision: model.decisions[thread.id],
-                            isMarked: selection.contains(thread.id)
+                            isMarked: selection.contains(thread.id),
+                            justArrived: arrived.contains(thread.id)
                         )
+                        // Remembered so that if this card is filed, its comet starts from here.
+                        .onGeometryChange(for: CGRect.self) { $0.frame(in: .named("board")) } action: { flights.cards[thread.id] = $0 }
                         .onTapGesture { tap(thread, in: threads) }
                         #if os(macOS)
                         // Double-click pops the email out into its own window. Simultaneous, so a
@@ -71,14 +83,15 @@ struct LaneColumn: View {
                         // Dragging a selected card carries the whole selection with it.
                         .draggable(dragPayload(for: thread))
                         .contextMenu { ThreadMenu(thread: thread, selection: $selection) { selectedThreadID = $0 } }
-                        // Cards shrink away when filed or archived and settle in where they land.
-                        .transition(.blurReplace.combined(with: .scale(0.94)))
+                        // Cards dissolve into light when filed or archived, and unfold out of it
+                        // where they land (once the comet has got there, unless a drag brought them).
+                        .transition(reduceMotion ? .opacity : .filed(delayed: !flights.carried.contains(thread.id)))
                     }
                 }
                 .padding(.horizontal, 10)
                 .padding(.top, 2)
                 .padding(.bottom, 10)
-                .animation(.spring(duration: 0.4, bounce: 0.22), value: threads.map(\.id))
+                .animation(.spring(duration: 0.5, bounce: 0.28), value: threads.map(\.id))
             }
             .overlay {
                 if threads.isEmpty { emptyState.transition(.scale(scale: 0.9).combined(with: .opacity)) }
@@ -88,36 +101,52 @@ struct LaneColumn: View {
         .frame(width: 250 + 60 * scale)
         .frame(maxHeight: .infinity, alignment: .top)
         .background {
-            // The lane's color pools at the top, behind its name, and floods the lane while
-            // you're holding mail over it.
-            RoundedRectangle(cornerRadius: 14)
+            // The lane's color pools as light at the top, flares when mail lands, and floods
+            // the lane while you're holding mail over it.
+            RoundedRectangle(cornerRadius: 16)
                 .fill(Color.columnBackground)
+                .overlay(alignment: .top) { LanePool(color: info.color, landings: landings, delay: flareDelay) }
                 .overlay {
                     LinearGradient(
-                        colors: [info.color.opacity(isDropTarget ? 0.3 : 0.14), info.color.opacity(isDropTarget ? 0.12 : 0)],
+                        colors: [info.color.opacity(isDropTarget ? 0.3 : 0), info.color.opacity(isDropTarget ? 0.12 : 0)],
                         startPoint: .top,
-                        endPoint: UnitPoint(x: 0.5, y: isDropTarget ? 1 : 0.22)
+                        endPoint: .bottom
                     )
-                    .clipShape(RoundedRectangle(cornerRadius: 14))
                 }
+                .clipShape(RoundedRectangle(cornerRadius: 16))
         }
         .overlay {
             // A lane you're holding mail over lights up at its rim.
             if isDropTarget {
-                RoundedRectangle(cornerRadius: 14)
+                RoundedRectangle(cornerRadius: 16)
                     .strokeBorder(info.color, lineWidth: 4)
                     .blur(radius: 8)
                     .opacity(0.6)
                     .allowsHitTesting(false)
                     .transition(.opacity)
             }
-            RoundedRectangle(cornerRadius: 14)
+            RoundedRectangle(cornerRadius: 16)
                 .strokeBorder(info.color.opacity(isDropTarget ? 0.6 : 0), lineWidth: 1.5)
         }
         .scaleEffect(isDropTarget ? 1.012 : 1)
         .animation(.smooth(duration: 0.3), value: isDropTarget)
+        .onGeometryChange(for: CGRect.self) { $0.frame(in: .named("board")) } action: { flights.lanes[column.id] = $0 }
+        .onChange(of: threads.map(\.id)) { old, new in
+            let landed = Set(new).subtracting(old)
+            // A handful landing is an event; a whole lane filling in (a refresh, a new inbox) isn't.
+            guard !landed.isEmpty, landed.count <= 8 else { return }
+            flareDelay = reduceMotion || landed.isSubset(of: flights.carried) ? 0 : CometView.duration - 0.08
+            landings += 1
+            arrived.formUnion(landed)
+            Task {
+                try? await Task.sleep(for: .seconds(2.4))
+                arrived.subtract(landed)
+            }
+        }
         .dropDestination(for: String.self) { payloads, _ in
             let ids = payloads.flatMap { $0.split(separator: "\n").map(String.init) }
+            // Carried here by hand: no comet, and no waiting for one.
+            flights.carried.formUnion(ids)
             // The cards that were picked have been filed; no need to keep them picked.
             if !selection.isDisjoint(with: ids) { selection = [] }
             Task { await model.move(threadIDs: ids, to: column) }
@@ -134,7 +163,7 @@ struct LaneColumn: View {
 
     private func header(info: ColumnInfo, threads: [ThreadSummary]) -> some View {
         HStack(spacing: 8) {
-            Circle().fill(info.color).frame(width: 10, height: 10)
+            GlowDot(color: info.color, size: 10)
             Text(info.title).font(.scaled(.title3, scale, weight: .bold, design: .rounded))
             Text("\(threads.count)")
                 .font(.scaled(.subheadline, scale, weight: .medium, design: .rounded))
@@ -142,6 +171,7 @@ struct LaneColumn: View {
                 .foregroundStyle(.secondary)
                 .contentTransition(.numericText(value: Double(threads.count)))
                 .animation(.snappy, value: threads.count)
+                .pops(onIncreaseOf: threads.count)
             let unread = threads.filter { !$0.read }.count
             if unread > 0 {
                 Text("\(unread) new")

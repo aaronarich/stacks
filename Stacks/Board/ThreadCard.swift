@@ -6,18 +6,21 @@ struct ThreadCard: View {
     var decision: TriageDecision? = nil
     /// Ticked as one of the threads about to be merged.
     var isMarked = false
+    /// Landed in its lane a moment ago (filed, moved, or just in), so it blooms.
+    var justArrived = false
     @Environment(AppModel.self) private var model
     @Environment(\.boardTextScale) private var scale
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var hovering = false
+
+    private static let corner: CGFloat = 12
 
     var body: some View {
         VStack(alignment: .leading, spacing: 5) {
             HStack(alignment: .firstTextBaseline, spacing: 6) {
                 if !thread.read {
-                    Circle()
-                        .fill(.tint)
-                        .frame(width: 7, height: 7)
-                        // Unread mail carries a little light of its own.
-                        .shadow(color: Color.accentColor.opacity(0.7), radius: 3)
+                    // Unread mail carries a little of its lane's light.
+                    GlowDot(color: laneColor)
                         .accessibilityLabel("Unread")
                 }
                 Text(model.senderName(of: thread))
@@ -71,34 +74,25 @@ struct ThreadCard: View {
         .padding(.horizontal, 12)
         .padding(.vertical, 10)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color.cardBackground, in: RoundedRectangle(cornerRadius: 10))
+        // Mail you've read sits back; unread mail is the brighter surface.
+        .background(Color.cardBackground.opacity(thread.read ? 0.55 : 1), in: RoundedRectangle(cornerRadius: Self.corner))
         .overlay {
-            RoundedRectangle(cornerRadius: 10)
-                .strokeBorder(isSelected ? AnyShapeStyle(.tint.opacity(0.9)) : AnyShapeStyle(.separator.opacity(0.5)), lineWidth: isSelected ? 1.5 : 0.5)
+            RoundedRectangle(cornerRadius: Self.corner)
+                .strokeBorder(rim, lineWidth: isSelected ? 1.5 : 1)
         }
-        // The open card and picked cards glow softly instead of wearing a heavy outline.
-        .softGlow(.accentColor, opacity: isSelected ? 0.4 : isMarked ? 0.28 : 0)
+        // The light is the lane's, not the system accent: under the pointer, when picked, and
+        // around the open email.
+        .softGlow(laneColor, cornerRadius: Self.corner, radius: 12, opacity: glow)
         .background { paperEdges }
-        .liftsOnHover()
+        .shadow(color: .black.opacity(thread.read ? 0.03 : 0.07), radius: 1.5, y: 1)
+        .arrivalBloom(laneColor, cornerRadius: Self.corner, isActive: justArrived || justSorted)
         .padding(.bottom, CGFloat(sheetsBeneath) * Self.edgeStep)
-        .overlay {
-            if justSorted {
-                // A bloom of the lane's color that fades, rather than a hard outline.
-                RoundedRectangle(cornerRadius: 10)
-                    .strokeBorder(laneColor, lineWidth: 3)
-                    .blur(radius: 6)
-                    .allowsHitTesting(false)
-                    .transition(.opacity)
-                RoundedRectangle(cornerRadius: 10)
-                    .strokeBorder(laneColor.opacity(0.7), lineWidth: 1)
-                    .allowsHitTesting(false)
-                    .transition(.opacity)
-                SparkleBurst(color: laneColor)
-            }
-        }
-        .animation(.easeInOut(duration: 0.8), value: justSorted)
+        .scaleEffect(hovering && !reduceMotion ? 1.012 : 1)
+        .offset(y: hovering && !reduceMotion ? -2 : 0)
+        .animation(.spring(duration: 0.35, bounce: 0.4), value: hovering)
         .animation(.smooth(duration: 0.3), value: isSelected)
         .animation(.smooth(duration: 0.3), value: isMarked)
+        .onHover { hovering = $0 }
         .overlay(alignment: .topTrailing) {
             if isMarked {
                 Image(systemName: "checkmark.circle.fill")
@@ -109,7 +103,22 @@ struct ThreadCard: View {
                     .accessibilityLabel("Selected")
             }
         }
-        .contentShape(RoundedRectangle(cornerRadius: 10))
+        .contentShape(RoundedRectangle(cornerRadius: Self.corner))
+    }
+
+    /// The card's edge: its lane's color, stronger the more the card is in play.
+    private var rim: AnyShapeStyle {
+        if isSelected { return AnyShapeStyle(laneColor.opacity(0.95)) }
+        if isMarked { return AnyShapeStyle(laneColor.opacity(0.75)) }
+        if hovering { return AnyShapeStyle(laneColor.opacity(0.6)) }
+        return thread.read ? AnyShapeStyle(.separator.opacity(0.5)) : AnyShapeStyle(laneColor.opacity(0.24))
+    }
+
+    /// How much of the lane's light spills from behind the card.
+    private var glow: Double {
+        if isSelected { return 0.45 }
+        if isMarked { return 0.3 }
+        return hovering ? 0.32 : 0
     }
 
     private static let edgeStep: CGFloat = 3
@@ -128,9 +137,9 @@ struct ThreadCard: View {
         ZStack {
             ForEach((0..<sheetsBeneath).reversed(), id: \.self) { sheet in
                 let depth = CGFloat(sheet + 1)
-                RoundedRectangle(cornerRadius: 10)
+                RoundedRectangle(cornerRadius: Self.corner)
                     .fill(Color.cardBackground)
-                    .overlay { RoundedRectangle(cornerRadius: 10).strokeBorder(.separator.opacity(0.5), lineWidth: 0.5) }
+                    .overlay { RoundedRectangle(cornerRadius: Self.corner).strokeBorder(.separator.opacity(0.5), lineWidth: 0.5) }
                     .padding(.horizontal, depth * 5)
                     .offset(y: depth * Self.edgeStep)
                     .opacity(1 - Double(sheet) * 0.3)

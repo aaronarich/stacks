@@ -17,7 +17,7 @@ Requires macOS 27 / iOS 27 (Foundation Models' server-model API and Claude for F
 | `App/` | `AppModel` (all state and actions), app entry, refresh polling |
 | `Resend/` | `ResendClient` (Inbox API over URLSession) and response models |
 | `Storage/` | Keychain for API keys; lane descriptions/order; `LocalStore` (on-disk mail cache and triage memory) |
-| `Board/` | Board columns (Mac/iPad), one-lane-at-a-time pager (iPhone), cards, lane editor, ⌘K palette |
+| `Board/` | Board columns (Mac/iPad), one-lane-at-a-time pager (iPhone), cards, lane beacons, the New tab, lane editor, ⌘K palette |
 | `Triage/` | `TriageEngine` (on-device model, then Claude) and `TriageMemory` (what you've filed where) |
 | `Annotations/` | Merged threads and notes: the model, on-device storage, attachment files |
 | `Archive/` | iCloud Mail archive: IMAP reader, MIME parser, importer, local SQLite store, reader view |
@@ -28,6 +28,22 @@ Requires macOS 27 / iOS 27 (Foundation Models' server-model API and Claude for F
 card swaps its lane label (`PUT …/threads/{id}/labels`), so Mac and iPhone stay in sync through
 Resend. Labels starting with `stacks/` are reserved for bookkeeping and never shown as lanes.
 Deleting a lane deletes its label, and Resend drops it from every thread (they fall back to Inbox).
+
+**The board's look.** Everything takes its light from its lane's color (`Support/LaneLight.swift`).
+Unread mail has a glowing dot and a brighter card; the lane's color pools at the top of its column;
+hovering, picking or opening a card rims it in that color. Filing mail (the sorter, a menu, ⌘K,
+undo) sends it across the board as a point of light that blooms where it lands; a card you drag
+just lands. Lanes with unread mail that are scrolled out of view show as beacons on that edge of the
+window (`Board/LaneBeacons.swift`): the lane's name and count over a halo of its color, which ripples
+when more arrives. Click one to scroll to its lane. On iPhone the lane chips carry the dot and count.
+
+**New tab.** Next to Board; its title carries the count. Every unread email on the board in one
+list, newest first, each with the lane it's in and, where the sorter put it there, who decided
+(*Known sender*, *On-device AI*, *Claude*, or *Left for you* for mail it read and left in Inbox).
+The chips above the list count new mail by lane; click one to see only that lane's mail, and
+*Mark All as Read* clears what's showing (⌘Z brings it back). Mail you open stays in the list,
+dimmed, until you leave the tab, and J/K step through the list (`Board/NewMailList.swift`). The
+"who decided" note comes from `MailStats`, so it's only there for mail sorted on this device.
 
 **Email rendering.** JavaScript off, non-persistent data store, an injected Content-Security-Policy
 (no remote loads until you tap *Load*, no frames/forms), every navigation cancelled, links open in
@@ -107,7 +123,7 @@ It fills in the field; nothing is kept until you save, and *Undo* brings your ow
 to Trash (Resend keeps it 30 days). Age counts from the newest email in the thread; mail with a note
 is never cleared. The rule is kept in `LaneSettings.expiry`; the work is `AppModel.expireOldMail`.
 
-**Notes and To-Dos tabs.** Next to Board in the toolbar. *Notes* (`Board/NotesList.swift`) lists every
+**Notes and To-Dos tabs.** After New in the toolbar. *Notes* (`Board/NotesList.swift`) lists every
 note in the inbox, newest first; click one to open its email. *To-Dos* (`Board/TodoBoard.swift`) lays
 out mail with something to do as four stacks: *Suggested* (found, not added), *To-Dos* (in Reminders,
 open), *Events* (in Calendar, still ahead) and *Completed*. Reminders decide what's done: tick one off
