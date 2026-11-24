@@ -17,11 +17,11 @@ struct BoardView: View {
     /// Archive, Spam or Trash when one of them is being browsed instead of the board.
     @State private var place: Place = .board
 
-    /// What the window is showing: the board, one of the collected views, or a folder.
+    /// What the window is showing: the board, one of the collected views, drafts, or a folder.
     private enum Place: Hashable {
-        case board, new, notes, todos, analytics, folder(Folder)
+        case board, new, notes, todos, analytics, drafts, folder(Folder)
 
-        static let all: [Place] = [.board, .new, .notes, .todos, .analytics, .folder(.archive), .folder(.spam), .folder(.trash)]
+        static let all: [Place] = [.board, .new, .notes, .todos, .analytics, .folder(.sent), .drafts, .folder(.archive), .folder(.spam), .folder(.trash)]
 
         var title: String {
             switch self {
@@ -30,6 +30,7 @@ struct BoardView: View {
             case .notes: "Notes"
             case .todos: "To-Dos"
             case .analytics: "Analytics"
+            case .drafts: "Drafts"
             case .folder(let folder): folder.title
             }
         }
@@ -41,6 +42,7 @@ struct BoardView: View {
             case .notes: "note.text"
             case .todos: "checklist"
             case .analytics: "chart.bar.xaxis"
+            case .drafts: "doc.text"
             case .folder(let folder): folder.systemImage
             }
         }
@@ -72,6 +74,7 @@ struct BoardView: View {
     /// Comets in the air: mail on its way to the lane it was just filed into.
     @State private var comets: [Comet] = []
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.colorScheme) private var colorScheme
     #if os(macOS)
     @Environment(\.openWindow) private var openWindow
     @Environment(\.openSettings) private var openSettings
@@ -111,24 +114,35 @@ struct BoardView: View {
                 }
                 .onChange(of: openItem) { _, item in
                     if let item { readerItem = item }
-                    withAnimation(.snappy(duration: 0.3)) { readerOpen = item != nil }
+                    withAnimation(reduceMotion ? .easeOut(duration: 0.2) : .spring(duration: 0.34, bounce: 0.08)) {
+                        readerOpen = item != nil
+                    }
                 }
                 .task {
                     EmailWebView.warmUp()
-                    await archive.refreshCount()
+                    if FeatureFlags.icloudArchive { await archive.refreshCount() }
                 }
                 .mailShortcuts(
-                    isEnabled: (selectedThreadID != nil || !selection.isEmpty) && !showingPalette && laneEditor == nil,
+                    isEnabled: (selectedThreadID != nil || !selection.isEmpty) && !showingPalette && laneEditor == nil && model.composeRequest == nil,
                     archive: archiveSelected,
                     trash: trashSelected,
                     spam: spamSelected,
                     next: { step(1) },
                     previous: { step(-1) },
-                    selectAll: selectAllAction
+                    reply: selectedThreadID.map { id in { model.replyRequest = ReplyRequest(threadID: id, kind: .reply) } },
+                    replyAll: selectedThreadID.map { id in { model.replyRequest = ReplyRequest(threadID: id, kind: .replyAll) } },
+                    forward: selectedThreadID.map { id in { model.replyRequest = ReplyRequest(threadID: id, kind: .forward) } },
+                    selectAll: selectAllAction,
+                    dismiss: dismissAction
                 )
                 .safeAreaInset(edge: .bottom) {
                     softlyAppearing(selectionBar, when: !selection.isEmpty)
                 }
+                #if os(macOS)
+                // Overlay drawer over the board and its edge beacons rather than `.inspector`, so
+                // opening an email covers off-screen beacons cleanly and keeps the top bar centered.
+                .overlay { macReaderDrawer }
+                #else
                 .inspector(isPresented: Binding(
                     get: { readerOpen },
                     set: { if !$0 { closeReader() } }
@@ -144,6 +158,7 @@ struct BoardView: View {
                             .inspectorColumnWidth(min: 800, ideal: 860, max: 1400)
                     }
                 }
+                #endif
         }
         .overlay {
             if showingPalette {
@@ -151,6 +166,9 @@ struct BoardView: View {
                     commands: paletteCommands,
                     threads: model.threads.map(paletteItem(for:)),
                     searchMail: { text in
+                        guard FeatureFlags.icloudArchive else {
+                            return (try? await model.searchMail(text))?.map(paletteItem(for:)) ?? []
+                        }
                         // Live mail and the archive together. Neither fails the other: if Resend's
                         // search errors, what the archive found still shows.
                         async let archived = archive.search(text)
@@ -159,6 +177,9 @@ struct BoardView: View {
                     },
                     smartSearch: { description in
                         let result = try await model.smartSearch(description)
+                        guard FeatureFlags.icloudArchive else {
+                            return (result.threads.map(paletteItem(for:)), result.note)
+                        }
                         var archived: [ArchiveHit] = []
                         for keywords in result.plan.keywordSets {
                             let found = await archive.search(keywords, sender: result.plan.sender, startDate: result.plan.startDate, endDate: result.plan.endDate)
@@ -177,9 +198,11 @@ struct BoardView: View {
         .focusedSceneValue(\.showCommandPalette) { showingPalette.toggle() }
         .focusedSceneValue(\.laneEditor, $laneEditor)
         #else
-        // No menu bar on iPhone; iPad keyboards still get ⌘K.
+        // No menu bar on iPhone; iPad keyboards still get ⌘K and ⌘N.
         .background {
             Group {
+                Button("New Message") { model.openNewCompose() }
+                    .keyboardShortcut("n")
                 Button("Command Palette") { showingPalette.toggle() }
                     .keyboardShortcut("k")
                 Button("Refresh") { Task { await model.refresh() } }
@@ -193,6 +216,9 @@ struct BoardView: View {
         #endif
         .sheet(item: $laneEditor) { mode in
             LaneEditor(mode: mode)
+        }
+        .sheet(item: $model.composeRequest) { seed in
+            ComposeSheet(seed: seed, defaultInboxID: model.selectedInboxID ?? "")
         }
         #if os(iOS)
         .sheet(isPresented: $showingSettings) {
@@ -262,6 +288,7 @@ struct BoardView: View {
         case .notes: NotesList(selectedThreadID: $selectedThreadID)
         case .todos: TodoBoard(selectedThreadID: $selectedThreadID)
         case .analytics: AnalyticsView()
+        case .drafts: DraftsList()
         case .folder(let folder): FolderList(folder: folder, selectedThreadID: $selectedThreadID)
         }
     }
@@ -320,16 +347,6 @@ struct BoardView: View {
         // Clicking empty board space closes the open email. Cards and buttons handle their own clicks.
         .contentShape(Rectangle())
         .onTapGesture { closeReader() }
-        .background {
-            // Esc closes the open email (the palette handles Esc itself while it's up).
-            // It clears picked cards first, if there are any.
-            Button("Close Email") {
-                if selection.isEmpty { closeReader() } else { selection = [] }
-            }
-            .keyboardShortcut(.cancelAction)
-            .disabled((selectedThreadID == nil && selectedArchiveID == nil && selection.isEmpty) || showingPalette)
-            .hidden()
-        }
         .refreshable { await model.refresh() }
     }
 
@@ -416,6 +433,65 @@ struct BoardView: View {
         .overlay(alignment: .top) { Divider() }
     }
 
+    #if os(macOS)
+    /// Floating right-side overlay drawer for the open email. Covers the board and any trailing
+    /// edge beacons instead of pushing them aside, and leaves the centered top bar in place.
+    /// Clicking anywhere outside the drawer dismisses it.
+    @ViewBuilder
+    private var macReaderDrawer: some View {
+        ZStack(alignment: .trailing) {
+            if readerOpen {
+                Color.black
+                    .opacity(colorScheme == .dark ? 0.36 : 0.12)
+                    .contentShape(Rectangle())
+                    .onTapGesture { closeReader() }
+                    .transition(.opacity)
+            }
+
+            if readerOpen, let readerItem {
+                GeometryReader { proxy in
+                    let maxAvailable = max(proxy.size.width - 24, 360)
+                    let width = min(max(proxy.size.width * 0.64, 580), min(920, maxAvailable))
+                    HStack(spacing: 0) {
+                        Color.clear
+                            .contentShape(Rectangle())
+                            .onTapGesture { closeReader() }
+                        Group {
+                            switch readerItem {
+                            case .archive(let id):
+                                ArchiveMessageView(id: id) { closeReader() }
+                            case .thread(let id):
+                                threadReader(id)
+                            }
+                        }
+                        .frame(width: width)
+                        .frame(maxHeight: .infinity)
+                        .background(Color.readerSurface)
+                        .clipShape(RoundedRectangle(cornerRadius: 16))
+                        .overlay {
+                            RoundedRectangle(cornerRadius: 16)
+                                .strokeBorder(
+                                    colorScheme == .dark ? Color.white.opacity(0.11) : Color.black.opacity(0.09),
+                                    lineWidth: 1
+                                )
+                        }
+                        .shadow(
+                            color: .black.opacity(colorScheme == .dark ? 0.65 : 0.18),
+                            radius: 28,
+                            x: -8,
+                            y: 10
+                        )
+                        .padding(.top, 4)
+                        .padding(.trailing, 12)
+                        .padding(.bottom, 12)
+                    }
+                }
+                .transition(reduceMotion ? .opacity : .move(edge: .trailing).combined(with: .opacity))
+            }
+        }
+    }
+    #endif
+
     /// The open email. On iPhone and iPad it's one page among its stack's emails, so you can
     /// drag sideways to the next or previous one and see it coming before you let go.
     @ViewBuilder
@@ -456,6 +532,15 @@ struct BoardView: View {
         return selectAllCards
     }
 
+    /// Esc clears picked cards first, or closes the open email on any tab.
+    private var dismissAction: (() -> Void)? {
+        guard !showingPalette, laneEditor == nil,
+              selectedThreadID != nil || selectedArchiveID != nil || !selection.isEmpty else { return nil }
+        return {
+            if selection.isEmpty { closeReader() } else { selection = [] }
+        }
+    }
+
     /// ⌘A. Picks every card in the lane you're working in (the one holding a picked card or the
     /// open email); pressed again, or with nothing to go by, every card on the board.
     private func selectAllCards() {
@@ -494,6 +579,15 @@ struct BoardView: View {
 
         if let thread = selectedThreadID.flatMap(model.thread) {
             let subject = thread.subject?.isEmpty == false ? thread.subject! : "(no subject)"
+            items.append(PaletteItem(id: "reply", title: "Reply", subtitle: subject, systemImage: "arrowshape.turn.up.left", keywords: "respond answer write r") {
+                model.replyRequest = ReplyRequest(threadID: thread.id, kind: .reply)
+            })
+            items.append(PaletteItem(id: "reply-all", title: "Reply All", subtitle: subject, systemImage: "arrowshape.turn.up.left.2", keywords: "respond everyone answer") {
+                model.replyRequest = ReplyRequest(threadID: thread.id, kind: .replyAll)
+            })
+            items.append(PaletteItem(id: "forward", title: "Forward", subtitle: subject, systemImage: "arrowshape.turn.up.right", keywords: "send share pass f") {
+                model.replyRequest = ReplyRequest(threadID: thread.id, kind: .forward)
+            })
             let current = model.column(of: thread)
             for column in model.columns where column != current {
                 let info = ColumnInfo(column: column, model: model)
@@ -501,7 +595,7 @@ struct BoardView: View {
                     Task { await model.move(threadID: thread.id, to: column) }
                 })
             }
-            if thread.folder != .inbox {
+            if thread.folder != .inbox && thread.folder != .sent {
                 items.append(PaletteItem(id: "unarchive", title: thread.folder == .spam ? "Not Spam" : "Move to Inbox", subtitle: subject, systemImage: "tray.and.arrow.down", keywords: "unarchive restore back board rescue") {
                     restoreSelected()
                 })
@@ -545,6 +639,9 @@ struct BoardView: View {
             })
         }
 
+        items.append(PaletteItem(id: "new-message", title: "New Message", systemImage: "square.and.pencil", keywords: "compose write email send draft") {
+            model.openNewCompose()
+        })
         for target in Place.all where target != place {
             items.append(PaletteItem(id: "show-\(target.title)", title: "Show \(target.title)", systemImage: target.systemImage, keywords: "view browse open folder mailbox junk tab reminders tasks events") {
                 place = target
@@ -739,6 +836,10 @@ struct BoardView: View {
 
                 TopTabs(tabs: folderTabs, selection: $place)
 
+                TopComposeButton {
+                    model.openNewCompose()
+                }
+
                 TopSearchButton {
                     showingPalette.toggle()
                 }
@@ -748,8 +849,8 @@ struct BoardView: View {
         .sharedBackgroundVisibility(.hidden)
     }
 
-    /// The 5 workspace tabs shown in the center capsule. Archive, Spam, and Trash have their
-    /// own strip on the right (`folderTabs`).
+    /// The 5 workspace tabs shown in the center capsule. Sent, Drafts, Archive, Spam, and Trash
+    /// have their own strip on the right (`folderTabs`).
     private var workspaceTabs: [TopTab<Place>] {
         let primary: [Place] = [.board, .new, .notes, .todos, .analytics]
         return primary.map { place in
@@ -759,11 +860,15 @@ struct BoardView: View {
         }
     }
 
-    /// Archive, Spam and Trash, always in view on the right.
+    /// Sent, Drafts, Archive, Spam and Trash, always in view on the right.
     private var folderTabs: [TopTab<Place>] {
-        [Folder.archive, .spam, .trash].map { folder in
-            TopTab(id: .folder(folder), title: folder.title, systemImage: folder.systemImage)
-        }
+        [
+            TopTab(id: .folder(.sent), title: Folder.sent.title, systemImage: Folder.sent.systemImage),
+            TopTab(id: .drafts, title: Place.drafts.title, systemImage: Place.drafts.systemImage, badge: model.drafts.count),
+            TopTab(id: .folder(.archive), title: Folder.archive.title, systemImage: Folder.archive.systemImage),
+            TopTab(id: .folder(.spam), title: Folder.spam.title, systemImage: Folder.spam.systemImage),
+            TopTab(id: .folder(.trash), title: Folder.trash.title, systemImage: Folder.trash.systemImage),
+        ]
     }
     #else
     @ToolbarContentBuilder
@@ -818,6 +923,12 @@ struct BoardView: View {
         ToolbarSpacer(.fixed, placement: .primaryAction)
 
         ToolbarItemGroup(placement: .primaryAction) {
+            Button {
+                model.openNewCompose()
+            } label: {
+                Label("New Message", systemImage: "square.and.pencil")
+            }
+
             Button {
                 laneEditor = .create
             } label: {

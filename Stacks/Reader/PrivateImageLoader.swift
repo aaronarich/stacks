@@ -81,22 +81,24 @@ nonisolated enum PrivateImageLoader {
     private static let maxBytes = 5_000_000
     private static let concurrency = 10
 
+    private static let imageHeaders = [
+        "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko)",
+        "Accept": "image/*",
+    ]
+
     private static let session: URLSession = {
         let config = URLSessionConfiguration.ephemeral
         config.httpCookieAcceptPolicy = .never
         config.httpShouldSetCookies = false
         config.urlCache = nil
         config.timeoutIntervalForRequest = 10
-        config.httpAdditionalHeaders = [
-            "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko)",
-            "Accept": "image/*",
-        ]
+        config.httpAdditionalHeaders = imageHeaders
         return URLSession(configuration: config)
     }()
 
     @concurrent
     static func load(_ html: String) async -> Outcome {
-        let proxy = PrivacyProxy.config
+        let proxy = PrivacyProxy.active
         var outcome = Outcome(html: html, viaProxy: proxy != nil)
         var toFetch: [String] = []
         var skipped = Set<String>()
@@ -162,11 +164,20 @@ nonisolated enum PrivateImageLoader {
     }
 
     @concurrent
-    private static func fetch(_ raw: String, proxy: PrivacyProxy.Config?) async -> FetchResult {
+    private static func fetch(_ raw: String, proxy: PrivacyProxy.Active?) async -> FetchResult {
         guard let url = url(from: raw) else { return .failed }
         do {
-            let request = proxy.map { PrivacyProxy.request("image", target: url, config: $0) } ?? URLRequest(url: url)
-            let (data, response) = try await session.data(for: request)
+            let data: Data
+            let response: URLResponse
+            switch proxy {
+            case .worker(let config):
+                (data, response) = try await session.data(for: PrivacyProxy.request("image", target: url, config: config))
+            case .native(let native):
+                guard let proxySession = PrivacyProxy.imageSession(for: native, headers: imageHeaders) else { return .failed }
+                (data, response) = try await proxySession.data(for: URLRequest(url: url))
+            case nil:
+                (data, response) = try await session.data(for: URLRequest(url: url))
+            }
             guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode),
                   data.count <= maxBytes else { return .failed }
             let mime = (http.mimeType ?? "").lowercased()

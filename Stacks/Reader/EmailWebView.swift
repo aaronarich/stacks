@@ -101,7 +101,9 @@ struct EmailWebView {
               var body = document.body;
               if (!body) { return 0; }
               var margin = parseFloat(getComputedStyle(body).marginBottom) || 0;
-              return Math.ceil(body.getBoundingClientRect().bottom + window.scrollY + margin);
+              var rectHeight = body.getBoundingClientRect().bottom + window.scrollY + margin;
+              var scrollHeight = Math.max(body.scrollHeight || 0, document.documentElement ? document.documentElement.scrollHeight : 0);
+              return Math.ceil(Math.max(rectHeight, scrollHeight)) + 8;
             })()
             """
             webView.evaluateJavaScript(script, in: nil, in: .defaultClient) { [weak self] result in

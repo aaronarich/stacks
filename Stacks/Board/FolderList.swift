@@ -102,6 +102,7 @@ struct FolderList: View {
 
     private var noun: String {
         switch folder {
+        case .sent: "sent mail"
         case .spam: "spam"
         case .trash: "mail in Trash"
         default: "archived mail"
@@ -110,6 +111,7 @@ struct FolderList: View {
 
     private var emptyTitle: String {
         switch folder {
+        case .sent: "No sent mail yet"
         case .spam: "No spam"
         case .trash: "Trash is empty"
         default: "Nothing archived yet"
@@ -118,6 +120,7 @@ struct FolderList: View {
 
     private var emptyDetail: String {
         switch folder {
+        case .sent: "Press ⌘N to write a new message, or R to reply to an open email."
         case .spam: "Mail that Resend or the sorter marks as spam lands here."
         case .trash: "Mail you delete stays here for 30 days."
         default: "Press E on an open email to archive it."
@@ -170,15 +173,17 @@ struct FolderList: View {
             isOpen: isOpen,
             isCompact: isCompact,
             showsLane: info.lane != nil,
-            note: sortedOut ? "Moved by the sorter" : nil,
+            note: sortedOut ? "Moved by the sorter" : (folder == .sent && !thread.to.isEmpty ? "To \(thread.to.joined(separator: ", "))" : nil),
             noteHelp: sortedOut ? model.decisions[thread.id]?.reason ?? "" : ""
         ) {
-            Button(folder == .spam ? "Not Spam" : "Move to Inbox") {
-                if isOpen { selectedThreadID = nil }
-                Task { await model.unarchive(thread) }
+            if folder != .sent {
+                Button(folder == .spam ? "Not Spam" : "Move to Inbox") {
+                    if isOpen { selectedThreadID = nil }
+                    Task { await model.unarchive(thread) }
+                }
+                .controlSize(.small)
+                .fixedSize()
             }
-            .controlSize(.small)
-            .fixedSize()
         }
         .onTapGesture { selectedThreadID = thread.id }
         .contextMenu { ThreadMenu(thread: thread) }

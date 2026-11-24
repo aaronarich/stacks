@@ -20,9 +20,9 @@ Requires macOS 27 / iOS 27 (Foundation Models' server-model API and Claude for F
 | `Board/` | Board columns (Mac/iPad), one-lane-at-a-time pager (iPhone), cards, lane beacons, the New tab, lane editor, ⌘K palette |
 | `Triage/` | `TriageEngine` (on-device model, then Claude) and `TriageMemory` (what you've filed where) |
 | `Annotations/` | Merged threads and notes: the model, on-device storage, attachment files |
-| `Archive/` | iCloud Mail archive: IMAP reader, MIME parser, importer, local SQLite store, reader view |
-| `Reader/` | Thread view (inspector or its own window on the Mac), the locked-down `EmailWebView`, image loading, `PrivacyProxy` client |
-| `Proxy/` | The Cloudflare Worker behind the privacy proxy (not part of the app build) |
+| `Archive/` | Optional iCloud Mail archive (off by default, behind `ICLOUD_ARCHIVE`): IMAP reader, MIME parser, importer, local SQLite store, reader view |
+| `Reader/` | Thread view (overlay drawer or its own window on the Mac), the locked-down `EmailWebView`, image loading, `PrivacyProxy` (native HTTP/HTTPS/SOCKS5 or optional Worker) |
+| `Proxy/` | Optional Cloudflare Worker for IP-hiding image fetches and redirect unwrapping (not required, and not part of the app build) |
 
 **Lanes are Resend labels.** Inbox has no label: a thread with no lane label is in Inbox. Moving a
 card swaps its lane label (`PUT …/threads/{id}/labels`), so Mac and iPhone stay in sync through
@@ -84,28 +84,189 @@ automatically. Bills and deadlines go to a **Stacks** list in Reminders (bills a
 and on the day); events go to your default calendar with write-only access. Each item links back
 with `stacks://thread/<inboxID>/<threadID>`, which opens the email in its own window on the Mac.
 
-**Images and the privacy proxy.** Images load automatically (Settings → Privacy to turn off).
-Stacks downloads them itself and inlines them, so the email never touches the network, and likely
-tracking pixels are skipped. `Proxy/worker.js` is an optional Cloudflare Worker: with its address
-and token in Settings, images are fetched by the Worker and clicked links that look like tracking
-redirects are unwrapped by it, so senders see Cloudflare's network, not your IP address. A tracked
-click is still recorded by the sender (the link is unique to you); it just isn't tied to your IP
-or browser. Deploy from `Proxy/`:
+**Images and optional privacy proxies.** No server or proxy is required. Images load automatically
+(turn off in Settings → Privacy to load per email); Stacks downloads them itself in an ephemeral
+session (no cookies, no cache, no referrer), skips likely tracking pixels, and strips common
+tracking query parameters (`utm_*`, `fbclid`, `gclid`, etc.) from links you click locally.
+
+To hide your IP address from senders too, Settings → Privacy supports two optional proxy modes:
+
+- **HTTP / HTTPS / SOCKS5 proxy (native):** point Stacks at any proxy you already run (a VPN's
+  local SOCKS5 endpoint, Tailscale exit node, Tor, Squid, etc.). Image downloads route natively
+  through Apple's `Network.ProxyConfiguration` with failover disabled so traffic never leaks around
+  an unreachable proxy.
+- **Cloudflare Worker (`Proxy/worker.js`, optional):** self-host the Worker in `Proxy/` if you also
+  want click-tracking redirect URLs unwrapped by the proxy alongside IP-hiding image fetches. A
+  tracked click is still recorded by the sender (the link is unique to you); it just isn't tied to
+  your IP or browser.
+
+  Stacks expects three `GET` routes authenticated with `Authorization: Bearer <token>` and a
+  `Stacks/` User-Agent header:
+  - `GET /health` → `200` JSON `{"ok": true}` (used by Settings → Test)
+  - `GET /image?url=<encoded-url>` → fetches a public `image/*` resource (≤ 5 MB) and returns its bytes
+  - `GET /resolve?url=<encoded-url>` → unwraps known click-tracking redirects (without fetching the final destination) and returns `{"url": "...", "unwrapped": true|false}`
+
+  To deploy from `Proxy/`, update the custom domain in `Proxy/wrangler.jsonc`, then run:
 
 ```sh
+cd Proxy
 wrangler deploy
 openssl rand -hex 32 | tee /dev/tty | wrangler secret put PROXY_TOKEN   # prints the token; paste it into Settings
 ```
 
-It's served only from the custom domain in `Proxy/wrangler.jsonc` (`workers.dev` is off), behind a
-WAF custom rule on that zone that blocks any request to the hostname that doesn't have a `Stacks/`
-User-Agent and a bearer token of the right length; the Worker then checks the token itself. The rule
-is not in this repo: it lives in the zone's custom firewall ruleset. To use your own domain, change
-the route and create the same rule for your hostname:
+If you deploy the Worker on your own domain, add a Cloudflare WAF custom rule on that zone that
+blocks requests without a `Stacks/` User-Agent and a 71-character bearer token header (`Bearer ` +
+64 hex chars; the Worker verifies the token itself with constant-time hash comparison):
 
 ```
-(http.host eq "stacks-proxy.aarich.dev" and not (starts_with(http.user_agent, "Stacks/") and len(http.request.headers["authorization"][0]) eq 71))
+(http.host eq "your-proxy.example.com" and not (starts_with(http.user_agent, "Stacks/") and len(http.request.headers["authorization"][0]) eq 71))
 ```
+
+<details>
+<summary>Example Cloudflare Worker setup (<code>Proxy/wrangler.jsonc</code> and <code>Proxy/worker.js</code>)</summary>
+
+`Proxy/wrangler.jsonc`:
+
+```jsonc
+{
+  "name": "stacks-proxy",
+  "main": "worker.js",
+  "compatibility_date": "2026-11-01",
+  // Keep workers.dev and preview URLs off so all traffic goes through your custom domain & WAF rule.
+  "workers_dev": false,
+  "preview_urls": false,
+  "routes": [{ "pattern": "your-proxy.example.com", "custom_domain": true }],
+  "observability": { "enabled": false }
+}
+```
+
+`Proxy/worker.js`:
+
+```js
+const MAX_IMAGE_BYTES = 5_000_000;
+const MAX_HOPS = 5;
+const UPSTREAM_HEADERS = {
+  "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko)",
+  "Accept-Language": "en",
+};
+
+export default {
+  async fetch(request, env) {
+    if (request.method !== "GET") return text("Method not allowed", 405);
+    if (!env.PROXY_TOKEN) return text("PROXY_TOKEN is not set", 500);
+    if (!(await authorized(request, env.PROXY_TOKEN))) return text("Unauthorized", 401);
+
+    const { pathname, searchParams } = new URL(request.url);
+    const target = parseTarget(searchParams.get("url"));
+    if (pathname === "/health") return json({ ok: true });
+    if (!target) return text("Missing or disallowed url", 400);
+
+    try {
+      if (pathname === "/image") return await image(target);
+      if (pathname === "/resolve") return await resolve(target);
+    } catch {
+      return text("Upstream request failed", 502);
+    }
+    return text("Not found", 404);
+  },
+};
+
+async function image(target) {
+  const upstream = await fetch(target, {
+    headers: { ...UPSTREAM_HEADERS, Accept: "image/*" },
+    redirect: "follow",
+    signal: AbortSignal.timeout(15_000),
+  });
+  if (!upstream.ok) return text("Upstream error", 502);
+
+  const type = (upstream.headers.get("content-type") || "").split(";")[0].trim().toLowerCase();
+  if (!type.startsWith("image/")) return text("Not an image", 415);
+  if (Number(upstream.headers.get("content-length") || 0) > MAX_IMAGE_BYTES) return text("Too large", 413);
+
+  const body = await upstream.arrayBuffer();
+  if (body.byteLength > MAX_IMAGE_BYTES) return text("Too large", 413);
+  return new Response(body, { headers: { "Content-Type": type, "Cache-Control": "private, max-age=86400" } });
+}
+
+// Follows redirects only while the link still looks like a tracker, never requesting the destination.
+async function resolve(target) {
+  let current = target;
+  let unwrapped = false;
+  for (let hop = 0; hop < MAX_HOPS && looksLikeTracker(current); hop++) {
+    const response = await fetch(current, {
+      headers: { ...UPSTREAM_HEADERS, Accept: "text/html,*/*" },
+      redirect: "manual",
+      signal: AbortSignal.timeout(6_000),
+    });
+    response.body?.cancel();
+    const location = response.headers.get("location");
+    if (response.status < 300 || response.status >= 400 || !location) break;
+    const next = parseTarget(new URL(location, current).toString());
+    if (!next) break;
+    current = next;
+    unwrapped = true;
+  }
+  return json({ url: current.toString(), unwrapped });
+}
+
+const TRACKER_LABELS = new Set([
+  "click", "clicks", "clk", "track", "tracking", "trk", "link", "links", "lnk", "elink", "url",
+  "redirect", "go", "email", "e", "t", "r", "ct", "cl", "mailer",
+]);
+const TRACKER_DOMAINS = [
+  "list-manage.com", "sendgrid.net", "mailgun.org", "mandrillapp.com", "hubspotlinks.com",
+  "hubspotemail.net", "awstrack.me", "mjt.lu", "klclick.com", "klclick1.com", "klclick2.com",
+  "klclick3.com", "rs6.net", "createsend1.com", "cmail19.com", "cmail20.com", "exct.net",
+  "sparkpostmail.com", "pstmrk.it", "customeriomail.com", "beehiiv.com", "convertkit-mail.com",
+  "convertkit-mail2.com", "sailthru.com", "mkt.com", "t.co", "bit.ly", "lnkd.in",
+];
+const TRACKER_PATHS = [/\/ls\/click/i, /\/wf\/click/i, /\/track\/click/i, /\/CL0\//, /\/e\/c\//i, /\/c\/ey/i, /^\/redirect\b/i];
+
+function looksLikeTracker(url) {
+  const host = url.hostname.toLowerCase();
+  if (TRACKER_DOMAINS.some((domain) => host === domain || host.endsWith("." + domain))) return true;
+  const labels = host.split(".").slice(0, -2);
+  if (labels.some((label) => TRACKER_LABELS.has(label) || /^(click|track|link|email)\d+$/.test(label))) return true;
+  return TRACKER_PATHS.some((pattern) => pattern.test(url.pathname));
+}
+
+function parseTarget(raw) {
+  let url;
+  try { url = new URL(raw); } catch { return null; }
+  if (url.protocol !== "http:" && url.protocol !== "https:") return null;
+  const host = url.hostname.toLowerCase();
+  if (!host.includes(".") || host.endsWith(".local") || host.endsWith(".internal") || host === "localhost") return null;
+  if (/^[\d.]+$/.test(host) || host.includes(":") || host.startsWith("[")) return null;
+  url.username = "";
+  url.password = "";
+  return url;
+}
+
+async function authorized(request, token) {
+  const header = request.headers.get("Authorization") || "";
+  const given = header.startsWith("Bearer ") ? header.slice(7) : "";
+  const encoder = new TextEncoder();
+  const [a, b] = await Promise.all([
+    crypto.subtle.digest("SHA-256", encoder.encode(given)),
+    crypto.subtle.digest("SHA-256", encoder.encode(token)),
+  ]);
+  const left = new Uint8Array(a);
+  const right = new Uint8Array(b);
+  let diff = 0;
+  for (let i = 0; i < left.length; i++) diff |= left[i] ^ right[i];
+  return diff === 0;
+}
+
+function text(message, status) {
+  return new Response(message, { status, headers: { "Content-Type": "text/plain" } });
+}
+
+function json(value) {
+  return new Response(JSON.stringify(value), { headers: { "Content-Type": "application/json" } });
+}
+```
+
+</details>
 
 **Selecting several cards.** ⌘-click picks cards without opening them; ⇧-click picks everything from
 the last-clicked card (or the open email) to the one you click, within a lane. On iPhone and iPad,
@@ -168,15 +329,14 @@ through iCloud key-value storage; attachment files go in the app's iCloud Drive 
 there is one, otherwise they stay on the device (`NoteFiles`). Both need the iCloud entitlements
 described below. Disconnecting Resend does not delete notes.
 
-**iCloud Mail archive.** Old iCloud mail, copied onto the device so Stacks can search it
-(`Archive/`). *Settings → iCloud Mail Archive* takes an iCloud address and an app-specific
-password; **Import Mail** then reads every folder over IMAP (read-only: `EXAMINE` and `BODY.PEEK`,
-skipping Junk, Trash and Drafts), parses each message (`MIMEParser`), and stores it in a local
-SQLite database with a full-text index, attachments as files beside it (`ArchiveStore`, in
-Application Support). ⌘K searches the archive alongside live mail; results carry an "iCloud" chip
-and open in the normal reader. The archive is read-only (no lanes, sorting, or read state) and
-stays on the device that imported it. Imports resume per folder and skip messages already stored,
-so stopping and re-running is safe.
+**iCloud Mail archive (opt-in feature flag).** Off by default in public builds (`App/FeatureFlags.swift`).
+To enable it, add `ICLOUD_ARCHIVE` to *Active Compilation Conditions* (`SWIFT_ACTIVE_COMPILATION_CONDITIONS`)
+in Xcode or pass `SWIFT_ACTIVE_COMPILATION_CONDITIONS='DEBUG ICLOUD_ARCHIVE'` to `xcodebuild`. When
+enabled, *Settings → iCloud Mail Archive* copies old iCloud mail onto the device over read-only IMAP
+(`EXAMINE` and `BODY.PEEK`, skipping Junk, Trash and Drafts), parses each message (`MIMEParser`),
+and stores it in a local SQLite database with a full-text index (`ArchiveStore`, in Application
+Support) so ⌘K searches it alongside live mail. The archive is read-only and stays on the device
+that imported it; imports resume per folder and skip messages already stored.
 
 **Archive, Spam, Trash.** The top bar switches between the board and a list of each folder
 (`Board/FolderList.swift`) in the same light as the New tab: each email carries its lane's color,

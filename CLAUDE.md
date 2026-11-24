@@ -13,6 +13,9 @@ xcodebuild -scheme Stacks -destination 'generic/platform=iOS Simulator' -configu
 
 # Signed Mac build, as Xcode does it (catches entitlement and provisioning problems).
 xcodebuild -scheme Stacks -destination 'platform=macOS' -configuration Debug -allowProvisioningUpdates build
+
+# Opt-in build with the iCloud Mail archive enabled (off by default in `App/FeatureFlags.swift`).
+xcodebuild -scheme Stacks -destination 'platform=macOS' -configuration Debug build CODE_SIGNING_ALLOWED=NO SWIFT_ACTIVE_COMPILATION_CONDITIONS='DEBUG ICLOUD_ARCHIVE'
 ```
 
 There are no tests. The app can't be driven from the command line, so UI changes are verified by
@@ -101,10 +104,17 @@ Set these up on each machine; none of it is committed.
 
 - **Resend API key** (Full access) and optional **Claude API key**: pasted into the app's Settings,
   stored in the Keychain.
-- **Privacy proxy**: the Worker's address (`https://stacks-proxy.aarich.dev`) and token go in
-  Settings → Privacy. The WAF rule that guards it is in Cloudflare, not this repo (see the README).
-- **iCloud Mail archive**: the address and app-specific password go in Settings → iCloud Mail
-  Archive. The imported archive itself is per device and is not synced or committed.
+- **Privacy proxy (optional)**: Settings → Privacy supports three modes (`PrivacyProxy.Mode`):
+  `Off` (default; still downloads images in an ephemeral session, skips trackers, and strips
+  tracking query params locally), `HTTP / SOCKS Proxy` (native `Network.ProxyConfiguration` with
+  optional credentials in Keychain `.nativeProxyPassword`), or `Cloudflare Worker` (address + token
+  in Keychain `.proxyToken`, guarded by a WAF rule in Cloudflare). Existing installs with a saved
+  Worker URL automatically default to `.worker`.
+- **iCloud Mail archive (feature-flagged)**: gated behind `FeatureFlags.icloudArchive`
+  (`App/FeatureFlags.swift`), off by default so public builds omit the UI and search hooks. Enable
+  locally with `ICLOUD_ARCHIVE` in `SWIFT_ACTIVE_COMPILATION_CONDITIONS`. When enabled, the address
+  and app-specific password go in Settings → iCloud Mail Archive, and the imported archive stays per
+  device.
 - **Mail cache, sorting memory, merges, notes**: on each device (see `LocalStore`,
   `AnnotationStore`, `NoteFiles`). Nothing syncs between devices yet.
 

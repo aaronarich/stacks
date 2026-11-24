@@ -17,9 +17,25 @@ extension View {
         spam: @escaping () -> Void,
         next: @escaping () -> Void,
         previous: @escaping () -> Void,
-        selectAll: (() -> Void)? = nil
+        reply: (() -> Void)? = nil,
+        replyAll: (() -> Void)? = nil,
+        forward: (() -> Void)? = nil,
+        selectAll: (() -> Void)? = nil,
+        dismiss: (() -> Void)? = nil
     ) -> some View {
-        modifier(MailShortcuts(isEnabled: isEnabled, archive: archive, trash: trash, spam: spam, next: next, previous: previous, selectAll: selectAll))
+        modifier(MailShortcuts(
+            isEnabled: isEnabled,
+            archive: archive,
+            trash: trash,
+            spam: spam,
+            next: next,
+            previous: previous,
+            reply: reply,
+            replyAll: replyAll,
+            forward: forward,
+            selectAll: selectAll,
+            dismiss: dismiss
+        ))
     }
 }
 
@@ -30,17 +46,27 @@ private struct MailShortcuts: ViewModifier {
     let spam: () -> Void
     let next: () -> Void
     let previous: () -> Void
+    let reply: (() -> Void)?
+    let replyAll: (() -> Void)?
+    let forward: (() -> Void)?
     /// ⌘A on the board. `nil` where there are no cards to pick (a folder, the palette up).
     let selectAll: (() -> Void)?
+    /// Escape: clears picked cards or closes the open email (works even when the email web view has focus).
+    let dismiss: (() -> Void)?
 
     func body(content: Content) -> some View {
         #if os(macOS)
         content.background {
             KeyMonitor { event in
+                let bareModifiers = event.modifierFlags.intersection(.deviceIndependentFlagsMask).subtracting([.function, .numericPad, .capsLock])
+                if let dismiss, event.keyCode == 53, bareModifiers.isEmpty {
+                    dismiss()
+                    return true
+                }
                 // ⌘A picks cards. Text fields never get here (the monitor skips them), and an
                 // email being read keeps ⌘A for selecting its own text.
                 if let selectAll, event.charactersIgnoringModifiers?.lowercased() == "a",
-                   event.modifierFlags.intersection(.deviceIndependentFlagsMask).subtracting([.function, .numericPad, .capsLock]) == .command,
+                   bareModifiers == .command,
                    !String(describing: type(of: event.window?.firstResponder as Any)).contains("WK") {
                     selectAll()
                     return true
@@ -54,6 +80,10 @@ private struct MailShortcuts: ViewModifier {
                     spam()
                     return true
                 }
+                if let replyAll, event.charactersIgnoringModifiers?.lowercased() == "r", modifiers == .shift {
+                    replyAll()
+                    return true
+                }
                 guard modifiers.isEmpty else { return false }
                 switch event.keyCode {
                 case 51, 117: // Delete (Backspace) and Forward Delete
@@ -65,6 +95,12 @@ private struct MailShortcuts: ViewModifier {
                     case "e": archive()
                     case "j": next()
                     case "k": previous()
+                    case "r":
+                        guard let reply else { return false }
+                        reply()
+                    case "f":
+                        guard let forward else { return false }
+                        forward()
                     default: return false
                     }
                 }
@@ -84,11 +120,17 @@ private struct MailShortcuts: ViewModifier {
                 Button("Previous Email", action: previous).keyboardShortcut(.leftArrow, modifiers: [])
                 Button("Next Email", action: next).keyboardShortcut(.downArrow, modifiers: [])
                 Button("Previous Email", action: previous).keyboardShortcut(.upArrow, modifiers: [])
+                if let reply { Button("Reply", action: reply).keyboardShortcut("r", modifiers: []) }
+                if let replyAll { Button("Reply All", action: replyAll).keyboardShortcut("r", modifiers: .shift) }
+                if let forward { Button("Forward", action: forward).keyboardShortcut("f", modifiers: []) }
             }
             .disabled(!isEnabled)
             .hidden()
             if let selectAll {
                 Button("Select All", action: selectAll).keyboardShortcut("a", modifiers: .command).hidden()
+            }
+            if let dismiss {
+                Button("Close", action: dismiss).keyboardShortcut(.cancelAction).hidden()
             }
         }
         #endif

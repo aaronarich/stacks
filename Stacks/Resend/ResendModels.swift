@@ -1,4 +1,5 @@
 import Foundation
+import UniformTypeIdentifiers
 
 // Shapes from Resend's Inbox API reference (https://resend.com/docs/api-reference/inboxes).
 // Keys arrive in snake_case; the decoder converts them.
@@ -172,6 +173,87 @@ nonisolated struct EmailAddress: Hashable, Sendable {
     }
 
     var displayName: String { name ?? address }
+}
+
+/// An unsent draft stored in a Resend Inbox (`/inboxes/{id}/drafts`).
+nonisolated struct InboxDraft: Codable, Identifiable, Hashable, Sendable {
+    let id: String
+    let type: String
+    let to: [String]
+    let cc: [String]
+    let bcc: [String]
+    let subject: String?
+    let html: String?
+    let text: String?
+    let threadId: String?
+    let replyToEmailId: String?
+    let createdAt: Date?
+    let updatedAt: Date?
+    let attachments: [Attachment]
+
+    nonisolated struct Attachment: Codable, Hashable, Sendable {
+        let id: String?
+        let filename: String?
+        let contentType: String?
+        let size: Int?
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, type, to, cc, bcc, subject, html, text, threadId, replyToEmailId, createdAt, updatedAt, attachments
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        type = try c.decodeIfPresent(String.self, forKey: .type) ?? "standalone"
+        to = try c.decodeIfPresent([String].self, forKey: .to) ?? []
+        cc = try c.decodeIfPresent([String].self, forKey: .cc) ?? []
+        bcc = try c.decodeIfPresent([String].self, forKey: .bcc) ?? []
+        subject = try c.decodeIfPresent(String.self, forKey: .subject)
+        html = try c.decodeIfPresent(String.self, forKey: .html)
+        text = try c.decodeIfPresent(String.self, forKey: .text)
+        threadId = try c.decodeIfPresent(String.self, forKey: .threadId)
+        replyToEmailId = try c.decodeIfPresent(String.self, forKey: .replyToEmailId)
+        createdAt = try c.decodeIfPresent(Date.self, forKey: .createdAt)
+        updatedAt = try c.decodeIfPresent(Date.self, forKey: .updatedAt)
+        attachments = try c.decodeIfPresent([Attachment].self, forKey: .attachments) ?? []
+    }
+
+    var isReply: Bool { type == "reply" || threadId != nil }
+
+    var snippet: String {
+        let source = text ?? html?.replacing(#/<[^>]+>/#, with: " ") ?? ""
+        let collapsed = source.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        return String(collapsed.prefix(160))
+    }
+}
+
+/// A local file attached to an outgoing message or draft, encoded as base64 for Resend.
+nonisolated struct OutgoingAttachment: Identifiable, Hashable, Sendable {
+    static let maxTotalBytes = 25 * 1024 * 1024
+
+    let id: UUID
+    let filename: String
+    let contentType: String
+    let data: Data
+
+    init(id: UUID = UUID(), filename: String, contentType: String, data: Data) {
+        self.id = id
+        self.filename = filename
+        self.contentType = contentType
+        self.data = data
+    }
+
+    var size: Int { data.count }
+
+    static func load(from url: URL) throws -> OutgoingAttachment {
+        let scoped = url.startAccessingSecurityScopedResource()
+        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+        let data = try Data(contentsOf: url)
+        let filename = url.lastPathComponent.isEmpty ? "attachment" : url.lastPathComponent
+        let mime = UTType(filenameExtension: url.pathExtension)?.preferredMIMEType ?? "application/octet-stream"
+        return OutgoingAttachment(filename: filename, contentType: mime, data: data)
+    }
 }
 
 // MARK: - Decoding helpers

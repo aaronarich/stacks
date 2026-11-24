@@ -28,6 +28,7 @@ final class ArchiveModel {
     }
 
     func refreshCount() async {
+        guard FeatureFlags.icloudArchive else { return }
         messageCount = try? await ArchiveStore.shared.count()
         sizeOnDisk = await ArchiveStore.shared.sizeOnDisk()
     }
@@ -45,13 +46,14 @@ final class ArchiveModel {
     /// unreadable: search over live mail shouldn't fail because of it. It always asks the
     /// store (not the cached count), so mail is findable while an import is still running.
     func search(_ text: String, sender: String? = nil, startDate: String? = nil, endDate: String? = nil) async -> [ArchiveHit] {
+        guard FeatureFlags.icloudArchive else { return [] }
         return (try? await ArchiveStore.shared.search(text, sender: sender, startDate: startDate, endDate: endDate)) ?? []
     }
 
     // MARK: Import
 
     func startImport() {
-        guard !isImporting else { return }
+        guard FeatureFlags.icloudArchive, !isImporting else { return }
         let appleID = UserDefaults.standard.string(forKey: Self.appleIDKey)?.trimmingCharacters(in: .whitespaces) ?? ""
         guard !appleID.isEmpty, let password = Keychain.read(.icloudAppPassword), !password.isEmpty else {
             importState = .failed("Enter your iCloud Mail address and an app-specific password first.")

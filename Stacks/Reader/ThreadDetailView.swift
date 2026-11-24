@@ -23,9 +23,11 @@ struct ThreadDetailView: View {
     @State private var loadError: String?
     @State private var addingNote = false
     @State private var addingReminder = false
+    @State private var inlineReplyKind: ReplyKind?
     @State private var confirmingUnsubscribe = false
     @State private var isUnsubscribing = false
     @Environment(\.openURL) private var openURL
+    @Environment(\.colorScheme) private var colorScheme
     #if os(iOS)
     private static let topID = "top"
 
@@ -38,6 +40,12 @@ struct ThreadDetailView: View {
         }
     }
     #endif
+
+    private var laneInfo: ColumnInfo? {
+        thread.map { ColumnInfo(column: model.column(of: $0), model: model) }
+    }
+
+    private var laneColor: Color { laneInfo?.color ?? .secondary }
 
     var body: some View {
         Group {
@@ -66,7 +74,7 @@ struct ThreadDetailView: View {
             VStack(alignment: .leading, spacing: 0) { everything }
             #endif
         }
-        .background(Color.canvasBackground)
+        .background(Color.readerSurface)
         .task(id: threadID) { await load() }
         .onChange(of: isActive) { _, active in
             if active, !isLoading { Task { await model.setRead(true, threadID: threadID, byUser: false) } }
@@ -88,7 +96,10 @@ struct ThreadDetailView: View {
         }
         #endif
         .animation(.easeOut(duration: 0.18), value: isLoading)
-        .onChange(of: threadID) { addingNote = false }
+        .onChange(of: threadID) {
+            addingNote = false
+            inlineReplyKind = nil
+        }
         .onChange(of: model.noteRequest, initial: true) { _, request in
             if request == threadID {
                 addingNote = true
@@ -101,12 +112,25 @@ struct ThreadDetailView: View {
                 model.reminderRequest = nil
             }
         }
+        .onChange(of: model.replyRequest, initial: true) { _, request in
+            if let request, request.threadID == threadID {
+                model.replyRequest = nil
+                startReply(request.kind)
+            }
+        }
+        .onChange(of: model.threadReloadToken[threadID]) { _, token in
+            if token != nil {
+                Task { await load(forceRefresh: true) }
+            }
+        }
     }
 
     @ViewBuilder
     private var everything: some View {
         header
-        Divider()
+        Rectangle()
+            .fill(.primary.opacity(colorScheme == .dark ? 0.07 : 0.08))
+            .frame(height: 1)
         if inboxID == nil || inboxID == model.selectedInboxID {
             NotesPanel(threadID: threadID, isAdding: $addingNote)
         }
@@ -142,65 +166,140 @@ struct ThreadDetailView: View {
     /// The email whose mailing list the Unsubscribe button acts on: the latest one received.
     private var listEmail: ThreadEmail? { emails.last { $0.direction == "inbound" } }
 
+    /// The message replies and forwards target: the latest inbound message, or the newest email.
+    private var replyTargetEmail: ThreadEmail? { listEmail ?? emails.last }
+
+    private func startReply(_ kind: ReplyKind) {
+        guard let target = replyTargetEmail, let activeInbox = inboxID ?? model.selectedInboxID else { return }
+        #if os(macOS)
+        withAnimation(.spring(duration: 0.28, bounce: 0.08)) {
+            inlineReplyKind = kind
+        }
+        #else
+        model.composeRequest = .threadReply(.init(
+            inboxID: activeInbox,
+            threadID: threadID,
+            email: target,
+            kind: kind,
+            to: "",
+            cc: "",
+            bcc: "",
+            subject: ComposeFormat.prefixedSubject(target.subject, kind: kind),
+            body: "",
+            attachments: [],
+            draftID: nil
+        ))
+        #endif
+    }
+
     @ViewBuilder
     private var unsubscribeButton: some View {
         if let email = listEmail, let option = model.unsubscribeOptions[email.id] {
             let sender = email.sender.displayName
             if model.unsubscribedSenders.contains(email.sender.address.lowercased()) {
                 Label("Unsubscribed", systemImage: "checkmark.circle.fill")
+                    .font(.system(size: 12, weight: .medium, design: .rounded))
                     .foregroundStyle(.green)
                     .transition(.scale.combined(with: .opacity))
             } else {
+                #if os(macOS)
+                ReaderPillButton("Unsubscribe", systemImage: "bell.slash") {
+                    confirmingUnsubscribe = true
+                }
+                .disabled(isUnsubscribing)
+                .help("Leave this mailing list, the way \(sender) asks mail apps to")
+                .confirmationDialog("Unsubscribe from \(sender)?", isPresented: $confirmingUnsubscribe) {
+                    unsubscribeConfirmActions(email: email)
+                } message: {
+                    unsubscribeMessage(sender: sender, method: option.method)
+                }
+                #else
                 Button("Unsubscribe", systemImage: "bell.slash") { confirmingUnsubscribe = true }
                     .disabled(isUnsubscribing)
                     .help("Leave this mailing list, the way \(sender) asks mail apps to")
                     .confirmationDialog("Unsubscribe from \(sender)?", isPresented: $confirmingUnsubscribe) {
-                        Button("Unsubscribe") {
-                            isUnsubscribing = true
-                            Task {
-                                let next = await model.unsubscribe(from: email)
-                                isUnsubscribing = false
-                                if let next { openURL(next) }
-                            }
-                        }
+                        unsubscribeConfirmActions(email: email)
                     } message: {
-                        switch option.method {
-                        case .oneClick: Text("Stacks tells \(sender) to stop. Nothing else to do.")
-                        case .web: Text("This opens \(sender)'s unsubscribe page in your browser to finish.")
-                        case .mail: Text("\(sender) unsubscribes you by email. This starts that message in your mail app.")
-                        }
+                        unsubscribeMessage(sender: sender, method: option.method)
                     }
+                #endif
             }
         }
     }
 
+    @ViewBuilder
+    private func unsubscribeConfirmActions(email: ThreadEmail) -> some View {
+        Button("Unsubscribe") {
+            isUnsubscribing = true
+            Task {
+                let next = await model.unsubscribe(from: email)
+                isUnsubscribing = false
+                if let next { openURL(next) }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func unsubscribeMessage(sender: String, method: UnsubscribeOption.Method) -> some View {
+        switch method {
+        case .oneClick: Text("Stacks tells \(sender) to stop. Nothing else to do.")
+        case .web: Text("This opens \(sender)'s unsubscribe page in your browser to finish.")
+        case .mail: Text("\(sender) unsubscribes you by email. This starts that message in your mail app.")
+        }
+    }
+
     private var header: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(alignment: .top) {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(alignment: .top, spacing: 12) {
                 Text(thread?.subject ?? emails.last?.subject ?? "(no subject)")
                     #if os(iOS)
                     .font(.system(.headline, weight: .semibold))
                     #else
-                    .font(.system(.title2, weight: .semibold))
+                    .font(.system(size: 18, weight: .semibold))
                     #endif
+                    .lineSpacing(2)
                     .textSelection(.enabled)
-                Spacer()
-                Button("Close", systemImage: "xmark", action: onClose)
-                    .labelStyle(.iconOnly)
-                    .buttonStyle(.borderless)
-                    .help("Close (Esc)")
+                Spacer(minLength: 8)
+                ReaderCloseButton(action: onClose)
             }
 
             if let thread {
                 HStack(spacing: Self.buttonSpacing) {
-                    Menu {
-                        ThreadMenu(thread: thread)
-                    } label: {
-                        let info = ColumnInfo(column: model.column(of: thread), model: model)
-                        Label(info.title, systemImage: "circle.fill")
-                            .labelStyle(LaneLabelStyle(color: info.color))
+                    if let info = laneInfo {
+                        Menu {
+                            ThreadMenu(thread: thread)
+                        } label: {
+                            HStack(spacing: 6) {
+                                GlowDot(color: info.color, size: 7)
+                                Text(info.title)
+                                    .font(.system(size: 12, weight: .semibold, design: .rounded))
+                                    .fixedSize()
+                                Image(systemName: "chevron.down")
+                                    .font(.system(size: 8.5, weight: .bold))
+                                    .foregroundStyle(.secondary)
+                            }
+                            .foregroundStyle(.primary)
+                            .padding(.horizontal, 10)
+                            .frame(height: 26)
+                            .background(info.color.opacity(colorScheme == .dark ? 0.17 : 0.14), in: Capsule())
+                            .overlay {
+                                Capsule().strokeBorder(info.color.opacity(colorScheme == .dark ? 0.36 : 0.3), lineWidth: 0.75)
+                            }
+                        }
+                        #if os(macOS)
+                        .menuStyle(.borderlessButton)
+                        .menuIndicator(.hidden)
+                        #endif
+                        .fixedSize()
                     }
-                    .fixedSize()
+
+                    if emails.count > 1 {
+                        Text("\(emails.count) messages")
+                            .font(.system(size: 11.5, weight: .medium, design: .rounded))
+                            .foregroundStyle(.secondary)
+                            .monospacedDigit()
+                            .fixedSize()
+                    }
 
                     let merged = model.mergeCount(for: threadID)
                     if merged > 1 {
@@ -217,11 +316,17 @@ struct ThreadDetailView: View {
                     }
 
                     if thread.folder != .inbox {
+                        let folderColor: Color = switch thread.folder {
+                        case .archive: .indigo
+                        case .spam: .orange
+                        case .sent: .blue
+                        default: .red
+                        }
                         Label(thread.folder == .archive ? "Archived" : thread.folder.title, systemImage: thread.folder.systemImage)
                             .font(.system(.caption, design: .rounded, weight: .semibold))
                             .padding(.horizontal, 8)
                             .padding(.vertical, 3)
-                            .background((thread.folder == .archive ? Color.indigo : thread.folder == .spam ? .orange : .red).opacity(0.22), in: Capsule())
+                            .background(folderColor.opacity(0.22), in: Capsule())
                             .fixedSize()
                         if thread.folder == .spam, model.decisions[threadID]?.isSpam == true {
                             Text("Moved here by the sorter")
@@ -233,6 +338,74 @@ struct ThreadDetailView: View {
                     }
 
                     Spacer()
+
+                    #if os(macOS)
+                    if replyTargetEmail != nil, (inboxID ?? model.selectedInboxID) != nil {
+                        ReaderPillButton("Reply", systemImage: "arrowshape.turn.up.left", emphasized: inlineReplyKind != nil) {
+                            startReply(.reply)
+                        }
+                        .help("Reply (R). Right-click for Reply All or Forward.")
+                        .contextMenu {
+                            Button("Reply", systemImage: "arrowshape.turn.up.left") { startReply(.reply) }
+                            Button("Reply All", systemImage: "arrowshape.turn.up.left.2") { startReply(.replyAll) }
+                            Button("Forward", systemImage: "arrowshape.turn.up.right") { startReply(.forward) }
+                        }
+
+                        ReaderPillButton("Forward", systemImage: "arrowshape.turn.up.right") {
+                            startReply(.forward)
+                        }
+                        .help("Forward (F)")
+                    }
+
+                    if !actionsInIsland {
+                        ReaderPillButton("Note", systemImage: "note.text.badge.plus") { addingNote = true }
+                            .help("Add a private note, with files if you like")
+
+                        if (inboxID ?? model.selectedInboxID) != nil {
+                            ReaderPillButton("Remind", systemImage: "bell.badge") { addingReminder = true }
+                                .help("Set a reminder or calendar event for this email")
+                        }
+                    }
+
+                    unsubscribeButton
+
+                    if thread.folder != .inbox && thread.folder != .sent {
+                        ReaderPillButton(
+                            thread.folder == .spam ? "Not Spam" : "Move to Inbox",
+                            systemImage: "tray.and.arrow.down",
+                            emphasized: true
+                        ) {
+                            Task { await model.unarchive(thread) }
+                        }
+                        .help(thread.folder == .spam
+                              ? "Put this back on the board and never treat this sender as spam"
+                              : "Put this back on the board")
+                    } else if !actionsInIsland {
+                        ReaderIconButton("Mark as Spam", systemImage: "xmark.bin") {
+                            leave { await model.markSpam(threadID: threadID) }
+                        }
+                        .help("Mark as Spam (!)")
+
+                        ReaderPillButton("Archive", systemImage: "archivebox", emphasized: true, action: archiveThis)
+                            .help("Archive (E). Right-click to delete instead.")
+                            .contextMenu {
+                                Button("Move to Trash", systemImage: "trash", role: .destructive) {
+                                    leave { await model.trash(threadID: threadID) }
+                                }
+                            }
+                    }
+                    #else
+                    if replyTargetEmail != nil, (inboxID ?? model.selectedInboxID) != nil {
+                        Menu {
+                            Button("Reply", systemImage: "arrowshape.turn.up.left") { startReply(.reply) }
+                            Button("Reply All", systemImage: "arrowshape.turn.up.left.2") { startReply(.replyAll) }
+                            Button("Forward", systemImage: "arrowshape.turn.up.right") { startReply(.forward) }
+                        } label: {
+                            Label("Reply", systemImage: "arrowshape.turn.up.left")
+                        } primaryAction: {
+                            startReply(.reply)
+                        }
+                    }
 
                     if !actionsInIsland {
                         Button("Add Note", systemImage: "note.text.badge.plus") { addingNote = true }
@@ -246,21 +419,16 @@ struct ThreadDetailView: View {
 
                     unsubscribeButton
 
-                    if thread.folder != .inbox {
+                    if thread.folder != .inbox && thread.folder != .sent {
                         Button(thread.folder == .spam ? "Not Spam" : "Move to Inbox", systemImage: "tray.and.arrow.down") {
                             Task { await model.unarchive(thread) }
                         }
-                        .help(thread.folder == .spam
-                              ? "Put this back on the board and never treat this sender as spam"
-                              : "Put this back on the board")
                     } else if !actionsInIsland {
                         Button("Mark as Spam", systemImage: "xmark.bin") {
                             leave { await model.markSpam(threadID: threadID) }
                         }
                         .labelStyle(.iconOnly)
-                        .help("Mark as Spam (!)")
 
-                        #if os(iOS)
                         // Tap archives; touch and hold offers Delete.
                         Menu {
                             Button("Move to Trash", systemImage: "trash", role: .destructive) {
@@ -271,16 +439,8 @@ struct ThreadDetailView: View {
                         } primaryAction: {
                             archiveThis()
                         }
-                        #else
-                        Button("Archive", systemImage: "archivebox", action: archiveThis)
-                            .help("Archive (E). Right-click to delete instead.")
-                            .contextMenu {
-                                Button("Move to Trash", systemImage: "trash", role: .destructive) {
-                                    leave { await model.trash(threadID: threadID) }
-                                }
-                            }
-                        #endif
                     }
+                    #endif
                 }
                 #if os(iOS)
                 // A phone has no room for five labelled buttons in a row; the icons are standard ones.
@@ -289,16 +449,29 @@ struct ThreadDetailView: View {
                 #endif
             }
         }
-        .padding(.horizontal, 16)
+        .padding(.horizontal, Self.headerHorizontalPadding)
         .padding(.vertical, Self.headerPadding)
+        .background(alignment: .top) {
+            // Subtle pool of the lane's light behind the reader header, matching LaneColumn.
+            EllipticalGradient(
+                colors: [laneColor.opacity(colorScheme == .dark ? 0.2 : 0.1), laneColor.opacity(0)],
+                center: UnitPoint(x: 0.22, y: 0),
+                startRadiusFraction: 0,
+                endRadiusFraction: 0.72
+            )
+            .allowsHitTesting(false)
+        }
+        .clipped()
     }
 
     #if os(iOS)
-    private static let buttonSpacing: CGFloat = 20
+    private static let buttonSpacing: CGFloat = 16
     private static let headerPadding: CGFloat = 12
+    private static let headerHorizontalPadding: CGFloat = 16
     #else
-    private static let buttonSpacing: CGFloat? = nil
+    private static let buttonSpacing: CGFloat = 7
     private static let headerPadding: CGFloat = 16
+    private static let headerHorizontalPadding: CGFloat = 20
     #endif
 
     @ViewBuilder
@@ -306,31 +479,90 @@ struct ThreadDetailView: View {
         let merged = model.mergeCount(for: threadID) > 1
         // Merged threads (or a thread whose subject changed) need each email's subject shown.
         let showSubjects = merged || Set(emails.map { Self.baseSubject($0.subject) }).count > 1
+        let ordered = Array(emails.reversed())
 
         #if os(iOS)
         // The reader itself scrolls here, so each email is laid out at its full height.
-        VStack(spacing: 0) {
-            ForEach(emails.reversed()) { email in
-                MessageView(email: email, stacked: true, showSubject: showSubjects && emails.count > 1)
-                if emails.count > 1 { Divider() }
+        VStack(spacing: 10) {
+            ForEach(Array(ordered.enumerated()), id: \.element.id) { index, email in
+                MessageView(
+                    email: email,
+                    stacked: true,
+                    showSubject: showSubjects && emails.count > 1,
+                    accentColor: laneColor,
+                    isLatest: index == 0,
+                    carded: true
+                )
             }
         }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
         #else
-        if emails.count > 1 {
-            // A conversation: every email in full, newest first, in one scrolling list. Nothing
-            // is folded away behind a row you have to click.
-            ScrollView {
-                VStack(spacing: 0) {
-                    ForEach(emails.reversed()) { email in
-                        MessageView(email: email, stacked: true, showSubject: showSubjects)
-                        Divider()
+        if ordered.count > 1 || inlineReplyKind != nil {
+            // A conversation or an active inline reply: every email in its own elevated card,
+            // newest first, with the Lane-Light reply card anchored directly beneath the latest card.
+            ScrollViewReader { proxy in
+                ScrollView {
+                    VStack(spacing: 12) {
+                        ForEach(Array(ordered.enumerated()), id: \.element.id) { index, email in
+                            MessageView(
+                                email: email,
+                                stacked: true,
+                                showSubject: showSubjects,
+                                accentColor: laneColor,
+                                isLatest: index == 0,
+                                carded: true
+                            )
+
+                            if index == 0,
+                               let replyKind = inlineReplyKind,
+                               let target = replyTargetEmail,
+                               let activeInbox = inboxID ?? model.selectedInboxID {
+                                InlineReplyCard(
+                                    inboxID: activeInbox,
+                                    threadID: threadID,
+                                    targetEmail: target,
+                                    laneColor: laneColor,
+                                    initialKind: replyKind,
+                                    onPopOut: { seed in
+                                        inlineReplyKind = nil
+                                        model.composeRequest = .threadReply(seed)
+                                    },
+                                    onDismiss: {
+                                        withAnimation(.smooth(duration: 0.2)) { inlineReplyKind = nil }
+                                    },
+                                    onSent: {
+                                        withAnimation(.smooth(duration: 0.2)) { inlineReplyKind = nil }
+                                    }
+                                )
+                                .id("inline-reply-card")
+                                .transition(.move(edge: .top).combined(with: .opacity))
+                            }
+                        }
+                    }
+                    .padding(14)
+                }
+                .onChange(of: inlineReplyKind, initial: true) { _, kind in
+                    guard kind != nil else { return }
+                    Task {
+                        try? await Task.sleep(for: .milliseconds(80))
+                        withAnimation(.smooth(duration: 0.25)) {
+                            proxy.scrollTo("inline-reply-card", anchor: .center)
+                        }
                     }
                 }
             }
         } else if let email = emails.first {
             // No `.id`: the same web view is reused from one email to the next, which is far
             // quicker than building a new one. `MessageView` keys its own state by email.
-            MessageView(email: email, showSubject: showSubjects)
+            MessageView(
+                email: email,
+                showSubject: showSubjects,
+                accentColor: laneColor,
+                isLatest: true,
+                carded: true
+            )
+            .padding(14)
         }
         #endif
     }
@@ -343,19 +575,19 @@ struct ThreadDetailView: View {
             .lowercased()
     }
 
-    private func load() async {
+    private func load(forceRefresh: Bool = false) async {
         loadError = nil
         // Usually the messages are already in memory (they're fetched ahead of time), so the
         // email appears at once with no spinner.
-        if let ready = model.readyEmails(in: threadID, inboxID: inboxID) {
+        if !forceRefresh, let ready = model.readyEmails(in: threadID, inboxID: inboxID) {
             emails = ready
             isLoading = false
             if isActive { await model.setRead(true, threadID: threadID, byUser: false) }
             return
         }
-        isLoading = true
+        if !forceRefresh { isLoading = true }
         do {
-            emails = try await model.emails(in: threadID, inboxID: inboxID)
+            emails = try await model.emails(in: threadID, inboxID: inboxID, forceRefresh: forceRefresh)
             isLoading = false
             if isActive { await model.setRead(true, threadID: threadID, byUser: false) }
         } catch is CancellationError {
@@ -382,15 +614,116 @@ struct ThreadWindow: View {
 }
 #endif
 
-private struct LaneLabelStyle: LabelStyle {
-    let color: Color
-    func makeBody(configuration: Configuration) -> some View {
-        HStack(spacing: 6) {
-            Circle().fill(color).frame(width: 8, height: 8)
-            configuration.title
+// MARK: - Reader controls
+
+struct ReaderCloseButton: View {
+    let action: () -> Void
+    @State private var hovering = false
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: "xmark")
+                .font(.system(size: 11, weight: .bold))
+                .foregroundStyle(hovering ? .primary : .secondary)
+                .frame(width: 26, height: 26)
+                .background(.primary.opacity(hovering ? 0.14 : 0.07), in: Circle())
+                .contentShape(Circle())
         }
+        .buttonStyle(.plain)
+        .onHover { hovering = $0 }
+        .animation(.smooth(duration: 0.18), value: hovering)
+        .help("Close (Esc)")
+        .accessibilityLabel("Close")
     }
 }
+
+#if os(macOS)
+private struct ReaderPillButton: View {
+    let title: String
+    let systemImage: String
+    var emphasized = false
+    let action: () -> Void
+    @Environment(\.colorScheme) private var colorScheme
+    @State private var hovering = false
+
+    init(_ title: String, systemImage: String, emphasized: Bool = false, action: @escaping () -> Void) {
+        self.title = title
+        self.systemImage = systemImage
+        self.emphasized = emphasized
+        self.action = action
+    }
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 5) {
+                Image(systemName: systemImage)
+                    .font(.system(size: 11, weight: .medium))
+                Text(title)
+                    .font(.system(size: 12, weight: emphasized ? .semibold : .medium, design: .rounded))
+                    .fixedSize()
+            }
+            .foregroundStyle(emphasized || hovering ? .primary : .secondary)
+            .padding(.horizontal, 10)
+            .frame(height: 26)
+            .background(fill, in: Capsule())
+            .overlay {
+                Capsule().strokeBorder(border, lineWidth: 0.75)
+            }
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .fixedSize()
+        .onHover { hovering = $0 }
+        .animation(.smooth(duration: 0.18), value: hovering)
+    }
+
+    private var fill: Color {
+        if emphasized {
+            return .primary.opacity(hovering ? (colorScheme == .dark ? 0.18 : 0.13) : (colorScheme == .dark ? 0.11 : 0.08))
+        }
+        return .primary.opacity(hovering ? (colorScheme == .dark ? 0.11 : 0.08) : (colorScheme == .dark ? 0.05 : 0.04))
+    }
+
+    private var border: Color {
+        if emphasized { return .primary.opacity(hovering ? 0.24 : 0.15) }
+        return .primary.opacity(hovering ? 0.16 : 0.09)
+    }
+}
+
+private struct ReaderIconButton: View {
+    let label: String
+    let systemImage: String
+    let action: () -> Void
+    @Environment(\.colorScheme) private var colorScheme
+    @State private var hovering = false
+
+    init(_ label: String, systemImage: String, action: @escaping () -> Void) {
+        self.label = label
+        self.systemImage = systemImage
+        self.action = action
+    }
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: systemImage)
+                .font(.system(size: 11.5, weight: .medium))
+                .foregroundStyle(hovering ? .primary : .secondary)
+                .frame(width: 26, height: 26)
+                .background(.primary.opacity(hovering ? (colorScheme == .dark ? 0.11 : 0.08) : (colorScheme == .dark ? 0.05 : 0.04)), in: Circle())
+                .overlay {
+                    Circle().strokeBorder(.primary.opacity(hovering ? 0.16 : 0.09), lineWidth: 0.75)
+                }
+                .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering = $0 }
+        .animation(.smooth(duration: 0.18), value: hovering)
+        .accessibilityLabel(label)
+    }
+}
+#endif
+
+// MARK: - Message card
 
 struct MessageView: View {
     let email: ThreadEmail
@@ -398,6 +731,12 @@ struct MessageView: View {
     /// own subject shown (merged threads have different subjects).
     var stacked = false
     var showSubject = false
+    /// The thread's lane color, used to tint the latest sender's monogram.
+    var accentColor: Color = .secondary
+    /// The newest email in the conversation sits slightly higher in contrast than earlier ones.
+    var isLatest = true
+    /// Wraps the message in a rounded elevated card.
+    var carded = false
     @State private var webHeight: CGFloat = 120
     /// The loaded images, and which email they belong to (this view is reused across emails).
     @State private var imageLoadFor: (id: String, outcome: PrivateImageLoader.Outcome)?
@@ -410,73 +749,131 @@ struct MessageView: View {
 
     private var smartDark: Bool { smartDarkOverride ?? smartDarkDefault }
 
+    private var senderInitial: String {
+        let name = email.sender.displayName.trimmingCharacters(in: .whitespacesAndNewlines)
+        return name.first.map { String($0).uppercased() } ?? "?"
+    }
+
     var body: some View {
         // Images loaded earlier this run are used from the first frame, so the email doesn't
         // draw once without them and again with.
         let imageLoad = storedImageLoad ?? (autoLoadImages ? PrivateImageLoader.remembered(key: email.id) : nil)
         let facts = email.html.map { EmailDocument.facts(for: $0, key: email.id) }
 
-        VStack(alignment: .leading, spacing: 0) {
-            VStack(alignment: .leading, spacing: 4) {
+        let messageContent = VStack(alignment: .leading, spacing: 0) {
+            VStack(alignment: .leading, spacing: 6) {
                 if showSubject {
                     Text(email.subject?.isEmpty == false ? email.subject! : "(no subject)")
-                        .font(.system(.title3, weight: .semibold))
+                        .font(.system(.headline, weight: .semibold))
                         .padding(.bottom, 2)
                 }
-                HStack(alignment: .firstTextBaseline) {
-                    #if os(iOS)
-                    // One line for who and when; the address goes underneath, where it has room.
-                    Text(email.sender.displayName).font(.system(.subheadline, design: .rounded, weight: .semibold)).lineLimit(1)
-                    Spacer()
-                    Text(email.receivedAt.mailboxStyle)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .fixedSize()
-                    #else
-                    Text(email.sender.displayName).font(.system(.headline, design: .rounded))
-                    if email.sender.name != nil {
-                        Text(email.sender.address).font(.caption).foregroundStyle(.secondary)
-                    }
-                    Spacer()
-                    Text(email.receivedAt.formatted(date: .abbreviated, time: .shortened))
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    #endif
-                    if let imageLoad {
-                        Image(systemName: imageLoad.viaProxy ? "checkmark.shield" : "photo")
-                            .foregroundStyle(.secondary)
-                            .help(loadedSummary(imageLoad))
-                    }
-                    if colorScheme == .dark, facts?.appearance == .paper {
-                        Button {
-                            smartDarkOverride = !smartDark
-                        } label: {
-                            Image(systemName: smartDark ? "sun.max" : "moon")
+
+                HStack(alignment: .center, spacing: 10) {
+                    // Sender monogram
+                    Text(senderInitial)
+                        .font(.system(size: 12, weight: .bold, design: .rounded))
+                        .foregroundStyle(isLatest ? accentColor : .secondary)
+                        .frame(width: 28, height: 28)
+                        .background(
+                            isLatest
+                                ? accentColor.opacity(colorScheme == .dark ? 0.18 : 0.14)
+                                : Color.primary.opacity(colorScheme == .dark ? 0.08 : 0.06),
+                            in: Circle()
+                        )
+                        .overlay {
+                            Circle().strokeBorder(
+                                isLatest ? accentColor.opacity(0.32) : Color.primary.opacity(0.08),
+                                lineWidth: 0.75
+                            )
                         }
-                        .buttonStyle(.borderless)
-                        .help(smartDark ? "Show this email's original colors" : "Recolor this email for Dark Mode")
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(alignment: .firstTextBaseline, spacing: 6) {
+                            #if os(iOS)
+                            Text(email.sender.displayName)
+                                .font(.system(.subheadline, design: .rounded, weight: .semibold))
+                                .lineLimit(1)
+                            #else
+                            Text(email.sender.displayName)
+                                .font(.system(size: 13.5, weight: .semibold, design: .rounded))
+                                .lineLimit(1)
+                            if email.sender.name != nil {
+                                Text(email.sender.address)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            }
+                            #endif
+                            Spacer(minLength: 8)
+                            #if os(iOS)
+                            Text(email.receivedAt.mailboxStyle)
+                                .font(.system(.caption, design: .rounded))
+                                .monospacedDigit()
+                                .foregroundStyle(.secondary)
+                                .fixedSize()
+                            #else
+                            Text(email.receivedAt.formatted(date: .abbreviated, time: .shortened))
+                                .font(.system(.caption, design: .rounded))
+                                .monospacedDigit()
+                                .foregroundStyle(.secondary)
+                                .fixedSize()
+                            #endif
+                            if let imageLoad {
+                                Image(systemName: imageLoad.viaProxy ? "checkmark.shield" : "photo")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .help(loadedSummary(imageLoad))
+                            }
+                            if colorScheme == .dark, facts?.appearance == .paper {
+                                Button {
+                                    smartDarkOverride = !smartDark
+                                } label: {
+                                    Image(systemName: smartDark ? "sun.max" : "moon")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                                .buttonStyle(.borderless)
+                                .help(smartDark ? "Show this email's original colors" : "Recolor this email for Dark Mode")
+                            }
+                        }
+
+                        HStack(spacing: 8) {
+                            #if os(iOS)
+                            if email.sender.name != nil {
+                                Text(email.sender.address)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            }
+                            #endif
+                            if !email.to.isEmpty {
+                                Text("To \(email.to.joined(separator: ", "))")
+                                    .font(.caption)
+                                    .foregroundStyle(.tertiary)
+                                    .lineLimit(1)
+                            }
+                        }
                     }
                 }
-                #if os(iOS)
-                if email.sender.name != nil {
-                    Text(email.sender.address).font(.caption).foregroundStyle(.secondary).lineLimit(1)
-                }
-                #endif
-                if !email.to.isEmpty {
-                    Text("To: \(email.to.joined(separator: ", "))")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                }
+
                 if !email.attachments.isEmpty {
                     Label(email.attachments.compactMap(\.filename).joined(separator: ", "), systemImage: "paperclip")
-                        .font(.caption)
+                        .font(.system(.caption, design: .rounded))
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(.primary.opacity(0.05), in: Capsule())
+                        .padding(.leading, 38)
                 }
             }
             .textSelection(.enabled)
-            .padding(16)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 12)
+
+            Rectangle()
+                .fill(.primary.opacity(colorScheme == .dark ? 0.055 : 0.06))
+                .frame(height: 1)
 
             if let html = email.html, !html.isEmpty, let facts {
                 if imageLoad == nil, facts.hasRemoteContent {
@@ -489,7 +886,7 @@ struct MessageView: View {
                     .frame(maxWidth: .infinity, minHeight: stacked ? webHeight : nil, maxHeight: stacked ? webHeight : .infinity)
                     .background(recolored ? Color(white: 0.07) : paper ? Color.white : Color.clear)
                     .clipShape(RoundedRectangle(cornerRadius: paper ? 10 : 0))
-                    .padding(paper ? 10 : 0)
+                    .padding(paper ? 10 : 4)
             } else if stacked {
                 plainText
             } else {
@@ -497,6 +894,28 @@ struct MessageView: View {
             }
         }
         .frame(maxHeight: stacked ? nil : .infinity, alignment: .top)
+
+        Group {
+            if carded {
+                messageContent
+                    .background(
+                        isLatest ? Color.cardBackground : Color.columnBackground,
+                        in: RoundedRectangle(cornerRadius: 14)
+                    )
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 14)
+                            .strokeBorder(
+                                colorScheme == .dark
+                                    ? Color.white.opacity(isLatest ? 0.09 : 0.055)
+                                    : Color.black.opacity(0.07),
+                                lineWidth: 1
+                            )
+                    }
+                    .clipShape(RoundedRectangle(cornerRadius: 14))
+            } else {
+                messageContent
+            }
+        }
         .task(id: "\(email.id) \(autoLoadImages)") {
             if autoLoadImages, storedImageLoad == nil, let html = email.html, facts?.hasRemoteContent == true {
                 await loadImages(html)

@@ -108,6 +108,146 @@ nonisolated struct ResendClient: Sendable {
         try await paginate(["inboxes", inboxID, "threads", threadID, "emails"], maxPages: 10)
     }
 
+    // MARK: Sending, Replies & Drafts
+
+    /// Replies to a specific email inside a thread. Resend handles `In-Reply-To` and `References`
+    /// headers automatically. Returns the new sent email's ID.
+    func replyToEmail(
+        inboxID: String,
+        threadID: String,
+        emailID: String,
+        text: String,
+        html: String?,
+        subject: String? = nil,
+        replyAll: Bool = false,
+        cc: [String] = [],
+        bcc: [String] = [],
+        attachments: [OutgoingAttachment] = [],
+        idempotencyKey: String = UUID().uuidString
+    ) async throws -> String {
+        let body = ReplyBody(
+            text: text,
+            html: html,
+            subject: subject?.isEmpty == false ? subject : nil,
+            replyAll: replyAll ? true : nil,
+            cc: cc.isEmpty ? nil : cc,
+            bcc: bcc.isEmpty ? nil : bcc,
+            attachments: attachments.isEmpty ? nil : attachments.map(AttachmentBody.init)
+        )
+        let ref: ObjectRef = try await send(
+            "POST",
+            ["inboxes", inboxID, "threads", threadID, "emails", emailID, "reply"],
+            body: body,
+            idempotencyKey: idempotencyKey
+        )
+        return ref.id
+    }
+
+    /// Forwards a thread email to new recipients, keeping original attachments automatically.
+    func forwardEmail(
+        inboxID: String,
+        threadID: String,
+        emailID: String,
+        to: [String],
+        cc: [String] = [],
+        bcc: [String] = [],
+        text: String?,
+        html: String?,
+        attachments: [OutgoingAttachment] = [],
+        idempotencyKey: String = UUID().uuidString
+    ) async throws -> String {
+        let body = ForwardBody(
+            to: to,
+            cc: cc.isEmpty ? nil : cc,
+            bcc: bcc.isEmpty ? nil : bcc,
+            text: text?.isEmpty == false ? text : nil,
+            html: html?.isEmpty == false ? html : nil,
+            attachments: attachments.isEmpty ? nil : attachments.map(AttachmentBody.init)
+        )
+        let ref: ObjectRef = try await send(
+            "POST",
+            ["inboxes", inboxID, "threads", threadID, "emails", emailID, "forward"],
+            body: body,
+            idempotencyKey: idempotencyKey
+        )
+        return ref.id
+    }
+
+    func listDrafts(inboxID: String) async throws -> [InboxDraft] {
+        try await paginate(["inboxes", inboxID, "drafts"], maxPages: 5)
+    }
+
+    func getDraft(inboxID: String, draftID: String) async throws -> InboxDraft {
+        try await send("GET", ["inboxes", inboxID, "drafts", draftID])
+    }
+
+    func createDraft(
+        inboxID: String,
+        to: [String] = [],
+        cc: [String] = [],
+        bcc: [String] = [],
+        subject: String? = nil,
+        text: String? = nil,
+        html: String? = nil,
+        threadID: String? = nil,
+        replyToEmailID: String? = nil,
+        attachments: [OutgoingAttachment] = []
+    ) async throws -> InboxDraft {
+        let body = CreateDraftBody(
+            to: to.isEmpty ? nil : to,
+            cc: cc.isEmpty ? nil : cc,
+            bcc: bcc.isEmpty ? nil : bcc,
+            subject: subject,
+            text: text,
+            html: html,
+            threadId: threadID,
+            replyToEmailId: replyToEmailID,
+            attachments: attachments.isEmpty ? nil : attachments.map(AttachmentBody.init)
+        )
+        return try await send("POST", ["inboxes", inboxID, "drafts"], body: body)
+    }
+
+    func updateDraft(
+        inboxID: String,
+        draftID: String,
+        to: [String]? = nil,
+        cc: [String]? = nil,
+        bcc: [String]? = nil,
+        subject: String? = nil,
+        text: String? = nil,
+        html: String? = nil,
+        attachments: [OutgoingAttachment]? = nil
+    ) async throws -> InboxDraft {
+        let body = UpdateDraftBody(
+            to: to,
+            cc: cc,
+            bcc: bcc,
+            subject: subject,
+            text: text,
+            html: html,
+            attachments: attachments?.map(AttachmentBody.init)
+        )
+        return try await send("PATCH", ["inboxes", inboxID, "drafts", draftID], body: body)
+    }
+
+    func deleteDraft(inboxID: String, draftID: String) async throws {
+        let _: ObjectRef = try await send("DELETE", ["inboxes", inboxID, "drafts", draftID])
+    }
+
+    func sendDraft(
+        inboxID: String,
+        draftID: String,
+        idempotencyKey: String = UUID().uuidString
+    ) async throws -> String {
+        let ref: ObjectRef = try await send(
+            "POST",
+            ["inboxes", inboxID, "drafts", draftID, "send"],
+            body: EmptyBody(),
+            idempotencyKey: idempotencyKey
+        )
+        return ref.id
+    }
+
     /// An inbound email's raw headers, lower-cased names. The inbox API doesn't return headers,
     /// but the same email ID works on the received-email endpoint, which does (checked Nov 2026).
     func receivedHeaders(emailID: String) async throws -> [String: String] {
@@ -163,6 +303,77 @@ nonisolated struct ResendClient: Sendable {
         let labels: [String]
     }
 
+    private struct EmptyBody: Encodable, Sendable {}
+
+    private struct AttachmentBody: Encodable, Sendable {
+        let filename: String
+        let content: String
+        let contentType: String
+
+        private enum CodingKeys: String, CodingKey {
+            case filename, content
+            case contentType = "content_type"
+        }
+
+        init(_ attachment: OutgoingAttachment) {
+            filename = attachment.filename
+            content = attachment.data.base64EncodedString()
+            contentType = attachment.contentType
+        }
+    }
+
+    private struct ReplyBody: Encodable, Sendable {
+        let text: String
+        let html: String?
+        let subject: String?
+        let replyAll: Bool?
+        let cc: [String]?
+        let bcc: [String]?
+        let attachments: [AttachmentBody]?
+
+        private enum CodingKeys: String, CodingKey {
+            case text, html, subject, cc, bcc, attachments
+            case replyAll = "reply_all"
+        }
+    }
+
+    private struct ForwardBody: Encodable, Sendable {
+        let to: [String]
+        let cc: [String]?
+        let bcc: [String]?
+        let text: String?
+        let html: String?
+        let attachments: [AttachmentBody]?
+    }
+
+    private struct CreateDraftBody: Encodable, Sendable {
+        let to: [String]?
+        let cc: [String]?
+        let bcc: [String]?
+        let subject: String?
+        let text: String?
+        let html: String?
+        let threadId: String?
+        let replyToEmailId: String?
+        let attachments: [AttachmentBody]?
+
+        private enum CodingKeys: String, CodingKey {
+            case to, cc, bcc, subject, text, html, attachments
+            case threadId = "thread_id"
+            case replyToEmailId = "reply_to_email_id"
+        }
+    }
+
+    private struct UpdateDraftBody: Encodable, Sendable {
+        let to: [String]?
+        let cc: [String]?
+        let bcc: [String]?
+        let subject: String?
+        let text: String?
+        let html: String?
+        let attachments: [AttachmentBody]?
+    }
+
     private struct ErrorBody: Decodable {
         let message: String?
     }
@@ -189,21 +400,21 @@ nonisolated struct ResendClient: Sendable {
     }
 
     private func send<Response: Decodable>(
-        _ method: String, _ path: [String], query: [URLQueryItem] = []
+        _ method: String, _ path: [String], query: [URLQueryItem] = [], idempotencyKey: String? = nil
     ) async throws -> Response {
-        try await perform(makeRequest(method, path, query: query))
+        try await perform(makeRequest(method, path, query: query, idempotencyKey: idempotencyKey))
     }
 
     private func send<Response: Decodable, Body: Encodable>(
-        _ method: String, _ path: [String], query: [URLQueryItem] = [], body: Body
+        _ method: String, _ path: [String], query: [URLQueryItem] = [], body: Body, idempotencyKey: String? = nil
     ) async throws -> Response {
-        var request = makeRequest(method, path, query: query)
+        var request = makeRequest(method, path, query: query, idempotencyKey: idempotencyKey)
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.httpBody = try JSONEncoder().encode(body)
         return try await perform(request)
     }
 
-    private func makeRequest(_ method: String, _ path: [String], query: [URLQueryItem]) -> URLRequest {
+    private func makeRequest(_ method: String, _ path: [String], query: [URLQueryItem], idempotencyKey: String? = nil) -> URLRequest {
         var url = path.reduce(Self.baseURL) { $0.appending(component: $1) }
         if !query.isEmpty { url.append(queryItems: query) }
         var request = URLRequest(url: url)
@@ -212,6 +423,7 @@ nonisolated struct ResendClient: Sendable {
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         // Resend rejects requests without a User-Agent (403, error 1010).
         request.setValue("Stacks/0.1", forHTTPHeaderField: "User-Agent")
+        if let idempotencyKey { request.setValue(idempotencyKey, forHTTPHeaderField: "Idempotency-Key") }
         return request
     }
 

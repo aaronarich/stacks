@@ -1,4 +1,5 @@
 #if os(macOS)
+import AppKit
 import SwiftUI
 
 /// The top of the Mac window ("Floating Glass Stage"):
@@ -159,18 +160,19 @@ private struct TopTabButton<ID: Hashable>: View {
 }
 
 /// Quiet left-side inbox anchor for the Mac top bar: monogram + the inbox's email address,
-/// switching inboxes when more than one is connected. Replaces the heavy system glass capsule
-/// and redundant title.
+/// switching inboxes when more than one is connected. Uses a plain Button + popover rather than
+/// a toolbar Menu so macOS never collapses the HStack down to a single letter.
 struct TopInboxButton: View {
     @Environment(AppModel.self) private var model
     @Environment(\.colorScheme) private var colorScheme
     @State private var hovering = false
+    @State private var showingPicker = false
 
     /// How much of the address the bar shows before cutting it off.
-    private static let addressLimit = 15
+    private static let addressLimit = 18
 
-    /// The open inbox's email address, cut to about fifteen characters so the bar stays quiet.
-    /// The whole address is in the tooltip and in the menu.
+    /// The open inbox's email address, cut short so the bar stays quiet.
+    /// The whole address is in the tooltip and in the picker.
     private var shortAddress: String {
         guard let address = model.selectedInbox?.emailAddress, !address.isEmpty else { return "Stacks" }
         return address.count > Self.addressLimit ? address.prefix(Self.addressLimit) + "…" : address
@@ -183,32 +185,15 @@ struct TopInboxButton: View {
     var body: some View {
         Group {
             if model.inboxes.count > 1 {
-                Menu {
-                    ForEach(model.inboxes) { inbox in
-                        Button {
-                            Task { await model.switchInbox(to: inbox.id) }
-                        } label: {
-                            if inbox.id == model.selectedInboxID {
-                                Label(menuTitle(for: inbox), systemImage: "checkmark")
-                            } else {
-                                Text(menuTitle(for: inbox))
-                            }
-                        }
-                    }
-
-                    if let current = model.selectedInbox {
-                        Divider()
-                        if model.defaultInboxID == current.id {
-                            Button("Stop Opening to \(current.displayName)") { model.defaultInboxID = nil }
-                        } else {
-                            Button("Always Open to \(current.displayName)") { model.defaultInboxID = current.id }
-                        }
-                    }
+                Button {
+                    showingPicker.toggle()
                 } label: {
                     pill(showsChevron: true)
                 }
-                .menuStyle(.borderlessButton)
-                .menuIndicator(.hidden)
+                .buttonStyle(.plain)
+                .popover(isPresented: $showingPicker, arrowEdge: .bottom) {
+                    inboxPopover
+                }
                 .help("\(model.selectedInbox?.emailAddress ?? "Switch inbox") (⌘1–⌘9)")
             } else {
                 pill(showsChevron: false)
@@ -218,6 +203,72 @@ struct TopInboxButton: View {
         .fixedSize()
         .onHover { hovering = $0 }
         .animation(.smooth(duration: 0.2), value: hovering)
+    }
+
+    private var inboxPopover: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            ForEach(model.inboxes) { inbox in
+                let isSelected = inbox.id == model.selectedInboxID
+                Button {
+                    showingPicker = false
+                    Task { await model.switchInbox(to: inbox.id) }
+                } label: {
+                    HStack(spacing: 8) {
+                        Image(systemName: "checkmark")
+                            .font(.system(size: 11, weight: .bold))
+                            .opacity(isSelected ? 1 : 0)
+                            .frame(width: 14)
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(inbox.displayName)
+                                .font(.system(size: 12.5, weight: isSelected ? .semibold : .medium))
+                            if inbox.displayName != inbox.emailAddress {
+                                Text(inbox.emailAddress)
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        Spacer(minLength: 12)
+                        if inbox.unread > 0 {
+                            Text("\(inbox.unread)")
+                                .font(.system(size: 11, weight: .semibold, design: .rounded))
+                                .monospacedDigit()
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(.primary.opacity(isSelected ? 0.09 : 0), in: RoundedRectangle(cornerRadius: 7))
+                    .contentShape(RoundedRectangle(cornerRadius: 7))
+                }
+                .buttonStyle(.plain)
+            }
+
+            if let current = model.selectedInbox {
+                Divider().padding(.vertical, 4)
+                let isDefault = model.defaultInboxID == current.id
+                Button {
+                    showingPicker = false
+                    model.defaultInboxID = isDefault ? nil : current.id
+                } label: {
+                    HStack(spacing: 8) {
+                        Image(systemName: isDefault ? "pin.slash" : "pin")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                            .frame(width: 14)
+                        Text(isDefault ? "Stop Opening to \(current.displayName)" : "Always Open to \(current.displayName)")
+                            .font(.system(size: 12))
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .contentShape(RoundedRectangle(cornerRadius: 7))
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(8)
+        .frame(minWidth: 230)
     }
 
     private func pill(showsChevron: Bool) -> some View {
@@ -237,8 +288,9 @@ struct TopInboxButton: View {
 
             Text(shortAddress)
                 .font(.system(size: 12.5, weight: .semibold, design: .rounded))
-                .foregroundStyle(.primary.opacity(hovering ? 1 : 0.82))
+                .foregroundStyle(.primary.opacity(hovering || showingPicker ? 1 : 0.82))
                 .lineLimit(1)
+                .fixedSize()
 
             if showsChevron {
                 Image(systemName: "chevron.down")
@@ -250,17 +302,49 @@ struct TopInboxButton: View {
         .padding(.trailing, showsChevron ? 10 : 8)
         .frame(height: 32)
         .background(
-            .primary.opacity(showsChevron && hovering ? 0.08 : 0),
+            .primary.opacity(showsChevron && (hovering || showingPicker) ? 0.08 : 0),
             in: Capsule()
         )
         .contentShape(Capsule())
     }
+}
 
-    private func menuTitle(for inbox: Inbox) -> String {
-        var title = inbox.displayName
-        if inbox.displayName != inbox.emailAddress { title += " · \(inbox.emailAddress)" }
-        if inbox.unread > 0 { title += " (\(inbox.unread))" }
-        return title
+/// Compact compose trigger on the right side of the Mac top bar, matching `TopSearchButton`.
+struct TopComposeButton: View {
+    let action: () -> Void
+    @Environment(\.colorScheme) private var colorScheme
+    @State private var hovering = false
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 5) {
+                Image(systemName: "square.and.pencil")
+                    .font(.system(size: 11.5, weight: .semibold))
+                Text("New")
+                    .font(.system(size: 11.5, weight: .semibold, design: .rounded))
+                    .fixedSize()
+            }
+            .foregroundStyle(.primary.opacity(hovering ? 1 : 0.85))
+            .padding(.horizontal, 11)
+            .frame(height: 32)
+            .background(
+                .primary.opacity(hovering ? (colorScheme == .dark ? 0.14 : 0.1) : (colorScheme == .dark ? 0.08 : 0.06)),
+                in: Capsule()
+            )
+            .overlay {
+                Capsule().strokeBorder(
+                    .primary.opacity(hovering ? 0.22 : 0.13),
+                    lineWidth: 0.75
+                )
+            }
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .fixedSize()
+        .onHover { hovering = $0 }
+        .animation(.smooth(duration: 0.2), value: hovering)
+        .help("New Message (⌘N)")
+        .accessibilityLabel("New Message")
     }
 }
 
@@ -300,6 +384,149 @@ struct TopSearchButton: View {
         .animation(.smooth(duration: 0.2), value: hovering)
         .help("Search mail or run a command (⌘K)")
         .accessibilityLabel("Command Palette")
+    }
+}
+
+/// Makes double-clicking empty space in the Mac top bar fill the screen (and double-clicking again
+/// restore the previous window size), respecting macOS's title-bar double-click setting when set to
+/// Minimize or None. Needed because hiding the system titlebar with `.toolbar(removing: .title)`
+/// and custom SwiftUI toolbar items bypasses or mis-sizes AppKit's default zoom action.
+extension View {
+    func titlebarDoubleClickFillsWindow() -> some View {
+        background { TitlebarDoubleClickMonitor() }
+    }
+}
+
+private struct TitlebarDoubleClickMonitor: NSViewRepresentable {
+    func makeNSView(context: Context) -> TitlebarMonitorView { TitlebarMonitorView() }
+    func updateNSView(_ view: TitlebarMonitorView, context: Context) {}
+
+    final class TitlebarMonitorView: NSView {
+        private var downMonitor: Any?
+        private var upMonitor: Any?
+        private var lastMouseDownPoint: NSPoint?
+        private var savedFrame: NSRect?
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            removeMonitors()
+            guard window != nil else { return }
+
+            downMonitor = NSEvent.addLocalMonitorForEvents(matching: .leftMouseDown) { [weak self] event in
+                if let self, event.window === self.window {
+                    self.lastMouseDownPoint = event.locationInWindow
+                }
+                return event
+            }
+
+            upMonitor = NSEvent.addLocalMonitorForEvents(matching: .leftMouseUp) { [weak self] event in
+                guard let self, self.handleDoubleClickIfEmptyTitlebar(event) else { return event }
+                return nil
+            }
+        }
+
+        override func viewWillMove(toWindow newWindow: NSWindow?) {
+            if newWindow == nil { removeMonitors() }
+            super.viewWillMove(toWindow: newWindow)
+        }
+
+        private func removeMonitors() {
+            if let downMonitor { NSEvent.removeMonitor(downMonitor) }
+            if let upMonitor { NSEvent.removeMonitor(upMonitor) }
+            downMonitor = nil
+            upMonitor = nil
+        }
+
+        private func handleDoubleClickIfEmptyTitlebar(_ event: NSEvent) -> Bool {
+            guard let window, event.window === window,
+                  event.clickCount == 2,
+                  !window.styleMask.contains(.fullScreen) else { return false }
+
+            let modifiers = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+                .subtracting([.capsLock, .numericPad, .function])
+            guard modifiers.isEmpty else { return false }
+
+            let point = event.locationInWindow
+            // Ignore double-click if the pointer moved between mouse-down and mouse-up (a drag).
+            if let down = lastMouseDownPoint, hypot(point.x - down.x, point.y - down.y) > 6 {
+                return false
+            }
+
+            // Must be inside the titlebar/toolbar band at the top of the window.
+            let titlebarMinY = window.contentLayoutRect.maxY
+            guard point.y >= titlebarMinY,
+                  point.y <= window.frame.height,
+                  point.x >= 0,
+                  point.x <= window.frame.width else { return false }
+
+            // Never intercept double-clicks on traffic-light buttons or SwiftUI toolbar controls.
+            for kind: NSWindow.ButtonType in [.closeButton, .miniaturizeButton, .zoomButton] {
+                if let button = window.standardWindowButton(kind),
+                   button.convert(button.bounds, to: nil).insetBy(dx: -4, dy: -4).contains(point) {
+                    return false
+                }
+            }
+            if let frameView = window.contentView?.superview,
+               let hit = frameView.hitTest(point),
+               isInteractiveControl(hit) {
+                return false
+            }
+
+            let action = UserDefaults.standard.string(forKey: "AppleActionOnDoubleClick")
+            switch action {
+            case "None":
+                return false
+            case "Minimize":
+                window.miniaturize(nil)
+                return true
+            default:
+                toggleFill(window)
+                return true
+            }
+        }
+
+        private func isInteractiveControl(_ view: NSView) -> Bool {
+            var current: NSView? = view
+            while let candidate = current {
+                if candidate is NSControl { return true }
+                // SwiftUI toolbar items (tabs, inbox anchor, ⌘K) are hosted in NSHostingView;
+                // flexible spaces in NSToolbar have no hosting view and should still trigger fill.
+                let name = String(describing: type(of: candidate))
+                if name.contains("Hosting") { return true }
+                current = candidate.superview
+            }
+            return false
+        }
+
+        private func toggleFill(_ window: NSWindow) {
+            guard let screen = window.screen ?? NSScreen.main else { return }
+            let target = screen.visibleFrame
+            let current = window.frame
+            let isFilled = abs(current.minX - target.minX) <= 4
+                && abs(current.maxX - target.maxX) <= 4
+                && abs(current.minY - target.minY) <= 4
+                && abs(current.maxY - target.maxY) <= 4
+
+            if isFilled {
+                if let restore = savedFrame {
+                    savedFrame = nil
+                    window.setFrame(restore, display: true, animate: true)
+                } else {
+                    let width = min(1320, target.width * 0.85)
+                    let height = min(840, target.height * 0.85)
+                    let centered = NSRect(
+                        x: target.midX - width / 2,
+                        y: target.midY - height / 2,
+                        width: width,
+                        height: height
+                    )
+                    window.setFrame(centered, display: true, animate: true)
+                }
+            } else {
+                savedFrame = current
+                window.setFrame(target, display: true, animate: true)
+            }
+        }
     }
 }
 #endif

@@ -88,6 +88,15 @@ final class AppModel {
     var noteRequest: String?
     /// A thread whose reader should open its reminder editor (the phone's floating action bar asks).
     var reminderRequest: String?
+    /// Triggers the inline reply/forward card inside the open thread reader (from R / ⇧R / F / ⌘K).
+    var replyRequest: ReplyRequest?
+    /// Opens the floating Compose sheet (new email, resumed Resend draft, or popped-out reply).
+    var composeRequest: ComposeSeed?
+    /// Unsent drafts stored in Resend for the selected inbox.
+    private(set) var drafts: [InboxDraft] = []
+    private(set) var loadingDrafts = false
+    /// Incremented after sending a reply/forward so any open reader reloads live messages.
+    private(set) var threadReloadToken: [String: Int] = [:]
 
     /// New mail and what the sorter did with it, for the Analytics tab. This device only.
     private(set) var stats = MailStats()
@@ -137,6 +146,7 @@ final class AppModel {
         triageMemory = inboxID.map(LocalStore.loadTriageMemory(inboxID:)) ?? TriageMemory()
         senderNames = inboxID.map(LocalStore.loadSenderNames(inboxID:)) ?? [:]
         folderThreads = [:]
+        drafts = []
         decisions = [:]
         offBoard = [:]
         annotations = inboxID.map(AnnotationStore.load(inboxID:)) ?? Annotations()
@@ -587,18 +597,19 @@ final class AppModel {
             Task { await sortNewMail() }
         }
         Task { await expireOldMail() }
+        Task { await loadDrafts(quiet: true) }
     }
 
     /// A thread's messages. Served from disk while the thread is unchanged since they were saved;
     /// if Resend can't be reached, an older saved copy is better than nothing.
     /// For a merged group, that's every member's messages in date order.
-    func emails(in threadID: String, inboxID: String? = nil) async throws -> [ThreadEmail] {
+    func emails(in threadID: String, inboxID: String? = nil, forceRefresh: Bool = false) async throws -> [ThreadEmail] {
         let others = (inboxID ?? selectedInboxID) == selectedInboxID ? members(of: threadID).filter { $0 != threadID } : []
-        var all = try await emailsOfOne(threadID, inboxID: inboxID)
+        var all = try await emailsOfOne(threadID, inboxID: inboxID, forceRefresh: forceRefresh)
         guard !others.isEmpty else { return all }
         for id in others {
             // A member that can't be loaded (deleted, say) shouldn't hide the rest.
-            all += (try? await emailsOfOne(id, inboxID: inboxID)) ?? []
+            all += (try? await emailsOfOne(id, inboxID: inboxID, forceRefresh: forceRefresh)) ?? []
         }
         return all.sorted { $0.receivedAt < $1.receivedAt }
     }
@@ -660,15 +671,19 @@ final class AppModel {
         }
     }
 
-    private func emailsOfOne(_ threadID: String, inboxID: String?) async throws -> [ThreadEmail] {
+    private func emailsOfOne(_ threadID: String, inboxID: String?, forceRefresh: Bool = false) async throws -> [ThreadEmail] {
         guard let client, let inboxID = inboxID ?? selectedInboxID else { return [] }
         let key = "\(inboxID)/\(threadID)"
         let summary = inboxID == selectedInboxID ? thread(threadID) : nil
-        if let held = emailMemory[key], let summary, held.matches(summary) { return held.emails }
+        if !forceRefresh, let held = emailMemory[key], let summary, held.matches(summary) { return held.emails }
         // Decoding a saved thread can take a moment for long HTML; keep it off the main thread.
-        let cached = await Task.detached(priority: .userInitiated) {
-            LocalStore.loadThreadEmails(inboxID: inboxID, threadID: threadID)
-        }.value
+        let cached: CachedThreadEmails? = if forceRefresh {
+            nil
+        } else {
+            await Task.detached(priority: .userInitiated) {
+                LocalStore.loadThreadEmails(inboxID: inboxID, threadID: threadID)
+            }.value
+        }
         if let cached, let summary, cached.matches(summary) {
             emailMemory[key] = cached
             learnSenderNames(from: cached.emails, inboxID: inboxID)
@@ -679,7 +694,7 @@ final class AppModel {
             let emails = try await client.threadEmails(inboxID: inboxID, threadID: threadID)
             learnSenderNames(from: emails, inboxID: inboxID)
             if let summary {
-                let entry = CachedThreadEmails(emailCount: summary.emailCount, receivedAt: summary.receivedAt, emails: emails)
+                let entry = CachedThreadEmails(emailCount: max(summary.emailCount, emails.count), receivedAt: max(summary.receivedAt, emails.last?.receivedAt ?? summary.receivedAt), emails: emails)
                 emailMemory[key] = entry
                 Task.detached(priority: .utility) {
                     LocalStore.saveThreadEmails(entry, inboxID: inboxID, threadID: threadID)
@@ -971,7 +986,7 @@ final class AppModel {
         return step("") { self.setSpamStatus(previous, sender: sender) }
     }
 
-    /// Loads (or reloads) Archive, Spam or Trash for browsing.
+    /// Loads (or reloads) Sent, Archive, Spam or Trash for browsing.
     func loadFolder(_ folder: Folder) async {
         guard let client, let inboxID = selectedInboxID, !loadingFolders.contains(folder) else { return }
         loadingFolders.insert(folder)
@@ -983,6 +998,241 @@ final class AppModel {
         } catch is CancellationError {
         } catch {
             errorMessage = "Couldn't load \(folder.title). \(error.localizedDescription)"
+        }
+    }
+
+    // MARK: Sending, Replies & Drafts
+
+    /// Opens the floating Compose sheet for a new message.
+    func openNewCompose(inboxID: String? = nil) {
+        composeRequest = .new(inboxID: inboxID ?? selectedInboxID)
+    }
+
+    /// Loads unsent drafts stored in Resend for the selected inbox.
+    func loadDrafts(quiet: Bool = false) async {
+        guard let client, let inboxID = selectedInboxID, !loadingDrafts else { return }
+        loadingDrafts = true
+        defer { loadingDrafts = false }
+        do {
+            let fetched = try await client.listDrafts(inboxID: inboxID)
+            guard inboxID == selectedInboxID else { return }
+            drafts = fetched.sorted {
+                ($0.updatedAt ?? $0.createdAt ?? .distantPast) > ($1.updatedAt ?? $1.createdAt ?? .distantPast)
+            }
+        } catch is CancellationError {
+        } catch {
+            if !quiet { errorMessage = "Couldn't load drafts. \(error.localizedDescription)" }
+        }
+    }
+
+    /// Fetches a draft's full body from Resend and opens it in the Compose sheet.
+    func resumeDraft(_ draft: InboxDraft) async {
+        guard let client, let inboxID = selectedInboxID else { return }
+        do {
+            let full = try await client.getDraft(inboxID: inboxID, draftID: draft.id)
+            guard inboxID == selectedInboxID else { return }
+            upsertLocalDraft(full, inboxID: inboxID)
+            composeRequest = .draft(full, inboxID: inboxID)
+        } catch is CancellationError {
+        } catch {
+            // Fall back to the summary we already have if retrieval fails momentarily.
+            composeRequest = .draft(draft, inboxID: inboxID)
+        }
+    }
+
+    /// Creates or updates an unsent draft in Resend so it persists across restarts and devices.
+    func saveDraft(
+        inboxID: String? = nil,
+        draftID: String?,
+        to: [String],
+        cc: [String],
+        bcc: [String],
+        subject: String,
+        body: String,
+        threadID: String? = nil,
+        replyToEmailID: String? = nil,
+        attachments: [OutgoingAttachment] = []
+    ) async throws -> InboxDraft {
+        guard let client, let inboxID = inboxID ?? selectedInboxID else {
+            throw ResendError.invalidResponse
+        }
+        let html = body.isEmpty ? nil : ComposeFormat.html(fromPlainText: body)
+        let saved: InboxDraft
+        if let draftID {
+            saved = try await client.updateDraft(
+                inboxID: inboxID,
+                draftID: draftID,
+                to: to,
+                cc: cc,
+                bcc: bcc,
+                subject: subject,
+                text: body,
+                html: html,
+                attachments: attachments.isEmpty ? nil : attachments
+            )
+        } else {
+            saved = try await client.createDraft(
+                inboxID: inboxID,
+                to: to,
+                cc: cc,
+                bcc: bcc,
+                subject: subject.isEmpty ? nil : subject,
+                text: body.isEmpty ? nil : body,
+                html: html,
+                threadID: threadID,
+                replyToEmailID: replyToEmailID,
+                attachments: attachments
+            )
+        }
+        upsertLocalDraft(saved, inboxID: inboxID)
+        return saved
+    }
+
+    /// Deletes an unsent draft from Resend.
+    func deleteDraft(id: String, inboxID: String? = nil, quiet: Bool = false) async {
+        guard let client, let inboxID = inboxID ?? selectedInboxID else { return }
+        let removed = drafts.first { $0.id == id }
+        if inboxID == selectedInboxID { drafts.removeAll { $0.id == id } }
+        do {
+            try await client.deleteDraft(inboxID: inboxID, draftID: id)
+        } catch is CancellationError {
+        } catch {
+            if let removed, inboxID == selectedInboxID {
+                upsertLocalDraft(removed, inboxID: inboxID)
+            }
+            if !quiet { errorMessage = "Couldn't delete draft. \(error.localizedDescription)" }
+        }
+    }
+
+    /// Sends a new outbound email from an inbox via Resend's Draft → Send flow so the sent message
+    /// starts a proper thread inside the inbox and appears in Sent.
+    func sendNewEmail(
+        inboxID: String? = nil,
+        draftID: String?,
+        to: [String],
+        cc: [String],
+        bcc: [String],
+        subject: String,
+        body: String,
+        attachments: [OutgoingAttachment]
+    ) async throws {
+        guard let client, let inboxID = inboxID ?? selectedInboxID else {
+            throw ResendError.invalidResponse
+        }
+        let html = ComposeFormat.html(fromPlainText: body)
+        let prepared: InboxDraft
+        if let draftID {
+            prepared = try await client.updateDraft(
+                inboxID: inboxID,
+                draftID: draftID,
+                to: to,
+                cc: cc,
+                bcc: bcc,
+                subject: subject,
+                text: body,
+                html: html,
+                attachments: attachments.isEmpty ? nil : attachments
+            )
+        } else {
+            prepared = try await client.createDraft(
+                inboxID: inboxID,
+                to: to,
+                cc: cc,
+                bcc: bcc,
+                subject: subject,
+                text: body,
+                html: html,
+                attachments: attachments
+            )
+        }
+        _ = try await client.sendDraft(inboxID: inboxID, draftID: prepared.id)
+        if inboxID == selectedInboxID {
+            drafts.removeAll { $0.id == prepared.id }
+            if folderThreads[.sent] != nil { Task { await loadFolder(.sent) } }
+        }
+    }
+
+    /// Replies (or replies all) to an email inside a thread, refreshes the thread's messages, and
+    /// cleans up any saved reply draft.
+    func sendReply(
+        inboxID: String? = nil,
+        threadID: String,
+        emailID: String,
+        draftID: String?,
+        replyAll: Bool,
+        cc: [String],
+        bcc: [String],
+        subject: String?,
+        body: String,
+        attachments: [OutgoingAttachment]
+    ) async throws {
+        guard let client, let inboxID = inboxID ?? selectedInboxID else {
+            throw ResendError.invalidResponse
+        }
+        let html = ComposeFormat.html(fromPlainText: body)
+        _ = try await client.replyToEmail(
+            inboxID: inboxID,
+            threadID: threadID,
+            emailID: emailID,
+            text: body,
+            html: html,
+            subject: subject,
+            replyAll: replyAll,
+            cc: cc,
+            bcc: bcc,
+            attachments: attachments
+        )
+        if let draftID {
+            await deleteDraft(id: draftID, inboxID: inboxID, quiet: true)
+        }
+        didSendInThread(threadID: threadID, inboxID: inboxID)
+    }
+
+    /// Forwards a thread email to new recipients, refreshes the thread, and cleans up any draft.
+    func sendForward(
+        inboxID: String? = nil,
+        threadID: String,
+        emailID: String,
+        draftID: String?,
+        to: [String],
+        cc: [String],
+        bcc: [String],
+        body: String,
+        attachments: [OutgoingAttachment]
+    ) async throws {
+        guard let client, let inboxID = inboxID ?? selectedInboxID else {
+            throw ResendError.invalidResponse
+        }
+        let trimmed = body.trimmingCharacters(in: .whitespacesAndNewlines)
+        let html = trimmed.isEmpty ? nil : ComposeFormat.html(fromPlainText: body)
+        _ = try await client.forwardEmail(
+            inboxID: inboxID,
+            threadID: threadID,
+            emailID: emailID,
+            to: to,
+            cc: cc,
+            bcc: bcc,
+            text: trimmed.isEmpty ? nil : body,
+            html: html,
+            attachments: attachments
+        )
+        if let draftID {
+            await deleteDraft(id: draftID, inboxID: inboxID, quiet: true)
+        }
+        didSendInThread(threadID: threadID, inboxID: inboxID)
+    }
+
+    private func upsertLocalDraft(_ draft: InboxDraft, inboxID: String) {
+        guard inboxID == selectedInboxID else { return }
+        drafts.removeAll { $0.id == draft.id }
+        drafts.insert(draft, at: 0)
+    }
+
+    private func didSendInThread(threadID: String, inboxID: String) {
+        emailMemory.removeValue(forKey: "\(inboxID)/\(threadID)")
+        threadReloadToken[threadID, default: 0] += 1
+        if inboxID == selectedInboxID, folderThreads[.sent] != nil {
+            Task { await loadFolder(.sent) }
         }
     }
 

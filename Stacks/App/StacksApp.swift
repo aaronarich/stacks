@@ -17,11 +17,13 @@ struct StacksApp: App {
                 .environment(archive)
                 #if os(macOS)
                 .containerBackground(Color.canvasBackground, for: .window)
+                .titlebarDoubleClickFillsWindow()
                 #endif
         }
         #if os(macOS)
         .defaultSize(width: 1320, height: 840)
         .commands {
+            ComposeCommands(model: model)
             UndoCommands(model: model)
             PaletteCommands()
             LaneCommands()
@@ -77,3 +79,17 @@ struct StacksApp: App {
         #endif
     }
 }
+
+#if os(macOS)
+private struct ComposeCommands: Commands {
+    let model: AppModel
+
+    var body: some Commands {
+        CommandGroup(replacing: .newItem) {
+            Button("New Message") { model.openNewCompose() }
+                .keyboardShortcut("n")
+                .disabled(!model.hasResendKey || model.selectedInboxID == nil)
+        }
+    }
+}
+#endif

@@ -43,6 +43,23 @@ extension Color {
         #endif
     }
 
+    /// Slightly lifted surface for the floating reader drawer and message windows.
+    static var readerSurface: Color {
+        #if os(macOS)
+        Color(nsColor: NSColor(name: nil) { appearance in
+            appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+                ? NSColor(Color(hex: "#101013"))
+                : .windowBackgroundColor
+        })
+        #else
+        Color(uiColor: UIColor { traits in
+            traits.userInterfaceStyle == .dark
+                ? UIColor(Color(hex: "#0D0D10"))
+                : .systemBackground
+        })
+        #endif
+    }
+
     static var cardBackground: Color {
         #if os(macOS)
         Color(nsColor: NSColor(name: nil) { appearance in

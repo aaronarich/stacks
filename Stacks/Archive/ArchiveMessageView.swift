@@ -10,26 +10,26 @@ struct ArchiveMessageView: View {
     @State private var email: ThreadEmail?
     @State private var loadError: String?
     @State private var preview: URL?
+    @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            VStack(alignment: .leading, spacing: 10) {
-                HStack(alignment: .top) {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack(alignment: .top, spacing: 12) {
                     Text(email.map { $0.subject?.isEmpty == false ? $0.subject! : "(no subject)" } ?? " ")
-                        .font(.title3.bold())
+                        .font(.system(size: 18, weight: .semibold))
+                        .lineSpacing(2)
                         .textSelection(.enabled)
-                    Spacer()
-                    Button("Close", systemImage: "xmark", action: onClose)
-                        .labelStyle(.iconOnly)
-                        .buttonStyle(.borderless)
-                        .help("Close (Esc)")
+                    Spacer(minLength: 8)
+                    ReaderCloseButton(action: onClose)
                 }
                 HStack {
                     Label("iCloud archive", systemImage: "archivebox")
-                        .font(.caption.weight(.medium))
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 3)
-                        .background(Color.blue.opacity(0.22), in: Capsule())
+                        .font(.system(size: 12, weight: .semibold, design: .rounded))
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 4)
+                        .background(Color.blue.opacity(colorScheme == .dark ? 0.18 : 0.14), in: Capsule())
+                        .overlay { Capsule().strokeBorder(Color.blue.opacity(0.32), lineWidth: 0.75) }
                         .help("A copy of old mail kept on this device. It can be read and searched, not moved or sorted.")
                     Spacer()
                 }
@@ -50,19 +50,33 @@ struct ArchiveMessageView: View {
                     }
                 }
             }
-            .padding(16)
+            .padding(.horizontal, 20)
+            .padding(.vertical, 16)
+            .background(alignment: .top) {
+                EllipticalGradient(
+                    colors: [Color.blue.opacity(colorScheme == .dark ? 0.18 : 0.08), Color.blue.opacity(0)],
+                    center: UnitPoint(x: 0.22, y: 0),
+                    startRadiusFraction: 0,
+                    endRadiusFraction: 0.72
+                )
+                .allowsHitTesting(false)
+            }
+            .clipped()
 
-            Divider()
+            Rectangle()
+                .fill(.primary.opacity(colorScheme == .dark ? 0.07 : 0.08))
+                .frame(height: 1)
 
             if let email {
-                MessageView(email: email)
+                MessageView(email: email, accentColor: .blue, isLatest: true, carded: true)
+                    .padding(14)
             } else if let loadError {
                 ContentUnavailableView("Couldn't load this message", systemImage: "exclamationmark.triangle", description: Text(loadError))
             } else {
                 ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
-        .background(Color.canvasBackground)
+        .background(Color.readerSurface)
         .quickLookPreview($preview)
         .task(id: id) {
             email = nil
