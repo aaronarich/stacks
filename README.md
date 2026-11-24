@@ -1,6 +1,18 @@
-# Stacks
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/stacks-header-dark.png">
+    <source media="(prefers-color-scheme: light)" srcset="docs/stacks-header-light.png">
+    <img alt="Stacks" src="docs/stacks-header-light.png" width="320">
+  </picture>
+</p>
 
-A native macOS and iOS mail client for [Resend Inboxes](https://resend.com), organized as a board of self-sorting lanes instead of an endless chronological list.
+<p align="center">
+  A native macOS and iOS mail client for <a href="https://resend.com">Resend Inboxes</a>, organized as a board of self-sorting lanes instead of an endless chronological list.
+</p>
+
+<p align="center">
+  <img alt="Stacks macOS app showing color-coded mail lanes and the floating email reader" src="docs/stacks-demo.png" width="960">
+</p>
 
 ## Why Stacks
 
