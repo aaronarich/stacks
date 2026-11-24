@@ -68,7 +68,7 @@ struct AnalyticsView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-        .background(Color.columnBackground.opacity(0.4))
+        .background(Color.canvasBackground)
         .onChange(of: period) { selectedDate = nil }
     }
 

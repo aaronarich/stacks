@@ -48,7 +48,7 @@ struct NotesList: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-        .background(Color.columnBackground.opacity(0.4))
+        .background(Color.canvasBackground)
     }
 
     private func row(_ note: ThreadNote) -> some View {

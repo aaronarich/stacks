@@ -66,6 +66,7 @@ struct ThreadDetailView: View {
             VStack(alignment: .leading, spacing: 0) { everything }
             #endif
         }
+        .background(Color.canvasBackground)
         .task(id: threadID) { await load() }
         .onChange(of: isActive) { _, active in
             if active, !isLoading { Task { await model.setRead(true, threadID: threadID, byUser: false) } }

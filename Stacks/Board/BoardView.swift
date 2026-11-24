@@ -91,9 +91,11 @@ struct BoardView: View {
                 .navigationBarTitleDisplayMode(.inline)
                 #endif
                 #if os(macOS)
-                // The top bar carries Stacks' own name. (The window keeps its title for the Window
-                // menu and Mission Control.)
+                // The top bar carries the inbox anchor on the left; the window keeps its title for
+                // the Window menu and Mission Control. Hide the system toolbar backing so the deep
+                // canvas extends seamlessly into the titlebar.
                 .toolbar(removing: .title)
+                .toolbarBackgroundVisibility(.hidden, for: .windowToolbar)
                 #endif
                 .toolbar { toolbar }
                 .onChange(of: place) {
@@ -314,7 +316,7 @@ struct BoardView: View {
             }
         }
         .onChange(of: placements) { old, new in launchComets(from: old, to: new) }
-        .background(Color.columnBackground.opacity(0.4))
+        .background(Color.canvasBackground)
         // Clicking empty board space closes the open email. Cards and buttons handle their own clicks.
         .contentShape(Rectangle())
         .onTapGesture { closeReader() }
@@ -694,64 +696,66 @@ struct BoardView: View {
     }
 
     #if os(macOS)
-    /// The Mac's top bar, drawn by Stacks (`TopBar.swift`): the name and the tabs. Each sits in
-    /// the toolbar without the system's backing.
+    /// The Mac's top bar ("Floating Glass Stage", `TopBar.swift`):
+    /// quiet inbox anchor left, centered 5-tab floating glass strip, Folders menu + ⌘K right.
     @ToolbarContentBuilder
     private var toolbar: some ToolbarContent {
         ToolbarItem(placement: .navigation) {
-            Text("Stacks")
-                .font(.system(size: 15, weight: .heavy, design: .rounded))
-                .padding(.leading, 6)
-                .padding(.trailing, 2)
-                .accessibilityAddTraits(.isHeader)
+            TopInboxButton()
         }
         .sharedBackgroundVisibility(.hidden)
 
-        if model.inboxes.count > 1 {
-            ToolbarItem(placement: .navigation) {
-                InboxPicker()
-            }
-        }
-
-        ToolbarItem(placement: .navigation) {
-            TopTabs(tabs: tabs, selection: $place)
+        ToolbarItem(placement: .principal) {
+            TopTabs(tabs: workspaceTabs, selection: $place)
         }
         .sharedBackgroundVisibility(.hidden)
 
-        // Nothing to press up here: Sort Inbox, New Lane and Refresh are in the menu bar and on
-        // the keyboard. While the sorter runs, its progress shows.
-        if let progress = model.sortProgress {
-            ToolbarItem(placement: .primaryAction) {
-                HStack(spacing: 8) {
-                    Image(systemName: "sparkle")
-                    Text("Sorting \(min(progress.done + 1, progress.total)) of \(progress.total)…")
-                        .monospacedDigit()
-                        .contentTransition(.numericText(value: Double(progress.done)))
-                        .animation(.snappy, value: progress.done)
-                        .fixedSize()
-                        // Light passes through the words for as long as the sorter is reading.
-                        .shimmers()
-                    ProgressView(value: Double(progress.done), total: Double(progress.total))
-                        .progressViewStyle(.circular)
-                        .controlSize(.small)
+        ToolbarItem(placement: .primaryAction) {
+            HStack(spacing: 8) {
+                if let progress = model.sortProgress {
+                    HStack(spacing: 8) {
+                        Image(systemName: "sparkle")
+                        Text("Sorting \(min(progress.done + 1, progress.total)) of \(progress.total)…")
+                            .monospacedDigit()
+                            .contentTransition(.numericText(value: Double(progress.done)))
+                            .animation(.snappy, value: progress.done)
+                            .fixedSize()
+                            // Light passes through the words for as long as the sorter is reading.
+                            .shimmers()
+                        ProgressView(value: Double(progress.done), total: Double(progress.total))
+                            .progressViewStyle(.circular)
+                            .controlSize(.small)
+                    }
+                    .font(.system(size: 12, weight: .semibold, design: .rounded))
+                    .padding(.horizontal, 12)
+                    .frame(height: 32)
+                    .background(.primary.opacity(0.08), in: Capsule())
+                    // And travels round the pill's rim.
+                    .auroraBorder(Capsule(), isActive: true)
+                    .fixedSize()
+                    .transition(.scale(scale: 0.92).combined(with: .opacity))
                 }
-                .font(.system(size: 12.5, weight: .semibold, design: .rounded))
-                .padding(.horizontal, 13)
-                .frame(height: 30)
-                .background(.primary.opacity(0.09), in: Capsule())
-                // And travels round the pill's rim.
-                .auroraBorder(Capsule(), isActive: true)
+
+                TopFoldersButton(activeFolder: mailbox) { folder in
+                    place = .folder(folder)
+                }
+
+                TopSearchButton {
+                    showingPalette.toggle()
+                }
             }
-            .sharedBackgroundVisibility(.hidden)
+            .animation(.smooth(duration: 0.25), value: model.sortProgress != nil)
         }
+        .sharedBackgroundVisibility(.hidden)
     }
 
-    /// The places as tabs. New carries its count; the folders are symbols until picked.
-    private var tabs: [TopTab<Place>] {
-        Place.all.map { place in
+    /// The 5 workspace tabs shown in the center capsule. Archive, Spam, and Trash live in the
+    /// right-side Folders menu instead.
+    private var workspaceTabs: [TopTab<Place>] {
+        let primary: [Place] = [.board, .new, .notes, .todos, .analytics]
+        return primary.map { place in
             var tab = TopTab(id: place, title: place.title, systemImage: place.systemImage)
             if place == .new { tab.badge = model.unreadCards.count }
-            if case .folder = place { tab.iconOnly = true }
             return tab
         }
     }
@@ -981,6 +985,7 @@ struct CompactBoard: View {
                 }
             }
         }
+        .background(Color.canvasBackground)
         .onChange(of: visibleColumns, initial: true) { _, columns in
             if let first = columns.first, !columns.contains(current) { current = first }
         }
@@ -1044,9 +1049,11 @@ struct CompactBoard: View {
                     .tint(.blue)
                 }
                 .listRowSeparator(.hidden)
+                .listRowBackground(Color.clear)
                 .listRowInsets(EdgeInsets(top: 4, leading: 12, bottom: 4, trailing: 12))
         }
         .listStyle(.plain)
+        .scrollContentBackground(.hidden)
         .overlay {
             if model.threads(in: column).isEmpty {
                 if column == .inbox {

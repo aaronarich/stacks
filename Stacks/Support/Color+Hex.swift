@@ -25,19 +25,53 @@ extension Color {
         #endif
     }
 
+    /// Deep window/canvas backdrop: obsidian in dark mode so Lane Light glows read cleanly,
+    /// native window backdrop in light mode.
+    static var canvasBackground: Color {
+        #if os(macOS)
+        Color(nsColor: NSColor(name: nil) { appearance in
+            appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+                ? NSColor(Color(hex: "#0D0D0F"))
+                : .windowBackgroundColor
+        })
+        #else
+        Color(uiColor: UIColor { traits in
+            traits.userInterfaceStyle == .dark
+                ? UIColor(Color(hex: "#0A0A0C"))
+                : .systemGroupedBackground
+        })
+        #endif
+    }
+
     static var cardBackground: Color {
         #if os(macOS)
-        Color(nsColor: .controlBackgroundColor)
+        Color(nsColor: NSColor(name: nil) { appearance in
+            appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+                ? NSColor(Color(hex: "#1C1C20"))
+                : .controlBackgroundColor
+        })
         #else
-        Color(uiColor: .secondarySystemGroupedBackground)
+        Color(uiColor: UIColor { traits in
+            traits.userInterfaceStyle == .dark
+                ? UIColor(Color(hex: "#1A1A1E"))
+                : .secondarySystemGroupedBackground
+        })
         #endif
     }
 
     static var columnBackground: Color {
         #if os(macOS)
-        Color(nsColor: .underPageBackgroundColor)
+        Color(nsColor: NSColor(name: nil) { appearance in
+            appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+                ? NSColor(Color(hex: "#131316"))
+                : .underPageBackgroundColor
+        })
         #else
-        Color(uiColor: .systemGroupedBackground)
+        Color(uiColor: UIColor { traits in
+            traits.userInterfaceStyle == .dark
+                ? UIColor(Color(hex: "#121215"))
+                : .systemGroupedBackground
+        })
         #endif
     }
 }

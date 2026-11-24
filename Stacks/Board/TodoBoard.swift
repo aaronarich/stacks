@@ -12,6 +12,7 @@ struct TodoBoard: View {
     @Environment(AppModel.self) private var model
     @Environment(\.boardTextScale) private var scale
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.colorScheme) private var colorScheme
     @Binding var selectedThreadID: String?
 
     var body: some View {
@@ -26,7 +27,7 @@ struct TodoBoard: View {
             .padding(16)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        .background(Color.columnBackground.opacity(0.4))
+        .background(Color.canvasBackground)
         // Catch up with the Reminders app when this tab opens and when Stacks comes forward.
         .task { await actions.syncReminders() }
         .onChange(of: scenePhase) { _, phase in
@@ -81,6 +82,10 @@ struct TodoBoard: View {
                 .overlay {
                     LinearGradient(colors: [stage.color.opacity(0.14), stage.color.opacity(0)], startPoint: .top, endPoint: UnitPoint(x: 0.5, y: 0.22))
                         .clipShape(RoundedRectangle(cornerRadius: 14))
+                }
+                .overlay {
+                    RoundedRectangle(cornerRadius: 14)
+                        .strokeBorder(Color.white.opacity(colorScheme == .dark ? 0.06 : 0), lineWidth: 1)
                 }
         }
     }

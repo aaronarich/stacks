@@ -62,6 +62,7 @@ struct ArchiveMessageView: View {
                 ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
+        .background(Color.canvasBackground)
         .quickLookPreview($preview)
         .task(id: id) {
             email = nil

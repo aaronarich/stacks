@@ -46,6 +46,7 @@ struct OnboardingView: View {
         }
         .padding(32)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(Color.canvasBackground)
         .alert("Couldn't connect", isPresented: .init(
             get: { model.errorMessage != nil },
             set: { if !$0 { model.errorMessage = nil } }

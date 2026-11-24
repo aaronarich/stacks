@@ -87,7 +87,7 @@ struct FolderList: View {
         }
         // The header stays at the top whatever is (or isn't) below it.
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-        .background(Color.columnBackground.opacity(0.4))
+        .background(Color.canvasBackground)
         // Reloads each time the folder is shown, so it reflects what just happened on the board.
         .task(id: "\(folder.rawValue) \(model.selectedInboxID ?? "")") { await model.loadFolder(folder) }
         .onChange(of: folder) { lane = nil }

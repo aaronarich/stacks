@@ -11,6 +11,7 @@ struct LaneColumn: View {
 
     @Environment(\.boardTextScale) private var scale
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.colorScheme) private var colorScheme
     @State private var isDropTarget = false
     /// Cards that landed here a moment ago; they bloom.
     @State private var arrived: Set<String> = []
@@ -126,7 +127,10 @@ struct LaneColumn: View {
                     .transition(.opacity)
             }
             RoundedRectangle(cornerRadius: 16)
-                .strokeBorder(info.color.opacity(isDropTarget ? 0.6 : 0), lineWidth: 1.5)
+                .strokeBorder(
+                    isDropTarget ? info.color.opacity(0.6) : Color.white.opacity(colorScheme == .dark ? 0.06 : 0),
+                    lineWidth: isDropTarget ? 1.5 : 1
+                )
         }
         .scaleEffect(isDropTarget ? 1.012 : 1)
         .animation(.smooth(duration: 0.3), value: isDropTarget)

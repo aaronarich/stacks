@@ -15,6 +15,9 @@ struct StacksApp: App {
                 .environment(model)
                 .environment(actions)
                 .environment(archive)
+                #if os(macOS)
+                .containerBackground(Color.canvasBackground, for: .window)
+                #endif
         }
         #if os(macOS)
         .defaultSize(width: 1320, height: 840)
@@ -58,6 +61,7 @@ struct StacksApp: App {
                 ThreadWindow(ref: ref)
                     .environment(model)
                     .environment(actions)
+                    .containerBackground(Color.canvasBackground, for: .window)
             }
         }
         .defaultSize(width: 780, height: 860)

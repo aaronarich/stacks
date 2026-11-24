@@ -53,7 +53,7 @@ struct NewMailList: View {
             list(shown)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-        .background(Color.columnBackground.opacity(0.4))
+        .background(Color.canvasBackground)
         .onChange(of: Set(unread.map(\.id)), initial: true) { old, ids in
             // Whatever is unread when the tab opens is just the list; what arrives after blooms.
             let arrived = kept.isEmpty ? [] : ids.subtracting(old).subtracting(kept)
