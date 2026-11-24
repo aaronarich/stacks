@@ -331,9 +331,8 @@ nonisolated struct ResendClient: Sendable {
             }
             return (data, detail.filename ?? filename)
         } catch let error as URLError where error.code == .badURL {
-            let scheme = downloadURL.scheme ?? "none"
-            let host = downloadURL.host() ?? "none"
-            throw ResendError.http(status: 0, message: "Invalid attachment URL (scheme: \(scheme), host: \(host))")
+            let host = downloadURL.host() ?? "the attachment host"
+            throw ResendError.http(status: 0, message: "Couldn't reach \(host) — check if your DNS or ad blocker is blocking \(host).")
         }
     }
 
