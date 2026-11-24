@@ -1,9 +1,5 @@
 <p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/stacks-header-dark.png">
-    <source media="(prefers-color-scheme: light)" srcset="docs/stacks-header-light.png">
-    <img alt="Stacks" src="docs/stacks-header-light.png" width="320">
-  </picture>
+  <img alt="Stacks" src="docs/stacks-header-dark.png" width="320">
 </p>
 
 <p align="center">
