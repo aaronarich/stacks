@@ -1,6 +1,9 @@
 import SwiftUI
 
-extension Color {
+/// Marked `nonisolated` because UIKit, AppKit, and SwiftUI's render graph resolve dynamic color
+/// providers off the main thread; under Swift 6 default `MainActor` isolation, an implicitly
+/// main-actor-isolated provider closure crashes with `_dispatch_assert_queue_fail`.
+nonisolated extension Color {
     /// Parses `#RRGGBB` (Resend's label color format).
     init(hex: String) {
         let digits = hex.trimmingCharacters(in: CharacterSet(charactersIn: "#"))
@@ -27,7 +30,7 @@ extension Color {
 
     /// Deep window/canvas backdrop: obsidian in dark mode so Lane Light glows read cleanly,
     /// native window backdrop in light mode.
-    static var canvasBackground: Color {
+    static let canvasBackground: Color = {
         #if os(macOS)
         Color(nsColor: NSColor(name: nil) { appearance in
             appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
@@ -41,10 +44,10 @@ extension Color {
                 : .systemGroupedBackground
         })
         #endif
-    }
+    }()
 
     /// Slightly lifted surface for the floating reader drawer and message windows.
-    static var readerSurface: Color {
+    static let readerSurface: Color = {
         #if os(macOS)
         Color(nsColor: NSColor(name: nil) { appearance in
             appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
@@ -58,9 +61,9 @@ extension Color {
                 : .systemBackground
         })
         #endif
-    }
+    }()
 
-    static var cardBackground: Color {
+    static let cardBackground: Color = {
         #if os(macOS)
         Color(nsColor: NSColor(name: nil) { appearance in
             appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
@@ -74,9 +77,9 @@ extension Color {
                 : .secondarySystemGroupedBackground
         })
         #endif
-    }
+    }()
 
-    static var columnBackground: Color {
+    static let columnBackground: Color = {
         #if os(macOS)
         Color(nsColor: NSColor(name: nil) { appearance in
             appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
@@ -90,17 +93,17 @@ extension Color {
                 : .systemGroupedBackground
         })
         #endif
-    }
+    }()
 }
 
-enum LanePalette {
+nonisolated enum LanePalette {
     static let colors = [
         "#E5484D", "#F76B15", "#FFC53D", "#46A758", "#12A594",
         "#0090FF", "#3E63DD", "#8E4EC6", "#D6409F", "#8D8D8D",
     ]
 }
 
-extension Date {
+nonisolated extension Date {
     /// "3:42 PM" today, "Mon" this week, "Nov 2" otherwise.
     var mailboxStyle: String {
         let calendar = Calendar.current
