@@ -50,26 +50,7 @@ final class CloudflareAccessAuth: NSObject, ASWebAuthenticationPresentationConte
         guard let authURL = components?.url else { throw AuthError.invalidProxyURL }
 
         let callbackURL: URL = try await withCheckedThrowingContinuation { continuation in
-            let session = ASWebAuthenticationSession(
-                url: authURL,
-                callbackURLScheme: "stacks"
-            ) { [weak self] url, error in
-                self?.activeSession = nil
-                if let error {
-                    if let authErr = error as? ASWebAuthenticationSessionError,
-                       authErr.code == .canceledLogin {
-                        continuation.resume(throwing: AuthError.cancelled)
-                    } else {
-                        continuation.resume(throwing: error)
-                    }
-                    return
-                }
-                guard let url else {
-                    continuation.resume(throwing: AuthError.invalidCallback)
-                    return
-                }
-                continuation.resume(returning: url)
-            }
+            let session = Self.makeSession(url: authURL, callbackURLScheme: "stacks", continuation: continuation)
             session.presentationContextProvider = self
             session.prefersEphemeralWebBrowserSession = false
             self.activeSession = session
@@ -78,6 +59,7 @@ final class CloudflareAccessAuth: NSObject, ASWebAuthenticationPresentationConte
                 continuation.resume(throwing: AuthError.invalidCallback)
             }
         }
+        self.activeSession = nil
 
         // The Worker returns parameters in the URL fragment so the JWT never lands in server logs.
         let fragment = URLComponents(url: callbackURL, resolvingAgainstBaseURL: false)?.percentEncodedFragment ?? ""
@@ -115,6 +97,32 @@ final class CloudflareAccessAuth: NSObject, ASWebAuthenticationPresentationConte
         #else
         return NSApp.keyWindow ?? NSApp.windows.first ?? ASPresentationAnchor()
         #endif
+    }
+
+    /// Constructed in a `nonisolated` context because `ASWebAuthenticationSession` delivers its
+    /// completion callback on a background XPC queue on macOS (`SafariLaunchAgent`), which would
+    /// trip Swift 6's `@MainActor` runtime assertion if the closure were created on `MainActor`.
+    nonisolated private static func makeSession(
+        url: URL,
+        callbackURLScheme: String,
+        continuation: CheckedContinuation<URL, any Error>
+    ) -> ASWebAuthenticationSession {
+        ASWebAuthenticationSession(url: url, callbackURLScheme: callbackURLScheme) { url, error in
+            if let error {
+                if let authErr = error as? ASWebAuthenticationSessionError,
+                   authErr.code == .canceledLogin {
+                    continuation.resume(throwing: AuthError.cancelled)
+                } else {
+                    continuation.resume(throwing: error)
+                }
+                return
+            }
+            guard let url else {
+                continuation.resume(throwing: AuthError.invalidCallback)
+                return
+            }
+            continuation.resume(returning: url)
+        }
     }
 
     private static func randomState() -> String {
