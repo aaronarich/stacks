@@ -71,16 +71,18 @@ struct FolderList: View {
                     .padding(.top, showFilter ? 0 : 10)
             }
 
-            if loaded == nil {
-                ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else if shown.isEmpty {
-                QuietEmptyState(
-                    title: filter.isEmpty && lane == nil ? emptyTitle : "No matches",
-                    detail: filter.isEmpty && lane == nil ? emptyDetail : "Nothing loaded here matches. Press ⌘K to search the full text of all mail, \(folder.title) included.",
-                    systemImage: filter.isEmpty && lane == nil ? folder.systemImage : "magnifyingglass"
-                )
-            } else {
-                ScrollView {
+            ScrollView {
+                if loaded == nil {
+                    ProgressView()
+                        .containerRelativeFrame([.horizontal, .vertical])
+                } else if shown.isEmpty {
+                    QuietEmptyState(
+                        title: filter.isEmpty && lane == nil ? emptyTitle : "No matches",
+                        detail: filter.isEmpty && lane == nil ? emptyDetail : "Nothing loaded here matches. Press ⌘K to search the full text of all mail, \(folder.title) included.",
+                        systemImage: filter.isEmpty && lane == nil ? folder.systemImage : "magnifyingglass"
+                    )
+                    .containerRelativeFrame([.horizontal, .vertical])
+                } else {
                     LazyVStack(spacing: 6) {
                         ForEach(Array(shown.enumerated()), id: \.element.id) { index, thread in
                             row(thread)
@@ -97,7 +99,14 @@ struct FolderList: View {
                     // Another folder or lane is another list: its rows are made afresh, so they deal in.
                     .id("\(folder.rawValue) \(lane?.id ?? "")")
                 }
-                .refreshable { await model.loadFolder(folder) }
+            }
+            .scrollIndicators(loaded == nil || shown.isEmpty ? .hidden : .automatic)
+            #if os(iOS)
+            .scrollBounceBehavior(.always)
+            #endif
+            .refreshable {
+                await model.loadFolder(folder)
+                await model.refresh()
             }
         }
         // The header stays at the top whatever is (or isn't) below it.

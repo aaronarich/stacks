@@ -39,15 +39,18 @@ struct AnalyticsView: View {
     var body: some View {
         let summary = Summary(stats: model.stats, period: period)
 
+        let isEmpty = model.stats.arrivals.isEmpty && model.stats.sorts.isEmpty
+
         VStack(spacing: 0) {
-            if model.stats.arrivals.isEmpty && model.stats.sorts.isEmpty {
-                QuietEmptyState(
-                    title: "Nothing counted yet",
-                    detail: "Stacks started counting on \(model.stats.since.formatted(date: .abbreviated, time: .omitted)). New mail, and what the sorter does with it, will show up here.",
-                    systemImage: "chart.bar.xaxis"
-                )
-            } else {
-                ScrollView {
+            ScrollView {
+                if isEmpty {
+                    QuietEmptyState(
+                        title: "Nothing counted yet",
+                        detail: "Stacks started counting on \(model.stats.since.formatted(date: .abbreviated, time: .omitted)). New mail, and what the sorter does with it, will show up here.",
+                        systemImage: "chart.bar.xaxis"
+                    )
+                    .containerRelativeFrame([.horizontal, .vertical])
+                } else {
                     VStack(alignment: .leading, spacing: 16) {
                         HStack {
                             if !isCompact { Spacer() }
@@ -67,6 +70,11 @@ struct AnalyticsView: View {
                     .animation(reduceMotion ? nil : .smooth(duration: 0.35), value: period)
                 }
             }
+            .scrollIndicators(isEmpty ? .hidden : .automatic)
+            #if os(iOS)
+            .scrollBounceBehavior(.always)
+            #endif
+            .refreshable { await model.refresh() }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .background(Color.canvasBackground)

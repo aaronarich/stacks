@@ -1353,11 +1353,17 @@ struct CompactBoard: View {
                 .tag(Page.new)
 
                 if visibleColumns.isEmpty {
-                    QuietEmptyState(
-                        title: "All sorted",
-                        detail: "Unsorted mail shows up in Inbox. Create a lane to start organizing.",
-                        systemImage: "sparkles"
-                    )
+                    ScrollView {
+                        QuietEmptyState(
+                            title: "All sorted",
+                            detail: "Unsorted mail shows up in Inbox. Create a lane to start organizing.",
+                            systemImage: "sparkles"
+                        )
+                        .containerRelativeFrame([.horizontal, .vertical])
+                    }
+                    .scrollIndicators(.hidden)
+                    .scrollBounceBehavior(.always)
+                    .refreshable { await model.refresh() }
                     .tag(Page.emptyBoard)
                 } else {
                     ForEach(visibleColumns) { column in
@@ -1505,20 +1511,23 @@ struct CompactBoard: View {
         .scrollContentBackground(.hidden)
         .overlay {
             if threads.isEmpty {
-                if column == .inbox {
-                    ContentUnavailableView {
-                        Label {
-                            Text("All sorted").font(.system(.title2, weight: .semibold))
-                        } icon: {
-                            Image(systemName: "sparkles")
-                                .foregroundStyle(.yellow)
-                                .symbolEffect(.bounce, options: .nonRepeating)
-                                .breathingGlow(.yellow)
+                Group {
+                    if column == .inbox {
+                        ContentUnavailableView {
+                            Label {
+                                Text("All sorted").font(.system(.title2, weight: .semibold))
+                            } icon: {
+                                Image(systemName: "sparkles")
+                                    .foregroundStyle(.yellow)
+                                    .symbolEffect(.bounce, options: .nonRepeating)
+                                    .breathingGlow(.yellow)
+                            }
                         }
+                    } else {
+                        ContentUnavailableView("Nothing here yet", systemImage: "tray", description: Text("Mail you file into this lane shows up here."))
                     }
-                } else {
-                    ContentUnavailableView("Nothing here yet", systemImage: "tray", description: Text("Mail you file into this lane shows up here."))
                 }
+                .allowsHitTesting(false)
             }
         }
         .refreshable { await model.refresh() }

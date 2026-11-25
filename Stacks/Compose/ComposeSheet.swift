@@ -115,16 +115,31 @@ struct ComposeSheet: View {
         VStack(spacing: 0) {
             titleBar
             Divider()
+            #if os(iOS)
+            GeometryReader { geo in
+                ScrollView {
+                    VStack(spacing: 0) {
+                        addressFields
+                        Divider()
+                        editorSection
+                    }
+                    .frame(minHeight: geo.size.height, alignment: .top)
+                }
+                .scrollDismissesKeyboard(.interactively)
+            }
+            #else
             addressFields
             Divider()
             editorSection
+            #endif
             if let errorMessage {
                 Text(errorMessage)
                     .font(.caption)
                     .foregroundStyle(.red)
+                    .fixedSize(horizontal: false, vertical: true)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.horizontal, 18)
-                    .padding(.bottom, 8)
+                    .padding(.horizontal, isCompactIOS ? 16 : 18)
+                    .padding(.vertical, 8)
             }
             Divider()
             footerBar
@@ -177,9 +192,6 @@ struct ComposeSheet: View {
                 }
             }
         }
-        #if os(iOS)
-        .scrollDismissesKeyboard(.interactively)
-        #endif
         .fileImporter(
             isPresented: $pickingFiles,
             allowedContentTypes: [.item],
@@ -218,6 +230,7 @@ struct ComposeSheet: View {
                     #else
                     .font(.system(size: 14, weight: .semibold, design: .rounded))
                     #endif
+                    .lineLimit(1)
                     .fixedSize()
 
                 if !isCompactIOS, let replyContext, replyContext.email != nil {
@@ -256,6 +269,7 @@ struct ComposeSheet: View {
                         #endif
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
                 }
 
                 Button {
@@ -298,12 +312,55 @@ struct ComposeSheet: View {
         .background(.primary.opacity(colorScheme == .dark ? 0.025 : 0.02))
     }
 
+    private func fieldLabel(_ text: String, font: Font, minWidth: CGFloat) -> some View {
+        Text(text)
+            .font(font)
+            .foregroundStyle(.secondary)
+            .lineLimit(1)
+            .fixedSize(horizontal: true, vertical: false)
+            .frame(minWidth: minWidth, alignment: .leading)
+    }
+
+    private var ccBccButton: some View {
+        Button {
+            withAnimation(.smooth(duration: 0.18)) { showCcBcc.toggle() }
+        } label: {
+            #if os(iOS)
+            HStack(spacing: 3) {
+                Text("Cc/Bcc")
+                Image(systemName: showCcBcc ? "chevron.up" : "chevron.down")
+                    .font(.system(size: 9, weight: .bold))
+            }
+            .font(.system(.caption, design: .rounded, weight: .semibold))
+            .lineLimit(1)
+            .fixedSize()
+            .foregroundStyle(showCcBcc ? Color.accentColor : Color.secondary)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .background(
+                showCcBcc
+                    ? Color.accentColor.opacity(colorScheme == .dark ? 0.18 : 0.12)
+                    : Color.primary.opacity(colorScheme == .dark ? 0.08 : 0.06),
+                in: Capsule()
+            )
+            #else
+            Text(showCcBcc ? "Hide Cc/Bcc" : "Cc/Bcc")
+                .font(.system(size: 11.5, weight: .medium, design: .rounded))
+                .lineLimit(1)
+                .fixedSize()
+                .foregroundStyle(.secondary)
+            #endif
+        }
+        .buttonStyle(.plain)
+        .layoutPriority(1)
+    }
+
     private var addressFields: some View {
         #if os(iOS)
         let labelFont: Font = .system(.subheadline, design: .rounded, weight: .medium)
         let fieldFont: Font = .body
         let subjectFont: Font = .body.weight(.medium)
-        let labelWidth: CGFloat = 60
+        let labelWidth: CGFloat = 66
         let rowVPad: CGFloat = 12
         let rowHPad: CGFloat = 16
         #else
@@ -318,11 +375,30 @@ struct ComposeSheet: View {
         return VStack(spacing: 0) {
             // From row
             HStack(spacing: 10) {
-                Text("From")
-                    .font(labelFont)
-                    .foregroundStyle(.secondary)
-                    .frame(width: labelWidth, alignment: .leading)
+                fieldLabel("From", font: labelFont, minWidth: labelWidth)
                 if !isThreadReply, model.inboxes.count > 1, draftID == nil {
+                    #if os(iOS)
+                    Menu {
+                        Picker("From", selection: $selectedInboxID) {
+                            ForEach(model.inboxes) { inbox in
+                                Text(inbox.displayName == inbox.emailAddress ? inbox.emailAddress : "\(inbox.displayName) <\(inbox.emailAddress)>")
+                                    .tag(inbox.id)
+                            }
+                        }
+                    } label: {
+                        HStack(spacing: 5) {
+                            Text(activeInbox?.emailAddress ?? "")
+                                .font(fieldFont)
+                                .foregroundStyle(.primary.opacity(0.88))
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                            Image(systemName: "chevron.up.chevron.down")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .tint(.primary)
+                    #else
                     Picker("From", selection: $selectedInboxID) {
                         ForEach(model.inboxes) { inbox in
                             Text(inbox.displayName == inbox.emailAddress ? inbox.emailAddress : "\(inbox.displayName) <\(inbox.emailAddress)>")
@@ -330,16 +406,16 @@ struct ComposeSheet: View {
                         }
                     }
                     .labelsHidden()
-                    #if os(macOS)
                     .pickerStyle(.menu)
                     #endif
                 } else if let inbox = activeInbox {
-                    Text(inbox.displayName == inbox.emailAddress ? inbox.emailAddress : "\(inbox.displayName) <\(inbox.emailAddress)>")
+                    Text(isCompactIOS || inbox.displayName == inbox.emailAddress ? inbox.emailAddress : "\(inbox.displayName) <\(inbox.emailAddress)>")
                         .font(fieldFont)
                         .foregroundStyle(.primary.opacity(0.88))
                         .lineLimit(1)
+                        .truncationMode(.middle)
                 }
-                Spacer()
+                Spacer(minLength: 0)
             }
             .padding(.horizontal, rowHPad)
             .padding(.vertical, rowVPad)
@@ -349,10 +425,7 @@ struct ComposeSheet: View {
             // To row (read-only summary for Reply/Reply All since Resend resolves threading recipients; editable for New/Forward)
             if !isThreadReply || replyKind == .forward {
                 HStack(spacing: 10) {
-                    Text("To")
-                        .font(labelFont)
-                        .foregroundStyle(.secondary)
-                        .frame(width: labelWidth, alignment: .leading)
+                    fieldLabel("To", font: labelFont, minWidth: labelWidth)
                     TextField("recipient@example.com", text: $toText)
                         .textFieldStyle(.plain)
                         .font(fieldFont)
@@ -362,19 +435,7 @@ struct ComposeSheet: View {
                         .keyboardType(.emailAddress)
                         #endif
                         .focused($focusedField, equals: .to)
-                    Button(showCcBcc ? "Hide Cc/Bcc" : "Cc/Bcc") {
-                        withAnimation(.smooth(duration: 0.18)) { showCcBcc.toggle() }
-                    }
-                    .buttonStyle(.plain)
-                    #if os(iOS)
-                    .font(.system(.footnote, design: .rounded, weight: .semibold))
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 5)
-                    .background(.primary.opacity(colorScheme == .dark ? 0.08 : 0.06), in: Capsule())
-                    #else
-                    .font(.system(size: 11.5, weight: .medium, design: .rounded))
-                    #endif
-                    .foregroundStyle(.secondary)
+                    ccBccButton
                 }
                 .padding(.horizontal, rowHPad)
                 .padding(.vertical, rowVPad)
@@ -383,28 +444,14 @@ struct ComposeSheet: View {
                 }
             } else {
                 HStack(spacing: 10) {
-                    Text("To")
-                        .font(labelFont)
-                        .foregroundStyle(.secondary)
-                        .frame(width: labelWidth, alignment: .leading)
+                    fieldLabel("To", font: labelFont, minWidth: labelWidth)
                     Text(replyRecipientPreview)
                         .font(fieldFont)
                         .foregroundStyle(.primary.opacity(0.88))
                         .lineLimit(1)
-                    Spacer()
-                    Button(showCcBcc ? "Hide Cc/Bcc" : "Cc/Bcc") {
-                        withAnimation(.smooth(duration: 0.18)) { showCcBcc.toggle() }
-                    }
-                    .buttonStyle(.plain)
-                    #if os(iOS)
-                    .font(.system(.footnote, design: .rounded, weight: .semibold))
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 5)
-                    .background(.primary.opacity(colorScheme == .dark ? 0.08 : 0.06), in: Capsule())
-                    #else
-                    .font(.system(size: 11.5, weight: .medium, design: .rounded))
-                    #endif
-                    .foregroundStyle(.secondary)
+                        .truncationMode(.tail)
+                    Spacer(minLength: 4)
+                    ccBccButton
                 }
                 .padding(.horizontal, rowHPad)
                 .padding(.vertical, rowVPad)
@@ -413,10 +460,7 @@ struct ComposeSheet: View {
             if showCcBcc {
                 rowDivider
                 HStack(spacing: 10) {
-                    Text("Cc")
-                        .font(labelFont)
-                        .foregroundStyle(.secondary)
-                        .frame(width: labelWidth, alignment: .leading)
+                    fieldLabel("Cc", font: labelFont, minWidth: labelWidth)
                     TextField("Add Cc…", text: $ccText)
                         .textFieldStyle(.plain)
                         .font(fieldFont)
@@ -435,10 +479,7 @@ struct ComposeSheet: View {
 
                 rowDivider
                 HStack(spacing: 10) {
-                    Text("Bcc")
-                        .font(labelFont)
-                        .foregroundStyle(.secondary)
-                        .frame(width: labelWidth, alignment: .leading)
+                    fieldLabel("Bcc", font: labelFont, minWidth: labelWidth)
                     TextField("Add Bcc…", text: $bccText)
                         .textFieldStyle(.plain)
                         .font(fieldFont)
@@ -459,10 +500,7 @@ struct ComposeSheet: View {
             if !isThreadReply || replyKind != .forward {
                 rowDivider
                 HStack(spacing: 10) {
-                    Text("Subject")
-                        .font(labelFont)
-                        .foregroundStyle(.secondary)
-                        .frame(width: labelWidth, alignment: .leading)
+                    fieldLabel("Subject", font: labelFont, minWidth: labelWidth)
                     TextField("Subject", text: $subjectText)
                         .textFieldStyle(.plain)
                         .font(subjectFont)
@@ -490,7 +528,7 @@ struct ComposeSheet: View {
         Rectangle()
             .fill(.primary.opacity(colorScheme == .dark ? 0.06 : 0.07))
             .frame(height: 1)
-            .padding(.leading, 18)
+            .padding(.leading, isCompactIOS ? 16 : 18)
     }
 
     private var editorSection: some View {
@@ -513,34 +551,49 @@ struct ComposeSheet: View {
                 TextEditor(text: $bodyText)
                     #if os(iOS)
                     .font(.body)
+                    .frame(maxWidth: .infinity, minHeight: 160, maxHeight: .infinity)
                     #else
                     .font(.system(size: 14))
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
                     #endif
                     .scrollContentBackground(.hidden)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .focused($focusedField, equals: .body)
             }
+            #if os(iOS)
+            .frame(maxWidth: .infinity, minHeight: 160, maxHeight: .infinity)
+            #endif
 
             if let email = replyContext?.email {
-                VStack(alignment: .leading, spacing: 3) {
+                VStack(alignment: .leading, spacing: 4) {
                     Text("\(replyKind == .forward ? "Forwarding from" : "Replying to") \(email.sender.displayName) · \(email.receivedAt.formatted(date: .abbreviated, time: .shortened))")
+                        #if os(iOS)
+                        .font(.system(.caption, design: .rounded, weight: .semibold))
+                        #else
                         .font(.system(size: 11.5, weight: .semibold, design: .rounded))
+                        #endif
                         .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
                     if !email.snippet.isEmpty {
                         Text("“\(email.snippet)”")
+                            #if os(iOS)
+                            .font(.footnote)
+                            #else
                             .font(.system(size: 12))
+                            #endif
                             .foregroundStyle(.tertiary)
                             .lineLimit(2)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                 }
                 .padding(.horizontal, 12)
-                .padding(.vertical, 8)
+                .padding(.vertical, isCompactIOS ? 10 : 8)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .background(.primary.opacity(colorScheme == .dark ? 0.04 : 0.035), in: RoundedRectangle(cornerRadius: 10))
                 .overlay {
                     RoundedRectangle(cornerRadius: 10)
                         .strokeBorder(.primary.opacity(colorScheme == .dark ? 0.07 : 0.07), lineWidth: 0.75)
                 }
+                .padding(.horizontal, isCompactIOS ? 4 : 0)
             }
 
             if !existingDraftAttachments.isEmpty {
@@ -551,16 +604,19 @@ struct ComposeSheet: View {
                     Text("\(existingDraftAttachments.count) attachment\(existingDraftAttachments.count == 1 ? "" : "s") already saved on draft")
                         .font(.caption)
                         .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
+                .padding(.horizontal, isCompactIOS ? 4 : 0)
             }
 
             if !attachments.isEmpty {
                 AttachmentChipStrip(attachments: attachments) { id in
                     attachments.removeAll { $0.id == id }
                 }
+                .padding(.horizontal, isCompactIOS ? 4 : 0)
             }
         }
-        .padding(.horizontal, 14)
+        .padding(.horizontal, isCompactIOS ? 12 : 14)
         .padding(.vertical, 12)
     }
 
@@ -577,16 +633,28 @@ struct ComposeSheet: View {
         let hPad: CGFloat = 18
         #endif
 
-        return HStack(spacing: isCompactIOS ? 10 : 10) {
+        return HStack(spacing: isCompactIOS ? 8 : 10) {
             Button {
                 pickingFiles = true
             } label: {
-                Label("Attach", systemImage: "paperclip")
-                    .font(btnFont)
-                    .foregroundStyle(.primary.opacity(0.88))
-                    .padding(.horizontal, isCompactIOS ? 14 : 10)
-                    .frame(height: btnHeight)
-                    .background(.primary.opacity(colorScheme == .dark ? 0.09 : 0.06), in: Capsule())
+                if isCompactIOS {
+                    Image(systemName: "paperclip")
+                        .font(.system(size: 16, weight: .medium))
+                        .foregroundStyle(.primary.opacity(0.88))
+                        .frame(width: btnHeight, height: btnHeight)
+                        .background(.primary.opacity(colorScheme == .dark ? 0.09 : 0.06), in: Circle())
+                        .contentShape(Circle())
+                        .accessibilityLabel("Attach")
+                } else {
+                    Label("Attach", systemImage: "paperclip")
+                        .font(btnFont)
+                        .lineLimit(1)
+                        .fixedSize()
+                        .foregroundStyle(.primary.opacity(0.88))
+                        .padding(.horizontal, 10)
+                        .frame(height: btnHeight)
+                        .background(.primary.opacity(colorScheme == .dark ? 0.09 : 0.06), in: Capsule())
+                }
             }
             .buttonStyle(.plain)
             .disabled(isSending)
@@ -597,9 +665,12 @@ struct ComposeSheet: View {
                 } label: {
                     Text(isSavingDraft ? "Saving…" : (isCompactIOS ? "Save" : "Save Draft"))
                         .font(btnFont)
+                        .lineLimit(1)
+                        .fixedSize()
                         .foregroundStyle(.secondary)
-                        .padding(.horizontal, isCompactIOS ? 10 : 8)
+                        .padding(.horizontal, 8)
                         .frame(height: btnHeight)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .disabled(isSending || isSavingDraft || !hasUnsavedContent)
@@ -607,14 +678,19 @@ struct ComposeSheet: View {
 
             Spacer(minLength: 6)
 
-            Button("Discard", role: .destructive) {
+            Button(role: .destructive) {
                 discard()
+            } label: {
+                Text("Discard")
+                    .font(btnFont)
+                    .lineLimit(1)
+                    .fixedSize()
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 8)
+                    .frame(height: btnHeight)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .font(btnFont)
-            .foregroundStyle(.secondary)
-            .padding(.horizontal, isCompactIOS ? 10 : 8)
-            .frame(height: btnHeight)
             .disabled(isSending)
 
             Button {
@@ -631,8 +707,10 @@ struct ComposeSheet: View {
                     }
                 }
                 .font(sendFont)
+                .lineLimit(1)
+                .fixedSize()
                 .foregroundStyle(.white)
-                .padding(.horizontal, isCompactIOS ? 20 : 16)
+                .padding(.horizontal, isCompactIOS ? 18 : 16)
                 .frame(height: isCompactIOS ? 38 : 30)
                 .background(canSend ? Color.accentColor : Color.secondary.opacity(0.4), in: Capsule())
             }

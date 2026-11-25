@@ -94,8 +94,16 @@ struct LaneColumn: View {
                 .padding(.bottom, 10)
                 .animation(.spring(duration: 0.5, bounce: 0.28), value: threads.map(\.id))
             }
+            #if os(iOS)
+            .scrollBounceBehavior(.always)
+            .refreshable { await model.refresh() }
+            #endif
             .overlay {
-                if threads.isEmpty { emptyState.transition(.scale(scale: 0.9).combined(with: .opacity)) }
+                if threads.isEmpty {
+                    emptyState
+                        .allowsHitTesting(false)
+                        .transition(.scale(scale: 0.9).combined(with: .opacity))
+                }
             }
             .animation(.spring(duration: 0.45, bounce: 0.3), value: threads.isEmpty)
         }

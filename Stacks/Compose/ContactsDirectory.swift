@@ -196,20 +196,38 @@ struct RecipientSuggestionsStrip: View {
                         } label: {
                             HStack(spacing: 5) {
                                 Image(systemName: entry.fromAppleContacts ? "person.crop.circle.fill" : "envelope.fill")
+                                    #if os(iOS)
+                                    .font(.caption)
+                                    #else
                                     .font(.system(size: 10.5))
+                                    #endif
                                     .foregroundStyle(entry.fromAppleContacts ? Color.accentColor : Color.secondary)
                                 if !entry.name.isEmpty {
                                     Text(entry.name)
+                                        #if os(iOS)
+                                        .font(.footnote.weight(.semibold))
+                                        #else
                                         .font(.system(size: 11.5, weight: .semibold))
+                                        #endif
                                         .foregroundStyle(.primary)
                                 }
                                 Text(entry.email)
+                                    #if os(iOS)
+                                    .font(.footnote)
+                                    #else
                                     .font(.system(size: 11))
+                                    #endif
                                     .foregroundStyle(.secondary)
                             }
                             .lineLimit(1)
+                            .fixedSize()
+                            #if os(iOS)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 7)
+                            #else
                             .padding(.horizontal, 9)
                             .padding(.vertical, 5)
+                            #endif
                             .background(.primary.opacity(colorScheme == .dark ? 0.09 : 0.06), in: Capsule())
                             .overlay {
                                 Capsule().strokeBorder(.primary.opacity(colorScheme == .dark ? 0.12 : 0.09), lineWidth: 0.75)
@@ -223,10 +241,18 @@ struct RecipientSuggestionsStrip: View {
                             Task { await directory.requestAccessAndLoad() }
                         } label: {
                             Label("Use Apple Contacts", systemImage: "person.crop.circle.badge.plus")
+                                #if os(iOS)
+                                .font(.system(.footnote, design: .rounded, weight: .medium))
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 7)
+                                #else
                                 .font(.system(size: 11, weight: .medium, design: .rounded))
-                                .foregroundStyle(Color.accentColor)
                                 .padding(.horizontal, 9)
                                 .padding(.vertical, 5)
+                                #endif
+                                .lineLimit(1)
+                                .fixedSize()
+                                .foregroundStyle(Color.accentColor)
                                 .background(Color.accentColor.opacity(0.14), in: Capsule())
                         }
                         .buttonStyle(.plain)

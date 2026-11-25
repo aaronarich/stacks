@@ -45,30 +45,32 @@ struct DraftsList: View {
                 .frame(maxWidth: .infinity)
             }
 
-            if model.loadingDrafts && model.drafts.isEmpty {
-                ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else if let error = model.draftsError, model.drafts.isEmpty {
-                ContentUnavailableView {
-                    Label("Couldn't load drafts", systemImage: "exclamationmark.triangle")
-                } description: {
-                    Text(error)
-                } actions: {
-                    Button("Try Again") {
-                        Task { await model.loadDrafts() }
+            ScrollView {
+                if model.loadingDrafts && model.drafts.isEmpty {
+                    ProgressView()
+                        .containerRelativeFrame([.horizontal, .vertical])
+                } else if let error = model.draftsError, model.drafts.isEmpty {
+                    ContentUnavailableView {
+                        Label("Couldn't load drafts", systemImage: "exclamationmark.triangle")
+                    } description: {
+                        Text(error)
+                    } actions: {
+                        Button("Try Again") {
+                            Task { await model.loadDrafts() }
+                        }
+                        .buttonStyle(.borderedProminent)
                     }
-                    .buttonStyle(.borderedProminent)
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else if shown.isEmpty {
-                QuietEmptyState(
-                    title: filter.isEmpty ? "No drafts" : "No matching drafts",
-                    detail: filter.isEmpty
-                        ? "Start a new message (⌘N) or reply to an email; unfinished messages save to Resend Drafts automatically."
-                        : "Nothing in Drafts matches that filter.",
-                    systemImage: filter.isEmpty ? "doc.text" : "magnifyingglass"
-                )
-            } else {
-                ScrollView {
+                    .containerRelativeFrame([.horizontal, .vertical])
+                } else if shown.isEmpty {
+                    QuietEmptyState(
+                        title: filter.isEmpty ? "No drafts" : "No matching drafts",
+                        detail: filter.isEmpty
+                            ? "Start a new message (⌘N) or reply to an email; unfinished messages save to Resend Drafts automatically."
+                            : "Nothing in Drafts matches that filter.",
+                        systemImage: filter.isEmpty ? "doc.text" : "magnifyingglass"
+                    )
+                    .containerRelativeFrame([.horizontal, .vertical])
+                } else {
                     LazyVStack(spacing: 8) {
                         ForEach(shown) { draft in
                             draftRow(draft)
@@ -79,8 +81,12 @@ struct DraftsList: View {
                     .frame(maxWidth: 820)
                     .frame(maxWidth: .infinity)
                 }
-                .refreshable { await model.loadDrafts() }
             }
+            .scrollIndicators(shown.isEmpty ? .hidden : .automatic)
+            #if os(iOS)
+            .scrollBounceBehavior(.always)
+            #endif
+            .refreshable { await model.refresh() }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .background(Color.canvasBackground)
@@ -114,6 +120,7 @@ struct DraftsList: View {
                         .padding(.horizontal, 7)
                         .padding(.vertical, 2)
                         .background((draft.isReply ? Color.blue : Color.orange).opacity(0.16), in: Capsule())
+                        .fixedSize()
 
                     if let badge = model.inboxBadge(for: model.inboxID(forDraft: draft.id)) {
                         InboxBadge(
@@ -135,6 +142,7 @@ struct DraftsList: View {
                             .font(.system(.caption, design: .rounded))
                             .monospacedDigit()
                             .foregroundStyle(.secondary)
+                            .fixedSize()
                     }
                 }
 

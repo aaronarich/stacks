@@ -496,25 +496,49 @@ struct AttachmentChipStrip: View {
                 ForEach(attachments) { file in
                     HStack(spacing: 6) {
                         Image(systemName: "paperclip")
+                            #if os(iOS)
+                            .font(.caption)
+                            #else
                             .font(.system(size: 10.5))
+                            #endif
                             .foregroundStyle(.secondary)
                         Text(file.filename)
+                            #if os(iOS)
+                            .font(.footnote.weight(.medium))
+                            #else
                             .font(.system(size: 11.5, weight: .medium))
+                            #endif
                             .lineLimit(1)
                         Text(file.size.formatted(.byteCount(style: .file)))
+                            #if os(iOS)
+                            .font(.system(.caption, design: .rounded))
+                            #else
                             .font(.system(size: 10.5, design: .rounded))
+                            #endif
                             .foregroundStyle(.secondary)
                         Button {
                             onRemove(file.id)
                         } label: {
                             Image(systemName: "xmark")
+                                #if os(iOS)
+                                .font(.system(size: 10, weight: .bold))
+                                .padding(3)
+                                #else
                                 .font(.system(size: 9, weight: .bold))
+                                #endif
                                 .foregroundStyle(.secondary)
+                                .contentShape(Circle())
                         }
                         .buttonStyle(.plain)
                     }
+                    .fixedSize()
+                    #if os(iOS)
+                    .padding(.horizontal, 11)
+                    .padding(.vertical, 7)
+                    #else
                     .padding(.horizontal, 9)
                     .padding(.vertical, 5)
+                    #endif
                     .background(.primary.opacity(colorScheme == .dark ? 0.08 : 0.06), in: RoundedRectangle(cornerRadius: 8))
                     .overlay {
                         RoundedRectangle(cornerRadius: 8)

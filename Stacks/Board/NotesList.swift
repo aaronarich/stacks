@@ -12,14 +12,15 @@ struct NotesList: View {
         let notes = model.annotations.notes.sorted { $0.modifiedAt > $1.modifiedAt }
 
         VStack(spacing: 0) {
-            if notes.isEmpty {
-                QuietEmptyState(
-                    title: "No notes yet",
-                    detail: "Notes you add to an email (the note button in the reader, or ⌘K → Add Note) are collected here.",
-                    systemImage: "note.text"
-                )
-            } else {
-                ScrollView {
+            ScrollView {
+                if notes.isEmpty {
+                    QuietEmptyState(
+                        title: "No notes yet",
+                        detail: "Notes you add to an email (the note button in the reader, or ⌘K → Add Note) are collected here.",
+                        systemImage: "note.text"
+                    )
+                    .containerRelativeFrame([.horizontal, .vertical])
+                } else {
                     LazyVStack(spacing: 10) {
                         ForEach(notes) { note in
                             row(note)
@@ -46,7 +47,14 @@ struct NotesList: View {
                     .frame(maxWidth: .infinity)
                     .animation(.smooth(duration: 0.3), value: notes.map(\.id))
                 }
-                .refreshable { await model.ensureNoteThreadsLoaded(forceRefresh: true) }
+            }
+            .scrollIndicators(notes.isEmpty ? .hidden : .automatic)
+            #if os(iOS)
+            .scrollBounceBehavior(.always)
+            #endif
+            .refreshable {
+                await model.refresh()
+                await model.ensureNoteThreadsLoaded(forceRefresh: true)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)

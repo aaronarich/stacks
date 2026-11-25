@@ -182,9 +182,11 @@ struct TodoBoard: View {
                                 .foregroundStyle(.tertiary)
                                 .multilineTextAlignment(.center)
                                 .padding(28)
+                                .allowsHitTesting(false)
                         }
                     }
                     .refreshable {
+                        await model.refresh()
                         actions.pruneStaleSuggestions(app: model)
                         await actions.syncReminders()
                     }
@@ -272,6 +274,14 @@ struct TodoBoard: View {
                 .padding(.bottom, 10)
                 .animation(.spring(duration: 0.4, bounce: 0.22), value: items.map(\.id))
             }
+            #if os(iOS)
+            .scrollBounceBehavior(.always)
+            .refreshable {
+                await model.refresh()
+                actions.pruneStaleSuggestions(app: model)
+                await actions.syncReminders()
+            }
+            #endif
             .overlay {
                 if items.isEmpty {
                     Text(stage.emptyText)
@@ -279,6 +289,7 @@ struct TodoBoard: View {
                         .foregroundStyle(.tertiary)
                         .multilineTextAlignment(.center)
                         .padding(20)
+                        .allowsHitTesting(false)
                 }
             }
         }

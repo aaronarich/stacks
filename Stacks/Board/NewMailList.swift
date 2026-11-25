@@ -111,14 +111,15 @@ struct NewMailList: View {
 
     @ViewBuilder
     private func list(_ shown: [ThreadSummary]) -> some View {
-        if shown.isEmpty {
-            QuietEmptyState(
-                title: "Nothing new",
-                detail: "Unread mail from every lane is collected here, with the lane it was sorted into.",
-                systemImage: "envelope.open"
-            )
-        } else {
-            ScrollView {
+        ScrollView {
+            if shown.isEmpty {
+                QuietEmptyState(
+                    title: "Nothing new",
+                    detail: "Unread mail from every lane is collected here, with the lane it was sorted into.",
+                    systemImage: "envelope.open"
+                )
+                .containerRelativeFrame([.horizontal, .vertical])
+            } else {
                 LazyVStack(spacing: 6) {
                     ForEach(Array(shown.enumerated()), id: \.element.id) { index, thread in
                         MailRow(
@@ -145,7 +146,11 @@ struct NewMailList: View {
                 // A different lane is a different list: its rows are made afresh, so they deal in.
                 .id(filter)
             }
-            .refreshable { await model.refresh() }
         }
+        .scrollIndicators(shown.isEmpty ? .hidden : .automatic)
+        #if os(iOS)
+        .scrollBounceBehavior(.always)
+        #endif
+        .refreshable { await model.refresh() }
     }
 }
