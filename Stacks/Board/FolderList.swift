@@ -196,6 +196,6 @@ struct FolderList: View {
             }
         }
         .onTapGesture { selectedThreadID = thread.id }
-        .contextMenu { ThreadMenu(thread: thread) }
+        .contextMenu { ThreadMenu(thread: thread, source: "folder-\(folder.rawValue)") }
     }
 }

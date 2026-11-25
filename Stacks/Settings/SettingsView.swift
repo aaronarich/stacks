@@ -1,4 +1,9 @@
 import SwiftUI
+#if os(iOS)
+import UIKit
+#else
+import AppKit
+#endif
 
 struct SettingsView: View {
     @Environment(AppModel.self) private var model
@@ -16,6 +21,12 @@ struct SettingsView: View {
     @AppStorage("aiSpamFilter") private var aiSpamFilter = true
     @AppStorage(AppAppearance.key) private var appearance: AppAppearance = .system
     @AppStorage("autoLoadImages") private var autoLoadImages = true
+    @AppStorage(DebugLog.enabledKey) private var debugLogging = false
+    @State private var showingDebugLog = false
+    @State private var diagnosticReport = ""
+    @State private var debugLogBytes: Int64 = 0
+    @State private var hasCrashReport = false
+    @State private var copiedDiagnostics = false
     @State private var proxyMode = PrivacyProxy.mode
     @AppStorage(PrivacyProxy.nativeURLKey) private var nativeProxyURL = ""
     @AppStorage(PrivacyProxy.nativeUsernameKey) private var nativeProxyUsername = ""
@@ -329,9 +340,126 @@ struct SettingsView: View {
             } footer: {
                 Text("Stacks always checks when you open it. Longer intervals save battery.")
             }
+
+            Section {
+                Toggle("Debug logging", isOn: $debugLogging)
+                    .onChange(of: debugLogging) { _, enabled in
+                        DebugLog.setEnabled(enabled)
+                        refreshDiagnostics()
+                    }
+
+                if hasCrashReport {
+                    Label("Crash report captured from a previous session", systemImage: "exclamationmark.triangle.fill")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                }
+
+                if debugLogBytes > 0 {
+                    Text("Saved log: \(debugLogBytes.formatted(.byteCount(style: .file)))")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+
+                Button("View Diagnostic Log") {
+                    refreshDiagnostics()
+                    showingDebugLog = true
+                }
+
+                Button(copiedDiagnostics ? "Copied" : "Copy Diagnostic Report") {
+                    copyDiagnostics()
+                }
+
+                ShareLink("Share Diagnostic Report", item: diagnosticReport)
+
+                if debugLogBytes > 0 {
+                    Button("Clear Diagnostic Logs", role: .destructive) {
+                        DebugLog.clear()
+                        refreshDiagnostics()
+                    }
+                }
+            } header: {
+                Text("Diagnostics")
+            } footer: {
+                Text("Records UI actions and crash stack traces on this device so crashes can be diagnosed. Never logs email bodies, subjects, addresses, or API keys.")
+            }
         }
         .formStyle(.grouped)
         .navigationTitle("Settings")
+        .onAppear { refreshDiagnostics() }
+        .sheet(isPresented: $showingDebugLog) {
+            DebugLogSheet(
+                report: $diagnosticReport,
+                copied: copiedDiagnostics,
+                onRefresh: refreshDiagnostics,
+                onCopy: copyDiagnostics,
+                onClear: {
+                    DebugLog.clear()
+                    refreshDiagnostics()
+                }
+            )
+        }
+    }
+
+    private func refreshDiagnostics() {
+        debugLogBytes = DebugLog.logByteCount()
+        hasCrashReport = DebugLog.hasCrashReport
+        diagnosticReport = DebugLog.buildDiagnosticReport()
+    }
+
+    private func copyDiagnostics() {
+        refreshDiagnostics()
+        #if os(iOS)
+        UIPasteboard.general.string = diagnosticReport
+        #else
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(diagnosticReport, forType: .string)
+        #endif
+        copiedDiagnostics = true
+        Task {
+            try? await Task.sleep(for: .seconds(2))
+            copiedDiagnostics = false
+        }
+    }
+}
+
+private struct DebugLogSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    @Binding var report: String
+    let copied: Bool
+    let onRefresh: () -> Void
+    let onCopy: () -> Void
+    let onClear: () -> Void
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                Text(report)
+                    .font(.system(.caption2, design: .monospaced))
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding()
+            }
+            .navigationTitle("Diagnostic Log")
+            #if os(iOS)
+            .navigationBarTitleDisplayMode(.inline)
+            #endif
+            .toolbar {
+                ToolbarItemGroup(placement: .cancellationAction) {
+                    Button("Clear", role: .destructive, action: onClear)
+                }
+                ToolbarItemGroup(placement: .primaryAction) {
+                    Button(copied ? "Copied" : "Copy", action: onCopy)
+                    ShareLink(item: report) {
+                        Label("Share", systemImage: "square.and.arrow.up")
+                    }
+                    Button("Done") { dismiss() }
+                }
+            }
+            .onAppear(perform: onRefresh)
+        }
+        #if os(macOS)
+        .frame(minWidth: 580, minHeight: 440)
+        #endif
     }
 }
 

@@ -218,7 +218,10 @@ final class ActionsModel {
                 changed = true
             }
         }
-        if changed { save() }
+        if changed {
+            DebugLog.record("actions", "removeSuggested count=\(threadIDs.count)")
+            save()
+        }
     }
 
     /// Removes pending suggested to-dos whose suggested date has already passed, or whose source

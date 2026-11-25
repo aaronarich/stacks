@@ -101,7 +101,8 @@ struct BoardView: View {
                 .toolbarBackgroundVisibility(.hidden, for: .windowToolbar)
                 #endif
                 .toolbar { toolbar }
-                .onChange(of: place) {
+                .onChange(of: place) { old, new in
+                    DebugLog.record("nav", "place \(old.title)->\(new.title) threads=\(model.threads.count) unified=\(model.isUnified)")
                     closeReader()
                     selection = []
                 }
@@ -113,6 +114,12 @@ struct BoardView: View {
                     if id != nil { selectedArchiveID = nil }
                 }
                 .onChange(of: openItem) { _, item in
+                    let label: String = switch item {
+                    case nil: "nil"
+                    case .thread(let id): "thread:\(DebugLog.shortID(id))"
+                    case .archive(let id): "archive:\(DebugLog.shortID(id))"
+                    }
+                    DebugLog.record("reader", "openItem=\(label) place=\(place.title) newMailOrder=\(newMailOrder.count)")
                     if let item { readerItem = item }
                     #if os(macOS)
                     withAnimation(reduceMotion ? .easeOut(duration: 0.18) : .spring(duration: 0.28, bounce: 0)) {
@@ -708,7 +715,12 @@ struct BoardView: View {
     private func archiveSelected() {
         if actOnSelection({ await model.archive(threadIDs: $0) }) { return }
         guard let thread = selectedThreadID.flatMap(model.thread), thread.folder != .archive else { return }
-        selectedThreadID = neighbor(of: thread)
+        let nextID = neighbor(of: thread)
+        DebugLog.record(
+            "action",
+            "archiveSelected place=\(place.title) thread=\(DebugLog.shortID(thread.id)) next=\(DebugLog.shortID(nextID)) newMailOrder=\(newMailOrder.count)"
+        )
+        selectedThreadID = nextID
         Task { await model.archive(threadID: thread.id) }
     }
 
@@ -716,7 +728,12 @@ struct BoardView: View {
     private func spamSelected() {
         if actOnSelection({ await model.markSpam(threadIDs: $0) }) { return }
         guard let thread = selectedThreadID.flatMap(model.thread), thread.folder != .spam else { return }
-        selectedThreadID = neighbor(of: thread)
+        let nextID = neighbor(of: thread)
+        DebugLog.record(
+            "action",
+            "spamSelected place=\(place.title) thread=\(DebugLog.shortID(thread.id)) next=\(DebugLog.shortID(nextID)) newMailOrder=\(newMailOrder.count)"
+        )
+        selectedThreadID = nextID
         Task { await model.markSpam(threadID: thread.id) }
     }
 
@@ -796,12 +813,18 @@ struct BoardView: View {
         }
         if !selection.isEmpty {
             let picked = Array(selection)
+            DebugLog.record("action", "trashSelected bulk place=\(place.title) count=\(picked.count)")
             actions.removeSuggested(for: picked.flatMap(model.members(of:)))
         }
         if actOnSelection({ await model.trash(threadIDs: $0) }) { return }
         guard let id = selectedThreadID else { return }
+        let nextID = model.thread(id).flatMap(neighbor)
+        DebugLog.record(
+            "action",
+            "trashSelected place=\(place.title) thread=\(DebugLog.shortID(id)) next=\(DebugLog.shortID(nextID)) newMailOrder=\(newMailOrder.count) threads=\(model.threads.count) unified=\(model.isUnified)"
+        )
         actions.removeSuggested(for: model.members(of: id))
-        selectedThreadID = model.thread(id).flatMap(neighbor)
+        selectedThreadID = nextID
         Task { await model.trash(threadID: id) }
     }
 
@@ -1117,15 +1140,30 @@ struct ThreadPager: View {
         // as it was) ended up taller than it and were centred, pushing the top of the email,
         // where the note and reminder editors are, off the top of the screen.
         .ignoresSafeArea(.keyboard, edges: .bottom)
-        .onAppear { position = current }
+        .onAppear {
+            let dupes = ids.count - Set(ids).count
+            DebugLog.record("pager", "appear current=\(DebugLog.shortID(current)) ids=\(ids.count) dupes=\(dupes)")
+            position = current
+        }
+        .onChange(of: ids) { old, new in
+            let dupes = new.count - Set(new).count
+            DebugLog.record(
+                "pager",
+                "ids changed \(old.count)->\(new.count) dupes=\(dupes) current=\(DebugLog.shortID(current)) pos=\(DebugLog.shortID(position))"
+            )
+        }
         .onScrollPhaseChange { _, phase in
             isSettled = phase == .idle
             if phase == .idle { commit() }
         }
         // Reached a page without a scroll phase to wait for (accessibility, a programmatic move).
-        .onChange(of: position) { if isSettled { commit() } }
+        .onChange(of: position) { old, new in
+            DebugLog.record("pager", "position \(DebugLog.shortID(old))->\(DebugLog.shortID(new)) settled=\(isSettled) current=\(DebugLog.shortID(current))")
+            if isSettled { commit() }
+        }
         // The open email changed some other way (trashed, J/K, a search result): go to its page.
-        .onChange(of: current) { _, id in
+        .onChange(of: current) { old, id in
+            DebugLog.record("pager", "current \(DebugLog.shortID(old))->\(DebugLog.shortID(id)) pos=\(DebugLog.shortID(position)) ids=\(ids.count)")
             if position != id { withAnimation(.smooth(duration: 0.3)) { position = id } }
         }
         .overlay(alignment: .bottom) { island }
@@ -1133,7 +1171,10 @@ struct ThreadPager: View {
     }
 
     private func commit() {
-        if let position, position != current, ids.contains(position) { onSelect(position) }
+        if let position, position != current, ids.contains(position) {
+            DebugLog.record("pager", "commit -> \(DebugLog.shortID(position))")
+            onSelect(position)
+        }
     }
 
     /// Reply, note, reminder, spam, and trash for the open email right within thumb reach.
@@ -1162,12 +1203,19 @@ struct ThreadPager: View {
             Button("Add Note", systemImage: "note.text.badge.plus") { model.noteRequest = current }
             Button("Add Reminder", systemImage: "bell.badge") { model.reminderRequest = current }
             if onBoard {
-                Button("Mark as Spam", systemImage: "xmark.bin", action: onSpam)
+                Button("Mark as Spam", systemImage: "xmark.bin") {
+                    DebugLog.record("pager", "island tap spam current=\(DebugLog.shortID(current))")
+                    onSpam()
+                }
                 Menu {
-                    Button("Archive", systemImage: "archivebox", action: onArchive)
+                    Button("Archive", systemImage: "archivebox") {
+                        DebugLog.record("pager", "island tap archive current=\(DebugLog.shortID(current))")
+                        onArchive()
+                    }
                 } label: {
                     Label("Move to Trash", systemImage: "trash")
                 } primaryAction: {
+                    DebugLog.record("pager", "island tap trash current=\(DebugLog.shortID(current))")
                     onTrash()
                 }
             }
@@ -1309,13 +1357,15 @@ struct CompactBoard: View {
                         selection.formSymmetricDifference([thread.id])
                     }
                 }
-                .contextMenu { ThreadMenu(thread: thread, selection: $selection) { selectedThreadID = $0 } }
+                .contextMenu { ThreadMenu(thread: thread, selection: $selection, source: "compact-board") { selectedThreadID = $0 } }
                 .swipeActions(edge: .trailing, allowsFullSwipe: true) {
                     Button("Archive", systemImage: "archivebox") {
+                        DebugLog.record("compact-board", "swipe archive thread=\(DebugLog.shortID(thread.id))")
                         Task { await model.archive(threadID: thread.id) }
                     }
                     .tint(.indigo)
                     Button("Trash", systemImage: "trash", role: .destructive) {
+                        DebugLog.record("compact-board", "swipe trash thread=\(DebugLog.shortID(thread.id))")
                         Task { await model.trash(threadID: thread.id) }
                     }
                 }

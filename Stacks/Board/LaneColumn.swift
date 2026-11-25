@@ -278,6 +278,8 @@ struct ThreadMenu: View {
     let thread: ThreadSummary
     /// Present on board cards, where threads can be picked for bulk actions.
     var selection: Binding<Set<String>>? = nil
+    /// Where the menu was opened from, for diagnostic logs.
+    var source = "menu"
     /// Opens a thread in the reader. Present on board cards (the reader's own menu is already there).
     var openThread: ((String) -> Void)? = nil
     #if os(macOS)
@@ -311,30 +313,36 @@ struct ThreadMenu: View {
         Menu("Move to", systemImage: "arrow.right.square") {
             ForEach(model.columns.filter { $0 != current }) { column in
                 Button(ColumnInfo(column: column, model: model).title) {
+                    DebugLog.record("menu", "move source=\(source) thread=\(DebugLog.shortID(thread.id)) to=\(column.id)")
                     Task { await model.move(threadID: thread.id, to: column) }
                 }
             }
         }
         Button(thread.read ? "Mark as Unread" : "Mark as Read", systemImage: thread.read ? "envelope.badge" : "envelope.open") {
+            DebugLog.record("menu", "setRead source=\(source) thread=\(DebugLog.shortID(thread.id)) read=\(!thread.read)")
             Task { await model.setRead(!thread.read, threadID: thread.id) }
         }
         if thread.folder != .inbox {
             Button(thread.folder == .spam ? "Not Spam" : "Move to Inbox", systemImage: "tray.and.arrow.down") {
+                DebugLog.record("menu", "unarchive source=\(source) thread=\(DebugLog.shortID(thread.id)) from=\(thread.folder.rawValue)")
                 Task { await model.unarchive(thread) }
             }
         }
         if thread.folder != .archive {
             Button("Archive", systemImage: "archivebox") {
+                DebugLog.record("menu", "archive source=\(source) thread=\(DebugLog.shortID(thread.id)) folder=\(thread.folder.rawValue)")
                 Task { await model.archive(threadID: thread.id) }
             }
         }
         if thread.folder != .spam {
             Button("Mark as Spam", systemImage: "xmark.bin") {
+                DebugLog.record("menu", "spam source=\(source) thread=\(DebugLog.shortID(thread.id)) folder=\(thread.folder.rawValue)")
                 Task { await model.markSpam(threadID: thread.id) }
             }
         }
         if thread.folder != .trash {
             Button("Move to Trash", systemImage: "trash") {
+                DebugLog.record("menu", "trash source=\(source) thread=\(DebugLog.shortID(thread.id)) folder=\(thread.folder.rawValue)")
                 Task { await model.trash(threadID: thread.id) }
             }
         }

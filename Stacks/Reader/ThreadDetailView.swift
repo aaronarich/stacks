@@ -327,7 +327,7 @@ struct ThreadDetailView: View {
     private func metadataChips(for thread: ThreadSummary) -> some View {
         if let info = laneInfo {
             Menu {
-                ThreadMenu(thread: thread)
+                ThreadMenu(thread: thread, source: "reader-header")
             } label: {
                 HStack(spacing: 6) {
                     GlowDot(color: info.color, size: 7)

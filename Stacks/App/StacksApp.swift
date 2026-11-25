@@ -7,6 +7,10 @@ struct StacksApp: App {
     @State private var archive = ArchiveModel()
     @AppStorage("readerTextScale") private var readerTextScale = 1.0
 
+    init() {
+        DebugLog.startIfEnabled()
+    }
+
     var body: some Scene {
         WindowGroup {
             RootView()

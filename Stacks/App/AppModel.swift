@@ -1257,6 +1257,7 @@ final class AppModel {
     }
 
     func archive(threadIDs: [String]) async {
+        DebugLog.record("model", "archive count=\(threadIDs.count) first=\(DebugLog.shortID(threadIDs.first))")
         await history.perform { await remove(expand(threadIDs), to: .archive, title: "Archive") }
     }
 
@@ -1267,6 +1268,7 @@ final class AppModel {
     }
 
     func trash(threadIDs: [String]) async {
+        DebugLog.record("model", "trash count=\(threadIDs.count) first=\(DebugLog.shortID(threadIDs.first))")
         await history.perform { await remove(expand(threadIDs), to: .trash, title: "Move to Trash") }
     }
 
@@ -1809,7 +1811,13 @@ final class AppModel {
     }
 
     private func takeOffBoard(threadID: String, to folder: Folder) async -> Removal? {
-        guard let client, let inboxID = inboxID(for: threadID), var moving = thread(threadID), moving.folder != folder else { return nil }
+        guard let client, let inboxID = inboxID(for: threadID), var moving = thread(threadID), moving.folder != folder else {
+            DebugLog.record(
+                "model",
+                "takeOffBoard skipped thread=\(DebugLog.shortID(threadID)) to=\(folder.rawValue) hasClient=\(client != nil) hasInbox=\(inboxID(for: threadID) != nil) hasThread=\(thread(threadID) != nil)"
+            )
+            return nil
+        }
         // Wherever it is now (the board, a folder being browsed, or just open from search), it
         // leaves at once and shows up in the folder it's going to, if that one is loaded.
         let boardIndex = threads.firstIndex { $0.id == threadID }
@@ -1817,6 +1825,10 @@ final class AppModel {
         let removedNotes: [ThreadNote] = folder == .trash
             ? annotations.notes.filter { $0.threadID == threadID }
             : []
+        DebugLog.record(
+            "model",
+            "takeOffBoard start thread=\(DebugLog.shortID(threadID)) from=\(moving.folder.rawValue) to=\(folder.rawValue) boardIndex=\(boardIndex.map(String.init) ?? "nil") threads=\(threads.count) notes=\(removedNotes.count) folderLoaded=\(folderThreads[folder] != nil) unified=\(isUnified)"
+        )
         let removal = Removal(
             thread: moving,
             wasOnBoard: boardIndex != nil,
@@ -1841,11 +1853,14 @@ final class AppModel {
         if !removedNotes.isEmpty {
             for note in removedNotes { removeNote(note) }
         }
+        DebugLog.record("model", "takeOffBoard local-updated thread=\(DebugLog.shortID(threadID)) threads=\(threads.count)")
         do {
             try await client.updateThread(inboxID: inboxID, threadID: threadID, folder: folder)
             if boardIndex != nil { saveBoard() }
+            DebugLog.record("model", "takeOffBoard api-ok thread=\(DebugLog.shortID(threadID)) to=\(folder.rawValue)")
             return removal
         } catch {
+            DebugLog.record("model", "takeOffBoard api-error thread=\(DebugLog.shortID(threadID)) to=\(folder.rawValue) error=\(error.localizedDescription)")
             if let boardIndex { threads.insert(removed, at: min(boardIndex, threads.count)) }
             (folderThreads, offBoard[threadID]) = before
             if !removedNotes.isEmpty {

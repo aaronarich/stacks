@@ -65,10 +65,23 @@ struct NewMailList: View {
                 fresh.subtract(arrived)
             }
         }
-        .onChange(of: shown.map(\.id), initial: true) { _, ids in order = ids }
+        .onChange(of: shown.map(\.id), initial: true) { old, ids in
+            let dupes = ids.count - Set(ids).count
+            DebugLog.record(
+                "new-tab",
+                "shown changed \(old.count)->\(ids.count) kept=\(kept.count) unread=\(unread.count) dupes=\(dupes) dealing=\(dealing) compact=\(isCompact) filter=\(filter?.id ?? "all")"
+            )
+            order = ids
+        }
         .onChange(of: model.selectedInboxID) {
             kept = []
             filter = nil
+        }
+        .onAppear {
+            DebugLog.record("new-tab", "appear compact=\(isCompact) shown=\(shown.count) unread=\(unread.count) reduceMotion=\(reduceMotion)")
+        }
+        .onDisappear {
+            DebugLog.record("new-tab", "disappear")
         }
         // The rows deal in when the tab opens and again each time a lane is picked.
         .task(id: filter) {
@@ -129,8 +142,11 @@ struct NewMailList: View {
                             noteHelp: model.decisions[thread.id]?.reason ?? ""
                         )
                         .arrivalBloom(ColumnInfo(column: model.column(of: thread), model: model).color, isActive: fresh.contains(thread.id))
-                        .onTapGesture { selectedThreadID = thread.id }
-                        .contextMenu { ThreadMenu(thread: thread) }
+                        .onTapGesture {
+                            DebugLog.record("new-tab", "tap thread=\(DebugLog.shortID(thread.id)) index=\(index) shown=\(shown.count)")
+                            selectedThreadID = thread.id
+                        }
+                        .contextMenu { ThreadMenu(thread: thread, source: "new-list") }
                         .dealsIn(index: index, isActive: dealing)
                         .transition(reduceMotion ? .opacity : .filed(delayed: false))
                     }
