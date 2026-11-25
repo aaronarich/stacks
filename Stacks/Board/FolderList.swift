@@ -50,12 +50,26 @@ struct FolderList: View {
             return LaneChip(column: column, info: ColumnInfo(column: column, model: model), count: count)
         }
 
+        let showFilter = (loaded?.count ?? 0) > 0 || !filter.isEmpty
+
         VStack(spacing: 0) {
-            header(count: loaded?.count)
+            if showFilter {
+                HStack(spacing: 10) {
+                    filterField
+                    if model.loadingFolders.contains(folder), loaded != nil {
+                        ProgressView().controlSize(.small)
+                    }
+                }
+                .padding(.horizontal, isCompact ? 12 : 16)
+                .padding(.top, 10)
+                .padding(.bottom, chips.isEmpty ? 6 : 10)
+                .frame(maxWidth: 820)
+                .frame(maxWidth: .infinity)
+            }
             if !chips.isEmpty {
                 LaneChips(chips: chips, filter: $lane, noun: noun)
+                    .padding(.top, showFilter ? 0 : 10)
             }
-            Divider()
 
             if loaded == nil {
                 ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -126,33 +140,6 @@ struct FolderList: View {
         case .trash: "Mail you delete stays here for 30 days."
         default: "Press E on an open email to archive it."
         }
-    }
-
-    private func header(count: Int?) -> some View {
-        VStack(spacing: 8) {
-            HStack(spacing: 10) {
-                Image(systemName: folder.systemImage).foregroundStyle(.secondary)
-                Text(folder.title).font(.system(.title2, design: .rounded, weight: .bold))
-                if let count, count > 0 {
-                    Text(count >= 200 ? "200+" : "\(count)")
-                        .font(.system(.subheadline, design: .rounded, weight: .medium))
-                        .monospacedDigit()
-                        .foregroundStyle(.secondary)
-                }
-                if model.loadingFolders.contains(folder), count != nil { ProgressView().controlSize(.small) }
-                Spacer()
-                // Nothing to filter in an empty folder.
-                if !isCompact, (count ?? 0) > 0 || !filter.isEmpty {
-                    filterField
-                        .frame(maxWidth: 280)
-                }
-            }
-            if isCompact, (count ?? 0) > 0 || !filter.isEmpty {
-                filterField
-            }
-        }
-        .padding(.horizontal, isCompact ? 16 : 20)
-        .padding(.vertical, 12)
     }
 
     private var filterField: some View {

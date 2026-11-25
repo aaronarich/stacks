@@ -40,23 +40,6 @@ struct AnalyticsView: View {
         let summary = Summary(stats: model.stats, period: period)
 
         VStack(spacing: 0) {
-            VStack(alignment: .leading, spacing: 10) {
-                HStack(spacing: 10) {
-                    Image(systemName: "chart.bar.xaxis").foregroundStyle(.secondary)
-                    Text("Analytics").font(.system(.title2, design: .rounded, weight: .bold))
-                    Spacer()
-                    if !isCompact {
-                        periodPicker.fixedSize()
-                    }
-                }
-                if isCompact {
-                    periodPicker
-                }
-            }
-            .padding(.horizontal, isCompact ? 16 : 20)
-            .padding(.vertical, 12)
-            Divider()
-
             if model.stats.arrivals.isEmpty && model.stats.sorts.isEmpty {
                 QuietEmptyState(
                     title: "Nothing counted yet",
@@ -66,6 +49,11 @@ struct AnalyticsView: View {
             } else {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 16) {
+                        HStack {
+                            if !isCompact { Spacer() }
+                            periodPicker
+                                .frame(maxWidth: isCompact ? .infinity : 260)
+                        }
                         tiles(summary)
                         sorters(summary)
                         chart(summary)

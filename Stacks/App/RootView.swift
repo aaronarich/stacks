@@ -21,9 +21,6 @@ struct RootView: View {
                 Task { await model.refresh() }
             case .background:
                 DiagnosticsLog.record(.info, category: "Lifecycle", "Scene moved to background")
-                #if os(iOS)
-                QuickActionRouter.registerShortcuts()
-                #endif
             default:
                 break
             }

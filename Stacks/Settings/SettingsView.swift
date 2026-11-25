@@ -23,8 +23,9 @@ struct SettingsView: View {
     @State private var nativeProxyPassword = ""
     @State private var hasNativeProxyPassword = Keychain.read(.nativeProxyPassword) != nil
     @AppStorage(PrivacyProxy.urlKey) private var proxyURL = ""
-    @State private var proxyToken = ""
-    @State private var hasProxyToken = Keychain.read(.proxyToken) != nil
+    @State private var accessSession = PrivacyProxy.currentAccessSession
+    @State private var isSigningInProxy = false
+    @State private var isTestingProxy = false
     @State private var proxyStatus: String?
 
     @State private var resendKey = ""
@@ -184,43 +185,90 @@ struct SettingsView: View {
                         }
                     }
                 case .worker:
-                    TextField("Worker address", text: $proxyURL, prompt: Text("https://your-proxy.example.com"))
+                    TextField("Proxy address", text: $proxyURL, prompt: Text("https://stacks-proxy.aarich.dev"))
                         .autocorrectionDisabled()
                         #if os(iOS)
                         .textInputAutocapitalization(.never)
                         .keyboardType(.URL)
                         #endif
-                    SecureField(hasProxyToken ? "Token saved. Enter a new one to replace it" : "Proxy token", text: $proxyToken)
-                    HStack {
-                        Button("Save token") {
-                            Keychain.save(proxyToken.trimmingCharacters(in: .whitespacesAndNewlines), for: .proxyToken)
-                            proxyToken = ""
-                            hasProxyToken = true
-                            proxyStatus = nil
+                    if let session = accessSession {
+                        HStack(spacing: 6) {
+                            Image(systemName: session.isExpired ? "exclamationmark.triangle.fill" : "checkmark.shield.fill")
+                                .foregroundStyle(session.isExpired ? .orange : .green)
+                            Text(accessSessionSummary(session))
+                                .font(.caption)
+                                .foregroundStyle(session.isExpired ? .orange : .secondary)
                         }
-                        .disabled(proxyToken.isEmpty)
-                        Button("Test") {
-                            proxyStatus = "Testing…"
-                            Task { proxyStatus = await PrivacyProxy.test(urlText: proxyURL, token: Keychain.read(.proxyToken) ?? "") }
-                        }
-                        .disabled(proxyURL.isEmpty || !hasProxyToken)
-                        if hasProxyToken {
-                            Button("Remove", role: .destructive) {
-                                Keychain.delete(.proxyToken)
-                                hasProxyToken = false
-                                proxyStatus = nil
+                    }
+                    #if os(iOS)
+                    Button(signInButtonTitle) {
+                        signInCloudflareProxy()
+                    }
+                    .disabled(PrivacyProxy.normalized(proxyURL) == nil || isSigningInProxy)
+
+                    if accessSession != nil {
+                        Button {
+                            testCloudflareProxy()
+                        } label: {
+                            HStack {
+                                Text("Test Connection")
+                                Spacer()
+                                if isTestingProxy {
+                                    ProgressView().controlSize(.small)
+                                }
                             }
                         }
-                        if let proxyStatus {
-                            Text(proxyStatus).font(.caption).foregroundStyle(.secondary)
+                        .disabled(PrivacyProxy.normalized(proxyURL) == nil || isSigningInProxy || isTestingProxy)
+
+                        Button("Sign Out", role: .destructive) {
+                            PrivacyProxy.signOutAccess()
+                            accessSession = nil
+                            proxyStatus = nil
+                        }
+                        .disabled(isSigningInProxy || isTestingProxy)
+                    }
+                    #else
+                    HStack {
+                        Button(signInButtonTitle) {
+                            signInCloudflareProxy()
+                        }
+                        .disabled(PrivacyProxy.normalized(proxyURL) == nil || isSigningInProxy)
+
+                        if accessSession != nil {
+                            Button("Test") {
+                                testCloudflareProxy()
+                            }
+                            .disabled(PrivacyProxy.normalized(proxyURL) == nil || isSigningInProxy || isTestingProxy)
+
+                            Spacer()
+
+                            Button("Sign Out", role: .destructive) {
+                                PrivacyProxy.signOutAccess()
+                                accessSession = nil
+                                proxyStatus = nil
+                            }
+                            .disabled(isSigningInProxy || isTestingProxy)
+                        }
+                    }
+                    #endif
+                    if let proxyStatus {
+                        HStack(spacing: 6) {
+                            if proxyStatus.hasPrefix("Connected") {
+                                Image(systemName: "checkmark.circle.fill")
+                                    .foregroundStyle(.green)
+                            }
+                            Text(proxyStatus)
+                                .font(.caption)
+                                .foregroundStyle(proxyStatus.hasPrefix("Connected") ? .primary : .secondary)
                         }
                     }
                 }
             } header: {
                 Text("Privacy")
             } footer: {
-                Text("Stacks works with no proxy: it downloads images itself with no cookies, skips tracking pixels, and strips common tracking parameters from links you click. To hide your IP address from senders too, optionally route image downloads through an HTTP, HTTPS, or SOCKS5 proxy (using Apple's native network stack), or deploy the optional Cloudflare Worker in the Proxy folder to also unwrap click-tracking redirects.")
+                Text("Stacks works with no proxy: it downloads images itself with no cookies, skips tracking pixels, and strips common tracking parameters from links you click. To hide your IP address from senders too, route image downloads through an HTTP, HTTPS, or SOCKS5 proxy, or sign in to a self-hosted Cloudflare Worker protected by Cloudflare Access (which also unwraps click-tracking redirects).")
             }
+            .onAppear { accessSession = PrivacyProxy.currentAccessSession }
 
             if FeatureFlags.icloudArchive {
                 Section {
@@ -346,6 +394,19 @@ struct SettingsView: View {
                         .foregroundStyle(.secondary)
                         .monospacedDigit()
                 }
+                #if os(iOS)
+                ShareLink(
+                    item: DiagnosticsReport(),
+                    preview: SharePreview("Stacks Diagnostics")
+                ) {
+                    Label("Export Logs", systemImage: "square.and.arrow.up")
+                }
+                Button("Clear Logs", role: .destructive) {
+                    DiagnosticsLog.clear()
+                    logSummary = DiagnosticsLog.summary()
+                }
+                .disabled(logSummary.totalBytes == 0)
+                #else
                 HStack {
                     ShareLink(
                         item: DiagnosticsReport(),
@@ -360,6 +421,7 @@ struct SettingsView: View {
                     }
                     .disabled(logSummary.totalBytes == 0)
                 }
+                #endif
             } header: {
                 Text("Diagnostics")
             } footer: {
@@ -369,6 +431,51 @@ struct SettingsView: View {
         }
         .formStyle(.grouped)
         .navigationTitle("Settings")
+    }
+
+    private func signInCloudflareProxy() {
+        isSigningInProxy = true
+        proxyStatus = nil
+        Task {
+            do {
+                let session = try await CloudflareAccessAuth.signIn(urlText: proxyURL)
+                accessSession = session
+                isTestingProxy = true
+                proxyStatus = await PrivacyProxy.test(urlText: proxyURL)
+                isTestingProxy = false
+            } catch CloudflareAccessAuth.AuthError.cancelled {
+                proxyStatus = nil
+            } catch {
+                proxyStatus = error.localizedDescription
+            }
+            isSigningInProxy = false
+        }
+    }
+
+    private func testCloudflareProxy() {
+        isTestingProxy = true
+        proxyStatus = "Testing…"
+        Task {
+            proxyStatus = await PrivacyProxy.test(urlText: proxyURL)
+            isTestingProxy = false
+        }
+    }
+
+    private var signInButtonTitle: String {
+        if isSigningInProxy { return "Signing in…" }
+        guard let session = accessSession else { return "Sign in with Cloudflare" }
+        return session.isExpired ? "Sign in again" : "Refresh Sign-In"
+    }
+
+    private func accessSessionSummary(_ session: PrivacyProxy.AccessSession) -> String {
+        let who = session.email ?? "Signed in"
+        if session.isExpired {
+            return "\(who) · session expired"
+        }
+        if let expiresAt = session.expiresAt {
+            return "\(who) · expires \(expiresAt.formatted(date: .abbreviated, time: .omitted))"
+        }
+        return who
     }
 
     private var diagnosticsSummaryText: String {

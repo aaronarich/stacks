@@ -12,21 +12,6 @@ struct NotesList: View {
         let notes = model.annotations.notes.sorted { $0.modifiedAt > $1.modifiedAt }
 
         VStack(spacing: 0) {
-            HStack(spacing: 10) {
-                Image(systemName: "note.text").foregroundStyle(.secondary)
-                Text("Notes").font(.system(.title2, design: .rounded, weight: .bold))
-                if !notes.isEmpty {
-                    Text("\(notes.count)")
-                        .font(.system(.subheadline, design: .rounded, weight: .medium))
-                        .monospacedDigit()
-                        .foregroundStyle(.secondary)
-                }
-                Spacer()
-            }
-            .padding(.horizontal, 20)
-            .padding(.vertical, 12)
-            Divider()
-
             if notes.isEmpty {
                 QuietEmptyState(
                     title: "No notes yet",

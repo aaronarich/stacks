@@ -809,6 +809,8 @@ struct MessageView: View {
     /// The loaded images, and which email they belong to (this view is reused across emails).
     @State private var imageLoadFor: (id: String, outcome: PrivateImageLoader.Outcome)?
     @State private var isLoadingImages = false
+    @State private var isSigningInProxy = false
+    @State private var proxySignInError: String?
     @State private var smartDarkOverride: Bool?
     @State private var previewURL: URL?
     @State private var loadingAttachmentID: String?
@@ -967,6 +969,8 @@ struct MessageView: View {
             if let html = email.html, !html.isEmpty, let facts {
                 if imageLoad == nil, facts.hasRemoteContent {
                     imageBanner(html)
+                } else if imageLoad?.proxyAuthRequired == true {
+                    proxyAuthBanner(html)
                 }
 
                 let paper = facts.appearance == .paper
@@ -1079,6 +1083,39 @@ struct MessageView: View {
         guard !Task.isCancelled else { return }
         isLoadingImages = false
         imageLoadFor = (id, outcome)
+    }
+
+    private func proxyAuthBanner(_ html: String) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: "lock.shield")
+                .foregroundStyle(.orange)
+            Text(proxySignInError ?? "Sign in to Cloudflare Access to load images through your proxy.")
+            Spacer()
+            if isSigningInProxy {
+                ProgressView().controlSize(.small)
+            } else {
+                Button("Sign in") {
+                    guard let config = PrivacyProxy.config else { return }
+                    isSigningInProxy = true
+                    proxySignInError = nil
+                    Task {
+                        do {
+                            _ = try await CloudflareAccessAuth.signIn(baseURL: config.baseURL)
+                            await loadImages(html)
+                        } catch CloudflareAccessAuth.AuthError.cancelled {
+                            proxySignInError = nil
+                        } catch {
+                            proxySignInError = error.localizedDescription
+                        }
+                        isSigningInProxy = false
+                    }
+                }
+            }
+        }
+        .font(.caption)
+        .padding(.horizontal, 16)
+        .padding(.vertical, 8)
+        .background(.fill.tertiary)
     }
 
     private func imageBanner(_ html: String) -> some View {

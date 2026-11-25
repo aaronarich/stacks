@@ -12,6 +12,7 @@ nonisolated enum Keychain {
         case resendAPIKey = "resend-api-key"
         case anthropicAPIKey = "anthropic-api-key"
         case proxyToken = "privacy-proxy-token"
+        case proxyAccessToken = "privacy-proxy-access-token"
         case nativeProxyPassword = "native-proxy-password"
         case icloudAppPassword = "icloud-app-password"
     }

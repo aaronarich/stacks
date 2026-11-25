@@ -12,8 +12,8 @@ import os
 /// - **Native proxy (`Mode.native`)**: any HTTP, HTTPS, or SOCKS5 proxy (a VPN's local SOCKS
 ///   endpoint, Tailscale exit node, Tor, Squid, etc.), routed natively via Apple's `Network`
 ///   framework (`ProxyConfiguration`) with failover disabled.
-/// - **Cloudflare Worker (`Mode.worker`)**: an optional self-hosted Worker (`Proxy/worker.js`)
-///   that fetches images and unwraps click-tracking redirects.
+/// - **Cloudflare Access (`Mode.worker`)**: an optional self-hosted Worker (`Proxy/worker.js`)
+///   protected by Cloudflare Access, authenticated via browser sign-in (`ASWebAuthenticationSession`).
 nonisolated enum PrivacyProxy {
     static let modeKey = "privacyProxyMode"
     static let urlKey = "privacyProxyURL"
@@ -31,15 +31,67 @@ nonisolated enum PrivacyProxy {
             switch self {
             case .off: "Off"
             case .native: "HTTP / SOCKS Proxy"
-            case .worker: "Cloudflare Worker"
+            case .worker: "Cloudflare Access"
             }
         }
     }
 
-    /// Cloudflare Worker settings.
+    /// Parsed metadata from a stored Cloudflare Access JWT.
+    struct AccessSession: Sendable, Hashable {
+        let token: String
+        let email: String?
+        let expiresAt: Date?
+
+        var isExpired: Bool {
+            guard let expiresAt else { return false }
+            return expiresAt <= Date()
+        }
+
+        static func parse(
+            token: String,
+            fallbackEmail: String? = nil,
+            fallbackExp: TimeInterval? = nil
+        ) -> AccessSession {
+            struct Claims: Decodable {
+                let email: String?
+                let exp: TimeInterval?
+            }
+            let parts = token.split(separator: ".")
+            var claims: Claims?
+            if parts.count == 3, let payloadData = decodeBase64URL(String(parts[1])) {
+                claims = try? JSONDecoder().decode(Claims.self, from: payloadData)
+            }
+            let email = claims?.email ?? fallbackEmail
+            let exp = claims?.exp ?? fallbackExp
+            return AccessSession(
+                token: token,
+                email: email?.isEmpty == true ? nil : email,
+                expiresAt: exp.map(Date.init(timeIntervalSince1970:))
+            )
+        }
+
+        private static func decodeBase64URL(_ input: String) -> Data? {
+            var base64 = input
+                .replacingOccurrences(of: "-", with: "+")
+                .replacingOccurrences(of: "_", with: "/")
+            let remainder = base64.count % 4
+            if remainder > 0 {
+                base64 += String(repeating: "=", count: 4 - remainder)
+            }
+            return Data(base64Encoded: base64)
+        }
+    }
+
+    /// Cloudflare Access proxy settings.
     struct Config: Sendable, Hashable {
         let baseURL: URL
-        let token: String
+        let session: AccessSession?
+
+        var token: String? { session?.token }
+        var isAuthorized: Bool {
+            guard let session else { return false }
+            return !session.token.isEmpty && !session.isExpired
+        }
     }
 
     /// Native Apple `Network.ProxyConfiguration` settings (HTTP CONNECT, HTTPS CONNECT, or SOCKS5).
@@ -82,7 +134,7 @@ nonisolated enum PrivacyProxy {
         case worker(Config)
     }
 
-    /// The selected proxy mode. Defaults to `.worker` if a Cloudflare Worker URL was saved before
+    /// The selected proxy mode. Defaults to `.worker` if a proxy URL was saved before
     /// native proxy support existed, so existing setups keep working unchanged.
     static var mode: Mode {
         if let raw = UserDefaults.standard.string(forKey: modeKey), let parsed = Mode(rawValue: raw) {
@@ -94,6 +146,8 @@ nonisolated enum PrivacyProxy {
     }
 
     /// Whatever privacy proxy is currently enabled and configured, or `nil` when off/incomplete.
+    /// In `.worker` mode, returns `.worker` even if the Access session is missing or expired so
+    /// image loads never silently bypass the proxy and expose the user's real IP.
     static var active: Active? {
         switch mode {
         case .off:
@@ -108,14 +162,23 @@ nonisolated enum PrivacyProxy {
         }
     }
 
-    /// Cloudflare Worker config: `nil` unless both the Worker's address and token are set.
-    static var config: Config? {
-        guard let baseURL = normalized(UserDefaults.standard.string(forKey: urlKey) ?? ""),
-              let token = Keychain.read(.proxyToken), !token.isEmpty else { return nil }
-        return Config(baseURL: baseURL, token: token)
+    static var currentAccessSession: AccessSession? {
+        guard let token = Keychain.read(.proxyAccessToken), !token.isEmpty else { return nil }
+        return AccessSession.parse(token: token)
     }
 
-    /// Accepts what people paste for the Worker: with or without `https://`, with or without trailing slash.
+    static func signOutAccess() {
+        Keychain.delete(.proxyAccessToken)
+        Keychain.delete(.proxyToken)
+    }
+
+    /// Cloudflare Access proxy config: `nil` only when no valid https proxy URL is set.
+    static var config: Config? {
+        guard let baseURL = normalized(UserDefaults.standard.string(forKey: urlKey) ?? "") else { return nil }
+        return Config(baseURL: baseURL, session: currentAccessSession)
+    }
+
+    /// Accepts what people paste for the proxy: with or without `https://`, with or without trailing slash.
     static func normalized(_ raw: String) -> URL? {
         var text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return nil }
@@ -193,28 +256,61 @@ nonisolated enum PrivacyProxy {
         }
     }
 
-    // MARK: - Cloudflare Worker requests
+    // MARK: - Cloudflare Access proxy requests
+
+    /// Stops `URLSession` from following Cloudflare Access's 302 redirect to the login page so
+    /// callers can detect expired sessions cleanly instead of receiving login HTML as a 200.
+    private final class NoAccessRedirectDelegate: NSObject, URLSessionTaskDelegate, Sendable {
+        func urlSession(
+            _ session: URLSession,
+            task: URLSessionTask,
+            willPerformHTTPRedirection response: HTTPURLResponse,
+            newRequest request: URLRequest,
+            completionHandler: @escaping (URLRequest?) -> Void
+        ) {
+            completionHandler(nil)
+        }
+    }
+
+    private static let redirectDelegate = NoAccessRedirectDelegate()
+
+    /// Dedicated ephemeral session for Cloudflare Access proxy calls (both `/image` and `/resolve`).
+    static let proxySession: URLSession = {
+        let config = URLSessionConfiguration.ephemeral
+        config.httpCookieAcceptPolicy = .never
+        config.httpShouldSetCookies = false
+        config.urlCache = nil
+        config.timeoutIntervalForRequest = 20
+        return URLSession(configuration: config, delegate: redirectDelegate, delegateQueue: nil)
+    }()
 
     static func request(_ endpoint: String, target: URL? = nil, config: Config) -> URLRequest {
         var url = config.baseURL.appending(path: endpoint)
         if let target { url.append(queryItems: [URLQueryItem(name: "url", value: target.absoluteString)]) }
         var request = URLRequest(url: url)
-        request.setValue("Bearer \(config.token)", forHTTPHeaderField: "Authorization")
-        // The proxy's firewall rule lets through only requests that say they're Stacks (and
-        // carry a token); this must win over the browser-like User-Agent the image loader's
-        // session sends to senders. The Worker never forwards it.
+        if let token = config.token, !token.isEmpty {
+            request.setValue("CF_Authorization=\(token)", forHTTPHeaderField: "Cookie")
+            request.setValue(token, forHTTPHeaderField: "Cf-Access-Jwt-Assertion")
+        }
         request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
         return request
     }
 
-    /// "Stacks/1.0". The firewall rule matches on the "Stacks/" prefix.
-    static let userAgent = "Stacks/" + (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0")
+    /// True when Cloudflare Access rejected or redirected the request to its login flow.
+    static func isAuthChallenge(_ response: URLResponse) -> Bool {
+        guard let http = response as? HTTPURLResponse else { return false }
+        if http.statusCode == 401 || http.statusCode == 403 { return true }
+        if (300..<400).contains(http.statusCode) {
+            let location = (http.value(forHTTPHeaderField: "Location") ?? "").lowercased()
+            if location.contains("cloudflareaccess.com") || location.contains("/cdn-cgi/access/") {
+                return true
+            }
+        }
+        let wwwAuth = (http.value(forHTTPHeaderField: "WWW-Authenticate") ?? "").lowercased()
+        return wwwAuth.contains("cloudflare-access")
+    }
 
-    private static let session: URLSession = {
-        let config = URLSessionConfiguration.ephemeral
-        config.timeoutIntervalForRequest = 5
-        return URLSession(configuration: config)
-    }()
+    static let userAgent = "Stacks/" + (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0")
 
     // MARK: - Link cleanup & unwrapping
 
@@ -238,16 +334,17 @@ nonisolated enum PrivacyProxy {
     }
 
     /// Where a clicked link really goes. Common tracking parameters are always stripped locally.
-    /// When the optional Cloudflare Worker is enabled, click-tracking redirects are unwrapped by it
+    /// When the Cloudflare Access proxy is signed in, click-tracking redirects are unwrapped by it
     /// too. Any failure returns the cleaned link: a click must always open something.
     static func resolve(_ link: URL) async -> URL {
         struct Resolved: Decodable { let url: String }
         let cleaned = stripTrackingParameters(from: link)
-        guard mode == .worker, let config,
+        guard mode == .worker, let config, config.isAuthorized,
               let scheme = cleaned.scheme?.lowercased(), ["http", "https"].contains(scheme) else {
             return cleaned
         }
-        guard let (data, response) = try? await session.data(for: request("resolve", target: cleaned, config: config)),
+        guard let (data, response) = try? await proxySession.data(for: request("resolve", target: cleaned, config: config)),
+              !isAuthChallenge(response),
               (response as? HTTPURLResponse)?.statusCode == 200,
               let resolved = try? JSONDecoder().decode(Resolved.self, from: data),
               let url = URL(string: resolved.url), ["http", "https"].contains(url.scheme?.lowercased() ?? "") else {
@@ -258,17 +355,37 @@ nonisolated enum PrivacyProxy {
 
     // MARK: - Connection tests
 
-    /// Checks the optional Cloudflare Worker's address and token. Returns a message for Settings.
-    static func test(urlText: String, token: String) async -> String {
+    /// Checks the Cloudflare Access proxy address and current session. Returns a message for Settings.
+    static func test(urlText: String) async -> String {
+        struct Health: Decodable {
+            let ok: Bool
+            let email: String?
+            let exp: TimeInterval?
+        }
         guard let baseURL = normalized(urlText) else { return "That doesn't look like an https address." }
-        let config = Config(baseURL: baseURL, token: token)
+        guard let session = currentAccessSession else {
+            return "Not signed in yet. Tap Sign in with Cloudflare."
+        }
+        if session.isExpired {
+            return "Your Cloudflare Access session expired. Sign in again."
+        }
+        let config = Config(baseURL: baseURL, session: session)
         do {
-            let (_, response) = try await session.data(for: request("health", config: config))
+            let (data, response) = try await proxySession.data(for: request("health", config: config))
+            if isAuthChallenge(response) {
+                return "Cloudflare Access rejected this session. Sign in again."
+            }
             switch (response as? HTTPURLResponse)?.statusCode {
-            case 200: return "Connected."
-            case 401: return "The proxy answered, but rejected the token."
-            case let status?: return "The proxy answered with an error (\(status))."
-            case nil: return "Unexpected response."
+            case 200:
+                let health = try? JSONDecoder().decode(Health.self, from: data)
+                if let email = health?.email ?? session.email {
+                    return "Connected as \(email)."
+                }
+                return "Connected."
+            case let status?:
+                return "The proxy answered with an error (\(status))."
+            case nil:
+                return "Unexpected response."
             }
         } catch {
             return "Couldn't reach the proxy. \(error.localizedDescription)"

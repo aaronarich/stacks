@@ -47,11 +47,26 @@ struct NewMailList: View {
         let unreadShown = shown.filter { !$0.read }.map(\.id)
 
         VStack(spacing: 0) {
-            header(total: unread.count, unreadShown: unreadShown)
-            if !chips.isEmpty {
-                LaneChips(chips: chips, filter: $filter, noun: "new mail")
+            if !chips.isEmpty || !unreadShown.isEmpty {
+                HStack(spacing: 12) {
+                    if !chips.isEmpty {
+                        LaneChips(chips: chips, filter: $filter, noun: "new mail")
+                    } else {
+                        Spacer()
+                    }
+                    if !unreadShown.isEmpty {
+                        Button("Mark All as Read", systemImage: "envelope.open") {
+                            Task { await model.setRead(true, threadIDs: unreadShown) }
+                        }
+                        .controlSize(.small)
+                        .fixedSize()
+                        .padding(.trailing, isCompact ? 12 : 20)
+                        .padding(.bottom, 12)
+                        .help(filter == nil ? "Mark every new email as read" : "Mark the new mail in this lane as read")
+                    }
+                }
+                .padding(.top, 10)
             }
-            Divider()
             list(shown)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
@@ -90,33 +105,6 @@ struct NewMailList: View {
             try? await Task.sleep(for: .seconds(0.9))
             dealing = false
         }
-    }
-
-    // MARK: Header
-
-    private func header(total: Int, unreadShown: [String]) -> some View {
-        HStack(spacing: 10) {
-            Image(systemName: "envelope.badge").foregroundStyle(.secondary)
-            Text("New").font(.system(.title2, design: .rounded, weight: .bold))
-            if total > 0 {
-                Text(isCompact ? "\(total)" : "\(total) unread, newest first")
-                    .font(.system(.subheadline, design: .rounded, weight: .medium))
-                    .monospacedDigit()
-                    .foregroundStyle(.secondary)
-                    .contentTransition(.numericText(value: Double(total)))
-                    .animation(.snappy, value: total)
-            }
-            Spacer()
-            if !unreadShown.isEmpty {
-                Button("Mark All as Read", systemImage: "envelope.open") {
-                    Task { await model.setRead(true, threadIDs: unreadShown) }
-                }
-                .controlSize(.small)
-                .help(filter == nil ? "Mark every new email as read" : "Mark the new mail in this lane as read")
-            }
-        }
-        .padding(.horizontal, 20)
-        .padding(.vertical, 12)
     }
 
     // MARK: List

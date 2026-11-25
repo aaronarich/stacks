@@ -31,8 +31,19 @@ struct DraftsList: View {
         let shown = matching
 
         VStack(spacing: 0) {
-            header
-            Divider()
+            if !model.drafts.isEmpty || !filter.isEmpty {
+                HStack(spacing: 10) {
+                    filterField
+                    if model.loadingDrafts && !model.drafts.isEmpty {
+                        ProgressView().controlSize(.small)
+                    }
+                }
+                .padding(.horizontal, isCompact ? 12 : 16)
+                .padding(.top, 10)
+                .padding(.bottom, 6)
+                .frame(maxWidth: 820)
+                .frame(maxWidth: .infinity)
+            }
 
             if model.loadingDrafts && model.drafts.isEmpty {
                 ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -74,59 +85,6 @@ struct DraftsList: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .background(Color.canvasBackground)
         .task(id: model.selectedInboxID) { await model.loadDrafts() }
-    }
-
-    private var header: some View {
-        VStack(spacing: 8) {
-            HStack(spacing: 10) {
-                Image(systemName: "doc.text").foregroundStyle(.secondary)
-                Text("Drafts").font(.system(.title2, design: .rounded, weight: .bold))
-                if !model.drafts.isEmpty {
-                    Text("\(model.drafts.count)")
-                        .font(.system(.subheadline, design: .rounded, weight: .medium))
-                        .monospacedDigit()
-                        .foregroundStyle(.secondary)
-                }
-                if model.loadingDrafts && !model.drafts.isEmpty {
-                    ProgressView().controlSize(.small)
-                }
-                Spacer()
-                if !isCompact, !model.drafts.isEmpty || !filter.isEmpty {
-                    filterField
-                        .frame(maxWidth: 240)
-                }
-                Button {
-                    Task { await model.loadDrafts() }
-                } label: {
-                    Image(systemName: "arrow.clockwise")
-                        .font(.system(size: 12.5, weight: .medium))
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .disabled(model.loadingDrafts)
-                .help("Refresh drafts")
-
-                Button {
-                    model.openNewCompose()
-                } label: {
-                    if isCompact {
-                        Image(systemName: "square.and.pencil")
-                            .font(.system(size: 13, weight: .semibold))
-                    } else {
-                        Label("New Message", systemImage: "square.and.pencil")
-                            .font(.system(size: 12.5, weight: .semibold, design: .rounded))
-                    }
-                }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.small)
-            }
-
-            if isCompact, !model.drafts.isEmpty || !filter.isEmpty {
-                filterField
-            }
-        }
-        .padding(.horizontal, isCompact ? 16 : 20)
-        .padding(.vertical, 12)
     }
 
     private var filterField: some View {

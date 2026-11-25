@@ -2,7 +2,8 @@
 import Observation
 import UIKit
 
-/// Home Screen long-press quick actions that jump straight to a Stacks view.
+/// Home Screen long-press quick actions (declared statically in `Config/Info.plist`) that jump
+/// straight to a Stacks view.
 enum HomeQuickAction: String, CaseIterable {
     case new = "com.aaronrich.Stacks.quickaction.new"
     case board = "com.aaronrich.Stacks.quickaction.board"
@@ -17,24 +18,6 @@ enum HomeQuickAction: String, CaseIterable {
         case .todos: "To-Dos"
         }
     }
-
-    var systemImage: String {
-        switch self {
-        case .new: "envelope.badge"
-        case .board: "rectangle.split.3x1"
-        case .notes: "note.text"
-        case .todos: "checklist"
-        }
-    }
-
-    var shortcutItem: UIApplicationShortcutItem {
-        UIApplicationShortcutItem(
-            type: rawValue,
-            localizedTitle: title,
-            localizedSubtitle: nil,
-            icon: UIApplicationShortcutIcon(systemImageName: systemImage)
-        )
-    }
 }
 
 @Observable
@@ -47,10 +30,6 @@ final class QuickActionRouter {
     private(set) var lastHandledAt: Date = .distantPast
 
     private init() {}
-
-    static func registerShortcuts() {
-        UIApplication.shared.shortcutItems = HomeQuickAction.allCases.map(\.shortcutItem)
-    }
 
     @discardableResult
     func handle(_ item: UIApplicationShortcutItem) -> Bool {
@@ -72,7 +51,8 @@ final class StacksAppDelegate: NSObject, UIApplicationDelegate {
         didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil
     ) -> Bool {
         DiagnosticsLog.start()
-        QuickActionRouter.registerShortcuts()
+        // Clear any previously registered dynamic items so static Info.plist items aren't duplicated.
+        application.shortcutItems = []
         return true
     }
 
@@ -91,6 +71,16 @@ final class StacksAppDelegate: NSObject, UIApplicationDelegate {
 }
 
 final class StacksSceneDelegate: NSObject, UIWindowSceneDelegate {
+    func scene(
+        _ scene: UIScene,
+        willConnectTo session: UISceneSession,
+        options connectionOptions: UIScene.ConnectionOptions
+    ) {
+        if QuickActionRouter.shared.pendingAction == nil, let shortcutItem = connectionOptions.shortcutItem {
+            QuickActionRouter.shared.handle(shortcutItem)
+        }
+    }
+
     func windowScene(
         _ windowScene: UIWindowScene,
         performActionFor shortcutItem: UIApplicationShortcutItem,

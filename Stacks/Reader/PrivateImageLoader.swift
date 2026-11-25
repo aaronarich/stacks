@@ -24,6 +24,30 @@ nonisolated enum PrivateImageLoader {
         var trackersSkipped = 0
         var failed = 0
         var viaProxy = false
+        var proxyAuthRequired = false
+
+        enum CodingKeys: String, CodingKey {
+            case html, loaded, trackersSkipped, failed, viaProxy, proxyAuthRequired
+        }
+
+        init(html: String, loaded: Int = 0, trackersSkipped: Int = 0, failed: Int = 0, viaProxy: Bool = false, proxyAuthRequired: Bool = false) {
+            self.html = html
+            self.loaded = loaded
+            self.trackersSkipped = trackersSkipped
+            self.failed = failed
+            self.viaProxy = viaProxy
+            self.proxyAuthRequired = proxyAuthRequired
+        }
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            html = try c.decode(String.self, forKey: .html)
+            loaded = try c.decodeIfPresent(Int.self, forKey: .loaded) ?? 0
+            trackersSkipped = try c.decodeIfPresent(Int.self, forKey: .trackersSkipped) ?? 0
+            failed = try c.decodeIfPresent(Int.self, forKey: .failed) ?? 0
+            viaProxy = try c.decodeIfPresent(Bool.self, forKey: .viaProxy) ?? false
+            proxyAuthRequired = try c.decodeIfPresent(Bool.self, forKey: .proxyAuthRequired) ?? false
+        }
     }
 
     /// Finished loads, so going back to an email doesn't download its images again.
@@ -74,6 +98,9 @@ nonisolated enum PrivateImageLoader {
 
         let outcome = await load(html)
         guard !Task.isCancelled else { return outcome }
+        // Don't cache an outcome blocked on an expired proxy session, so signing back in loads
+        // the email's images immediately on the next open.
+        guard !outcome.proxyAuthRequired else { return outcome }
         cache.setObject(CachedOutcome(outcome), forKey: key as NSString)
         // Cache whenever images loaded (even if one unrelated URL in a newsletter 404'd) or the
         // whole load succeeded cleanly, so revisiting the email stays instant.
@@ -242,6 +269,13 @@ nonisolated enum PrivateImageLoader {
         }
         outcome.trackersSkipped = skipped.count
 
+        // When Cloudflare Access proxy mode is enabled without a valid session, refuse to fall
+        // back to direct fetches so the user's real IP is never leaked to senders.
+        if case .worker(let config) = proxy, !config.isAuthorized {
+            outcome.proxyAuthRequired = true
+            return outcome
+        }
+
         // A fixed number in flight at once, each slot refilled as soon as its image is in, so
         // one slow image doesn't hold up the nine behind it (as fixed batches did).
         var inlined: [String: String] = [:]
@@ -255,9 +289,10 @@ nonisolated enum PrivateImageLoader {
                 switch result {
                 case .image(let dataURI): inlined[raw] = dataURI; outcome.loaded += 1
                 case .tracker: outcome.trackersSkipped += 1
+                case .authRequired: outcome.proxyAuthRequired = true; outcome.failed += 1
                 case .failed: outcome.failed += 1
                 }
-                if let raw = waiting.next() {
+                if !outcome.proxyAuthRequired, let raw = waiting.next() {
                     group.addTask { (raw, await fetch(raw, proxy: proxy)) }
                 }
             }
@@ -279,6 +314,7 @@ nonisolated enum PrivateImageLoader {
     private enum FetchResult: Sendable {
         case image(String)
         case tracker
+        case authRequired
         case failed
     }
 
@@ -294,7 +330,11 @@ nonisolated enum PrivateImageLoader {
             let response: URLResponse
             switch proxy {
             case .worker(let config):
-                (data, response) = try await session.data(for: PrivacyProxy.request("image", target: url, config: config))
+                guard config.isAuthorized else { return .authRequired }
+                (data, response) = try await PrivacyProxy.proxySession.data(
+                    for: PrivacyProxy.request("image", target: url, config: config)
+                )
+                if PrivacyProxy.isAuthChallenge(response) { return .authRequired }
             case .native(let native):
                 guard let proxySession = PrivacyProxy.imageSession(for: native, headers: imageHeaders) else { return .failed }
                 (data, response) = try await proxySession.data(for: URLRequest(url: url))

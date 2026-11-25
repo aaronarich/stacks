@@ -13,5 +13,40 @@
 			</array>
 		</dict>
 	</array>
+	<key>UIApplicationShortcutItems</key>
+	<array>
+		<dict>
+			<key>UIApplicationShortcutItemIconSymbolName</key>
+			<string>envelope.badge</string>
+			<key>UIApplicationShortcutItemTitle</key>
+			<string>New</string>
+			<key>UIApplicationShortcutItemType</key>
+			<string>com.aaronrich.Stacks.quickaction.new</string>
+		</dict>
+		<dict>
+			<key>UIApplicationShortcutItemIconSymbolName</key>
+			<string>rectangle.split.3x1</string>
+			<key>UIApplicationShortcutItemTitle</key>
+			<string>Boards</string>
+			<key>UIApplicationShortcutItemType</key>
+			<string>com.aaronrich.Stacks.quickaction.board</string>
+		</dict>
+		<dict>
+			<key>UIApplicationShortcutItemIconSymbolName</key>
+			<string>note.text</string>
+			<key>UIApplicationShortcutItemTitle</key>
+			<string>Notes</string>
+			<key>UIApplicationShortcutItemType</key>
+			<string>com.aaronrich.Stacks.quickaction.notes</string>
+		</dict>
+		<dict>
+			<key>UIApplicationShortcutItemIconSymbolName</key>
+			<string>checklist</string>
+			<key>UIApplicationShortcutItemTitle</key>
+			<string>To-Dos</string>
+			<key>UIApplicationShortcutItemType</key>
+			<string>com.aaronrich.Stacks.quickaction.todos</string>
+		</dict>
+	</array>
 </dict>
 </plist>
