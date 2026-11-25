@@ -18,6 +18,8 @@ struct LaneChips: View {
     @Binding var filter: Column?
     /// What the list holds, for the tooltip: "new mail", "archived mail".
     var noun = "mail"
+    var horizontalPadding: CGFloat = 20
+    var bottomPadding: CGFloat = 12
 
     var body: some View {
         ScrollView(.horizontal, showsIndicators: false) {
@@ -49,8 +51,8 @@ struct LaneChips: View {
                     .help(picked ? "Show \(noun) from every lane" : "Show only \(noun) in \(chip.info.title)")
                 }
             }
-            .padding(.horizontal, 20)
-            .padding(.bottom, 12)
+            .padding(.horizontal, horizontalPadding)
+            .padding(.bottom, bottomPadding)
             .animation(.smooth(duration: 0.25), value: filter)
         }
     }
@@ -97,17 +99,91 @@ struct MailRow<Accessory: View>: View {
     /// A line under the lane: who sorted it, or why it's here.
     var note: String? = nil
     var noteHelp = ""
+    /// Whether `accessory` renders visible controls (avoids empty footer spacing on compact cards).
+    var hasAccessory = true
     @ViewBuilder var accessory: Accessory
     @State private var hovering = false
 
     var body: some View {
-        HStack(spacing: 12) {
-            // Mail you've read keeps its place, with its light out.
-            if thread.read {
-                Circle().fill(info.color.opacity(0.3)).frame(width: 7, height: 7)
+        let otp = model.recentOTP(for: thread)
+        Group {
+            if isCompact {
+                compactBody(otp: otp)
             } else {
-                GlowDot(color: info.color).accessibilityLabel("Unread")
+                wideBody(otp: otp)
             }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, isCompact ? 12 : 10)
+        .background(Color.cardBackground.opacity(thread.read ? 0.55 : 1), in: RoundedRectangle(cornerRadius: 12))
+        .overlay {
+            RoundedRectangle(cornerRadius: 12)
+                .strokeBorder(info.color.opacity(isOpen ? 0.95 : hovering ? 0.6 : thread.read ? 0.08 : 0.2), lineWidth: isOpen ? 1.5 : 1)
+        }
+        .softGlow(info.color, cornerRadius: 12, radius: 12, opacity: isOpen ? 0.45 : hovering ? 0.3 : 0)
+        .offset(x: hovering && !reduceMotion ? 3 : 0)
+        .contentShape(RoundedRectangle(cornerRadius: 12))
+        .animation(.spring(duration: 0.35, bounce: 0.4), value: hovering)
+        .animation(.smooth(duration: 0.3), value: isOpen)
+        .onHover { hovering = $0 }
+    }
+
+    private func compactBody(otp: OTPCode?) -> some View {
+        let hasFooter = showsLane || note != nil || otp != nil || hasAccessory
+        return VStack(alignment: .leading, spacing: 5) {
+            HStack(alignment: .center, spacing: 7) {
+                statusDot
+                Text(model.senderName(of: thread))
+                    .font(.subheadline.weight(thread.read ? .medium : .bold))
+                    .foregroundStyle(thread.read ? .secondary : .primary)
+                    .lineLimit(1)
+                if let badge = model.inboxBadge(for: model.inboxID(for: thread.id)) {
+                    InboxBadge(
+                        label: badge.label,
+                        colorHex: badge.colorHex,
+                        fullAddress: model.inbox(for: thread.id)?.emailAddress
+                    )
+                }
+                Spacer(minLength: 8)
+                Text(thread.receivedAt.mailboxStyle)
+                    .font(.system(.caption, design: .rounded))
+                    .monospacedDigit()
+                    .foregroundStyle(.secondary)
+                    .fixedSize()
+            }
+
+            Text(thread.subject?.isEmpty == false ? thread.subject! : "(no subject)")
+                .font(.callout.weight(thread.read ? .regular : .semibold))
+                .foregroundStyle(thread.read ? .secondary : .primary)
+                .lineLimit(2)
+                .multilineTextAlignment(.leading)
+
+            if hasFooter {
+                HStack(alignment: .center, spacing: 8) {
+                    if showsLane { laneChip }
+                    if let otp {
+                        CopyOTPPill(otp: otp, accentColor: info.color, compact: true)
+                    }
+                    if let note {
+                        Text(note)
+                            .font(.system(.caption, design: .rounded))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                    Spacer(minLength: 4)
+                    if hasAccessory {
+                        accessory
+                    }
+                }
+                .padding(.top, 2)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func wideBody(otp: OTPCode?) -> some View {
+        HStack(spacing: 12) {
+            statusDot
 
             VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 6) {
@@ -127,23 +203,15 @@ struct MailRow<Accessory: View>: View {
                     .font(.callout.weight(thread.read ? .regular : .semibold))
                     .foregroundStyle(thread.read ? .secondary : .primary)
                     .lineLimit(1)
-                if isCompact {
-                    HStack(spacing: 6) {
-                        if showsLane { laneChip }
-                        if let otp = model.recentOTP(for: thread) {
-                            CopyOTPPill(otp: otp, accentColor: info.color, compact: true)
-                        }
-                    }
-                }
             }
 
             Spacer(minLength: 8)
 
-            if !isCompact, let otp = model.recentOTP(for: thread) {
+            if let otp {
                 CopyOTPPill(otp: otp, accentColor: info.color, compact: true)
             }
 
-            if !isCompact, showsLane || note != nil {
+            if showsLane || note != nil {
                 VStack(alignment: .trailing, spacing: 4) {
                     if showsLane { laneChip }
                     if let note {
@@ -162,19 +230,16 @@ struct MailRow<Accessory: View>: View {
                 .frame(minWidth: 52, alignment: .trailing)
             accessory
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 10)
-        .background(Color.cardBackground.opacity(thread.read ? 0.55 : 1), in: RoundedRectangle(cornerRadius: 12))
-        .overlay {
-            RoundedRectangle(cornerRadius: 12)
-                .strokeBorder(info.color.opacity(isOpen ? 0.95 : hovering ? 0.6 : thread.read ? 0.08 : 0.2), lineWidth: isOpen ? 1.5 : 1)
+    }
+
+    @ViewBuilder
+    private var statusDot: some View {
+        // Mail you've read keeps its place, with its light out.
+        if thread.read {
+            Circle().fill(info.color.opacity(0.3)).frame(width: 7, height: 7)
+        } else {
+            GlowDot(color: info.color).accessibilityLabel("Unread")
         }
-        .softGlow(info.color, cornerRadius: 12, radius: 12, opacity: isOpen ? 0.45 : hovering ? 0.3 : 0)
-        .offset(x: hovering && !reduceMotion ? 3 : 0)
-        .contentShape(RoundedRectangle(cornerRadius: 12))
-        .animation(.spring(duration: 0.35, bounce: 0.4), value: hovering)
-        .animation(.smooth(duration: 0.3), value: isOpen)
-        .onHover { hovering = $0 }
     }
 
     /// The lane the email is in, in that lane's color.
@@ -191,6 +256,6 @@ struct MailRow<Accessory: View>: View {
 
 extension MailRow where Accessory == EmptyView {
     init(thread: ThreadSummary, info: ColumnInfo, isOpen: Bool, isCompact: Bool, showsLane: Bool = true, note: String? = nil, noteHelp: String = "") {
-        self.init(thread: thread, info: info, isOpen: isOpen, isCompact: isCompact, showsLane: showsLane, note: note, noteHelp: noteHelp) { EmptyView() }
+        self.init(thread: thread, info: info, isOpen: isOpen, isCompact: isCompact, showsLane: showsLane, note: note, noteHelp: noteHelp, hasAccessory: false) { EmptyView() }
     }
 }

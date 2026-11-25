@@ -10,6 +10,36 @@ private extension ActionSuggestion {
     }
 }
 
+private extension ActionSuggestion.Kind {
+    var label: String {
+        switch self {
+        case .deadline: "To-do"
+        case .payment: "Bill"
+        case .event: "Event"
+        }
+    }
+
+    var composerHeading: String {
+        switch self {
+        case .deadline: "New to-do"
+        case .payment: "New bill"
+        case .event: "New event"
+        }
+    }
+
+    var destinationName: String {
+        goesToCalendar ? "Apple Calendar" : "Apple Reminders"
+    }
+
+    var tint: Color {
+        switch self {
+        case .payment: .orange
+        case .event: .blue
+        case .deadline: .purple
+        }
+    }
+}
+
 /// The due-date / event line on a board card, with a one-click add.
 struct ActionChip: View {
     @Environment(ActionsModel.self) private var actions
@@ -55,31 +85,70 @@ struct ActionChip: View {
     }
 }
 
-/// The action bar at the top of an open email: review, edit, add, or set a reminder by hand.
+/// The action card at the top of an open email: review, edit, add, or set a to-do/event by hand.
 struct ActionPanel: View {
     @Environment(ActionsModel.self) private var actions
     @Environment(AppModel.self) private var model
+    @Environment(\.colorScheme) private var colorScheme
     let threadID: String
     let inboxID: String
     /// False while peeking as a neighbor page in `ThreadPager`; defer extraction until landed on.
     var isActive = true
-    /// Set by the reader's "Add Reminder" button to open the editor.
+    /// Two-way binding controlling whether the composer is open; toggling off dismisses the editor.
     @Binding var isAdding: Bool
 
     @State private var draft: ActionSuggestion?
+    @FocusState private var titleFocused: Bool
+
+    private var activeDraft: ActionSuggestion? {
+        isAdding ? (draft ?? defaultSuggestion()) : nil
+    }
 
     /// With nothing found and nothing being added, the panel takes no space at all.
     private var hasContent: Bool {
-        if draft != nil || actions.working.contains(threadID) { return true }
+        if isAdding || actions.working.contains(threadID) { return true }
         guard let record = actions.record(for: threadID), let suggestion = record.suggestion, !record.dismissed else { return false }
         return record.isAdded || (record.isPending && !suggestion.isPast)
+    }
+
+    private var cardAccent: Color {
+        if let activeDraft { return activeDraft.tint }
+        if let record = actions.record(for: threadID), let suggestion = record.suggestion, !record.dismissed {
+            return record.isAdded ? .green : suggestion.tint
+        }
+        return .purple
     }
 
     var body: some View {
         Group {
             if hasContent {
                 content
-                Divider()
+                    .background {
+                        ZStack {
+                            Color.cardBackground
+                            cardAccent.opacity(colorScheme == .dark ? 0.055 : 0.04)
+                        }
+                    }
+                    .clipShape(RoundedRectangle(cornerRadius: 14))
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 14)
+                            .strokeBorder(
+                                cardAccent.opacity(isAdding ? (colorScheme == .dark ? 0.42 : 0.38) : (colorScheme == .dark ? 0.22 : 0.2)),
+                                lineWidth: 1
+                            )
+                    }
+                    .shadow(
+                        color: isAdding ? cardAccent.opacity(colorScheme == .dark ? 0.1 : 0.07) : .clear,
+                        radius: 12,
+                        y: 3
+                    )
+                    #if os(iOS)
+                    .padding(.horizontal, 12)
+                    .padding(.top, 10)
+                    #else
+                    .padding(.horizontal, 14)
+                    .padding(.top, 12)
+                    #endif
             }
         }
         .task(id: isActive ? threadID : nil) {
@@ -90,134 +159,408 @@ struct ActionPanel: View {
                 await actions.read(thread, inboxID: inboxID, app: model)
             }
         }
-        .onChange(of: threadID) { draft = nil }
-        .onChange(of: isAdding) { _, adding in
-            guard adding else { return }
-            isAdding = false
-            draft = actions.record(for: threadID)?.suggestion ?? ActionSuggestion(
-                kind: .deadline,
-                title: model.thread(threadID)?.subject ?? "Follow up",
-                start: Calendar.current.date(byAdding: .day, value: 1, to: Calendar.current.startOfDay(for: .now)) ?? .now,
-                hasTime: false,
-                source: "You"
-            )
+        .onChange(of: threadID) {
+            draft = nil
+            titleFocused = false
+        }
+        .onChange(of: isAdding, initial: true) { _, adding in
+            if adding {
+                if draft == nil {
+                    draft = defaultSuggestion()
+                }
+                titleFocused = true
+            } else {
+                draft = nil
+                titleFocused = false
+            }
         }
     }
 
+    private func defaultSuggestion() -> ActionSuggestion {
+        actions.record(for: threadID)?.suggestion ?? ActionSuggestion(
+            kind: .deadline,
+            title: model.thread(threadID)?.subject ?? "Follow up",
+            start: Calendar.current.date(byAdding: .day, value: 1, to: Calendar.current.startOfDay(for: .now)) ?? .now,
+            hasTime: false,
+            source: "You"
+        )
+    }
+
+    @ViewBuilder
     private var content: some View {
         let record = actions.record(for: threadID)
 
-        return VStack(alignment: .leading, spacing: 10) {
-            if let draft {
-                editor(draft)
-            } else if let record, let suggestion = record.suggestion, record.isAdded {
-                Label(
-                    "In \(suggestion.kind.goesToCalendar ? "Calendar" : "Reminders"): \(suggestion.title) · \(suggestion.shortDescription)",
-                    systemImage: "checkmark.circle.fill"
-                )
-                .foregroundStyle(.green)
-            } else if let record, let suggestion = record.suggestion, !record.dismissed {
-                let summary = HStack(spacing: 8) {
-                    Image(systemName: suggestion.kind.symbol).foregroundStyle(suggestion.tint)
-                    VStack(alignment: .leading, spacing: 1) {
-                        Text(suggestion.title).fontWeight(.medium).lineLimit(2)
-                        Text(suggestion.shortDescription + (suggestion.location.map { " · \($0)" } ?? ""))
-                            .foregroundStyle(suggestion.isPast ? .red : .secondary)
-                    }
+        if let activeDraft {
+            editor(activeDraft)
+        } else if let record, let suggestion = record.suggestion, record.isAdded {
+            HStack(spacing: 10) {
+                Image(systemName: "checkmark.circle.fill")
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(.green)
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(suggestion.title)
+                        .font(.system(size: 13, weight: .semibold, design: .rounded))
+                        .lineLimit(1)
+                    Text(suggestion.shortDescription)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+
+                Spacer(minLength: 8)
+
+                Text(suggestion.kind.goesToCalendar ? "In Calendar" : "In Reminders")
+                    .font(.system(size: 11, weight: .semibold, design: .rounded))
+                    .foregroundStyle(.green)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 4)
+                    .background(Color.green.opacity(colorScheme == .dark ? 0.16 : 0.12), in: Capsule())
+                    .fixedSize()
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 11)
+        } else if let record, let suggestion = record.suggestion, !record.dismissed {
+            suggestedRow(suggestion)
+        } else if actions.working.contains(threadID) {
+            HStack(spacing: 8) {
+                ProgressView().controlSize(.small)
+                Text("Looking for dates and to-dos…")
+                    .font(.system(size: 12.5, design: .rounded))
+                    .foregroundStyle(.secondary)
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 11)
+        }
+    }
+
+    private func suggestedRow(_ suggestion: ActionSuggestion) -> some View {
+        let summary = HStack(spacing: 10) {
+            Image(systemName: suggestion.kind.symbol)
+                .font(.system(size: 12.5, weight: .semibold))
+                .foregroundStyle(suggestion.tint)
+                .frame(width: 28, height: 28)
+                .background(suggestion.tint.opacity(colorScheme == .dark ? 0.18 : 0.13), in: Circle())
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(suggestion.title)
+                    #if os(iOS)
+                    .font(.system(size: 13.5, weight: .semibold, design: .rounded))
+                    #else
+                    .font(.system(size: 13, weight: .semibold, design: .rounded))
+                    #endif
+                    .lineLimit(2)
+                Text(suggestion.shortDescription + (suggestion.location.map { " · \($0)" } ?? ""))
+                    .font(.caption)
+                    .foregroundStyle(suggestion.isPast ? .red : .secondary)
+                    .lineLimit(1)
+            }
+            Spacer(minLength: 0)
+        }
+
+        let editButton = Button {
+            draft = suggestion
+            withAnimation(.spring(duration: 0.28, bounce: 0.08)) { isAdding = true }
+        } label: {
+            Text("Edit")
+                .font(.system(size: 12, weight: .medium, design: .rounded))
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 11)
+                #if os(iOS)
+                .frame(height: 30)
+                #else
+                .frame(height: 26)
+                #endif
+                .background(.primary.opacity(colorScheme == .dark ? 0.08 : 0.05), in: Capsule())
+                .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+
+        let dismissButton = Button {
+            actions.dismiss(threadID: threadID)
+        } label: {
+            Image(systemName: "xmark")
+                .font(.system(size: 10, weight: .bold))
+                .foregroundStyle(.secondary)
+                #if os(iOS)
+                .frame(width: 30, height: 30)
+                #else
+                .frame(width: 26, height: 26)
+                #endif
+                .background(.primary.opacity(colorScheme == .dark ? 0.07 : 0.05), in: Circle())
+                .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .help("Dismiss suggestion")
+        .accessibilityLabel("Dismiss suggestion")
+
+        return Group {
+            #if os(iOS)
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(alignment: .top, spacing: 8) {
+                    summary
+                    dismissButton
+                }
+                HStack(spacing: 8) {
+                    addButton(suggestion)
+                    editButton
                     Spacer(minLength: 0)
                 }
-                #if os(iOS)
-                // A phone can't fit the text and three buttons side by side: buttons go underneath.
-                VStack(alignment: .leading, spacing: 8) {
-                    summary
-                    HStack(spacing: 16) {
-                        addButton(suggestion).controlSize(.small)
-                        Button("Edit…") { self.draft = suggestion }
-                        Button("Dismiss") { actions.dismiss(threadID: threadID) }.foregroundStyle(.secondary)
-                    }
-                }
-                #else
-                HStack(spacing: 8) {
-                    summary
-                    Button("Edit…") { self.draft = suggestion }
-                    Button("Dismiss") { actions.dismiss(threadID: threadID) }
-                    addButton(suggestion)
-                }
-                #endif
-            } else if actions.working.contains(threadID) {
-                HStack(spacing: 6) {
-                    ProgressView().controlSize(.small)
-                    Text("Looking for dates…").foregroundStyle(.secondary)
-                }
             }
+            #else
+            HStack(spacing: 8) {
+                summary
+                editButton
+                addButton(suggestion)
+                dismissButton
+            }
+            #endif
         }
-        #if os(iOS)
-        .font(.subheadline)
-        #else
-        .font(.callout)
-        #endif
-        .padding(.horizontal, 16)
-        .padding(.vertical, 8)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 12)
     }
 
     private func addButton(_ suggestion: ActionSuggestion) -> some View {
-        Button(suggestion.kind.goesToCalendar ? "Add to Calendar" : "Add to Reminders") {
+        Button {
             Task { await actions.add(threadID: threadID, inboxID: inboxID, app: model, suggestion: suggestion) }
+        } label: {
+            Text(suggestion.kind.goesToCalendar ? "Add to Calendar" : "Add to Reminders")
+                .font(.system(size: 12, weight: .semibold, design: .rounded))
+                .foregroundStyle(.white)
+                .padding(.horizontal, 12)
+                #if os(iOS)
+                .frame(height: 30)
+                #else
+                .frame(height: 26)
+                #endif
+                .background(suggestion.tint, in: Capsule())
+                .contentShape(Capsule())
         }
-        .buttonStyle(.borderedProminent)
+        .buttonStyle(.plain)
         .disabled(actions.working.contains(threadID))
     }
 
+    // MARK: - Composer
+
     private func editor(_ value: ActionSuggestion) -> some View {
-        let binding = Binding<ActionSuggestion>(get: { draft ?? value }, set: { draft = $0 })
-        return VStack(alignment: .leading, spacing: 8) {
-            Picker("Type", selection: binding.kind) {
-                Text("Bill").tag(ActionSuggestion.Kind.payment)
-                Text("To-do").tag(ActionSuggestion.Kind.deadline)
-                Text("Event").tag(ActionSuggestion.Kind.event)
-            }
-            .pickerStyle(.segmented)
-            .labelsHidden()
+        let binding = Binding<ActionSuggestion>(
+            get: { draft ?? value },
+            set: { draft = $0 }
+        )
+        let current = binding.wrappedValue
+        let canSubmit = !current.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
 
-            TextField("Title", text: binding.title)
-                .textFieldStyle(.roundedBorder)
+        return VStack(alignment: .leading, spacing: 11) {
+            // Header row: icon + title (+ inline kind pills on macOS) + dismiss X
+            HStack(spacing: 8) {
+                Image(systemName: current.kind.symbol)
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundStyle(current.tint)
+                    .frame(width: 24, height: 24)
+                    .background(current.tint.opacity(colorScheme == .dark ? 0.18 : 0.14), in: Circle())
 
-            let when = Group {
-                DatePicker(
-                    "Date",
-                    selection: binding.start,
-                    displayedComponents: binding.wrappedValue.hasTime ? [.date, .hourAndMinute] : [.date]
-                )
-                .labelsHidden()
-                Toggle("Time", isOn: binding.hasTime).fixedSize()
-            }
-            let buttons = Group {
-                Button("Cancel") { draft = nil }
-                Button(binding.wrappedValue.kind.goesToCalendar ? "Add to Calendar" : "Add to Reminders") {
-                    let final = binding.wrappedValue
-                    draft = nil
-                    Task { await actions.add(threadID: threadID, inboxID: inboxID, app: model, suggestion: final) }
+                Text(current.kind.composerHeading)
+                    .font(.system(size: 13, weight: .semibold, design: .rounded))
+
+                Spacer(minLength: 8)
+
+                #if os(macOS)
+                kindSelector(selection: binding.kind)
+                #endif
+
+                Button {
+                    dismissEditor()
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 24, height: 24)
+                        .background(.primary.opacity(colorScheme == .dark ? 0.08 : 0.06), in: Circle())
+                        .contentShape(Circle())
                 }
-                .buttonStyle(.borderedProminent)
-                .disabled(binding.wrappedValue.title.trimmingCharacters(in: .whitespaces).isEmpty)
+                .buttonStyle(.plain)
+                .help("Dismiss")
+                .accessibilityLabel("Dismiss to-do composer")
             }
+
             #if os(iOS)
-            // The date and the buttons each get a row; side by side they don't fit a phone.
-            HStack(spacing: 12) {
-                when
-                Spacer(minLength: 0)
-            }
-            HStack(spacing: 16) {
-                Spacer(minLength: 0)
-                buttons
-            }
-            #else
-            HStack {
-                when
-                Spacer()
-                buttons
-            }
+            kindSelector(selection: binding.kind)
             #endif
+
+            TextField("What needs to happen?", text: binding.title)
+                #if os(iOS)
+                .font(.subheadline)
+                #else
+                .font(.callout)
+                #endif
+                .textFieldStyle(.plain)
+                .focused($titleFocused)
+                .padding(.horizontal, 11)
+                .padding(.vertical, 9)
+                .background(
+                    Color.primary.opacity(colorScheme == .dark ? 0.05 : 0.035),
+                    in: RoundedRectangle(cornerRadius: 10)
+                )
+                .overlay {
+                    RoundedRectangle(cornerRadius: 10)
+                        .strokeBorder(
+                            titleFocused ? current.tint.opacity(0.45) : Color.primary.opacity(colorScheme == .dark ? 0.08 : 0.08),
+                            lineWidth: 1
+                        )
+                }
+
+            // Schedule row: date picker + sleek Time pill toggle
+            HStack(spacing: 8) {
+                HStack(spacing: 6) {
+                    Image(systemName: "calendar")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(current.tint)
+                    DatePicker(
+                        "Date",
+                        selection: binding.start,
+                        displayedComponents: current.hasTime ? [.date, .hourAndMinute] : [.date]
+                    )
+                    .labelsHidden()
+                    .datePickerStyle(.compact)
+                }
+                .padding(.leading, 10)
+                .padding(.trailing, 6)
+                .padding(.vertical, 4)
+                .background(Color.primary.opacity(colorScheme == .dark ? 0.05 : 0.035), in: RoundedRectangle(cornerRadius: 9))
+
+                Button {
+                    withAnimation(.snappy(duration: 0.2)) {
+                        binding.hasTime.wrappedValue.toggle()
+                    }
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: current.hasTime ? "clock.fill" : "clock")
+                            .font(.system(size: 11, weight: .medium))
+                        Text("Time")
+                            .font(.system(size: 12, weight: current.hasTime ? .semibold : .medium, design: .rounded))
+                    }
+                    .foregroundStyle(current.hasTime ? current.tint : .secondary)
+                    .padding(.horizontal, 10)
+                    #if os(iOS)
+                    .frame(height: 32)
+                    #else
+                    .frame(height: 28)
+                    #endif
+                    .background(
+                        current.hasTime
+                            ? current.tint.opacity(colorScheme == .dark ? 0.18 : 0.13)
+                            : Color.primary.opacity(colorScheme == .dark ? 0.06 : 0.045),
+                        in: Capsule()
+                    )
+                    .overlay {
+                        Capsule().strokeBorder(
+                            current.hasTime ? current.tint.opacity(0.35) : Color.clear,
+                            lineWidth: 0.75
+                        )
+                    }
+                    .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+
+                Spacer(minLength: 0)
+            }
+
+            // Footer row: destination hint + Cancel + primary Add capsule
+            HStack(spacing: 8) {
+                HStack(spacing: 5) {
+                    Image(systemName: current.kind.goesToCalendar ? "calendar.badge.plus" : "checklist")
+                        .font(.system(size: 11))
+                    Text(current.kind.destinationName)
+                        .font(.system(size: 11.5, design: .rounded))
+                }
+                .foregroundStyle(.tertiary)
+                .lineLimit(1)
+
+                Spacer(minLength: 8)
+
+                Button("Cancel") { dismissEditor() }
+                    .font(.system(size: 12.5, weight: .medium, design: .rounded))
+                    .foregroundStyle(.secondary)
+                    .buttonStyle(.plain)
+                    .padding(.horizontal, 8)
+                    #if os(iOS)
+                    .frame(height: 32)
+                    #else
+                    .frame(height: 28)
+                    #endif
+
+                Button {
+                    submit(current)
+                } label: {
+                    Text(current.kind.goesToCalendar ? "Add to Calendar" : "Add to Reminders")
+                        .font(.system(size: 12.5, weight: .semibold, design: .rounded))
+                        .foregroundStyle(canSubmit ? .white : .secondary)
+                        .padding(.horizontal, 14)
+                        #if os(iOS)
+                        .frame(height: 32)
+                        #else
+                        .frame(height: 28)
+                        #endif
+                        .background(
+                            canSubmit ? AnyShapeStyle(current.tint) : AnyShapeStyle(Color.primary.opacity(colorScheme == .dark ? 0.08 : 0.06)),
+                            in: Capsule()
+                        )
+                        .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .keyboardShortcut(.return, modifiers: .command)
+                .disabled(!canSubmit)
+            }
+        }
+        .padding(14)
+    }
+
+    private func kindSelector(selection: Binding<ActionSuggestion.Kind>) -> some View {
+        let kinds: [ActionSuggestion.Kind] = [.deadline, .payment, .event]
+        return HStack(spacing: 3) {
+            ForEach(kinds, id: \.self) { kind in
+                let selected = selection.wrappedValue == kind
+                Button {
+                    withAnimation(.snappy(duration: 0.2)) { selection.wrappedValue = kind }
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: kind.symbol)
+                            .font(.system(size: 10.5, weight: .semibold))
+                        Text(kind.label)
+                            .font(.system(size: 11.5, weight: selected ? .semibold : .medium, design: .rounded))
+                    }
+                    .foregroundStyle(selected ? kind.tint : .secondary)
+                    #if os(iOS)
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 30)
+                    #else
+                    .padding(.horizontal, 9)
+                    .frame(height: 24)
+                    #endif
+                    .background(
+                        selected ? kind.tint.opacity(colorScheme == .dark ? 0.2 : 0.14) : Color.clear,
+                        in: Capsule()
+                    )
+                    .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(3)
+        .background(Color.primary.opacity(colorScheme == .dark ? 0.06 : 0.045), in: Capsule())
+    }
+
+    private func submit(_ suggestion: ActionSuggestion) {
+        guard !suggestion.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        dismissEditor()
+        Task { await actions.add(threadID: threadID, inboxID: inboxID, app: model, suggestion: suggestion) }
+    }
+
+    private func dismissEditor() {
+        titleFocused = false
+        draft = nil
+        withAnimation(.spring(duration: 0.25, bounce: 0.05)) {
+            isAdding = false
         }
     }
 }

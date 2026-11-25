@@ -4,6 +4,12 @@ import SwiftUI
 import AppKit
 #endif
 
+/// Which top-of-email composer is currently open. Only one can be active at a time.
+enum ReaderComposer: Equatable {
+    case note
+    case reminder
+}
+
 struct ThreadDetailView: View {
     @Environment(AppModel.self) private var model
     let threadID: String
@@ -12,9 +18,12 @@ struct ThreadDetailView: View {
     /// False for a page that's only peeking in from the side while you swipe between emails:
     /// it shows the email but doesn't mark it read until you land on it.
     var isActive = true
-    /// The note, reminder, spam and trash buttons live in a floating bar (`ThreadPager`) instead
-    /// of the header, which then only carries the subject and the lane.
+    /// The note, reminder, archive, spam and trash buttons live in a floating bar (`ThreadPager`)
+    /// instead of the header, which then only carries the subject and the lane.
     var actionsInIsland = false
+    /// Shared with `ThreadPager` on iOS so the floating island can toggle composers and show
+    /// which one is active.
+    var externalComposer: Binding<ReaderComposer?>? = nil
     /// On the board, archiving moves on to the next email instead of closing the reader.
     var onArchive: (() -> Void)? = nil
     var onClose: () -> Void
@@ -25,13 +34,56 @@ struct ThreadDetailView: View {
     @State private var loadedFor: (threadID: String, emails: [ThreadEmail])?
     @State private var isLoading = false
     @State private var loadError: String?
-    @State private var addingNote = false
-    @State private var addingReminder = false
+    @State private var localComposer: ReaderComposer?
     @State private var inlineReplyKind: ReplyKind?
     @State private var confirmingUnsubscribe = false
     @State private var isUnsubscribing = false
     @Environment(\.openURL) private var openURL
     @Environment(\.colorScheme) private var colorScheme
+
+    private var activeComposer: ReaderComposer? {
+        externalComposer?.wrappedValue ?? localComposer
+    }
+
+    private func setComposer(_ composer: ReaderComposer?) {
+        withAnimation(.spring(duration: 0.28, bounce: 0.08)) {
+            if let externalComposer {
+                externalComposer.wrappedValue = composer
+            } else {
+                localComposer = composer
+            }
+        }
+    }
+
+    private func toggleComposer(_ composer: ReaderComposer) {
+        setComposer(activeComposer == composer ? nil : composer)
+    }
+
+    private var addingNoteBinding: Binding<Bool> {
+        Binding(
+            get: { activeComposer == .note },
+            set: { open in
+                if open {
+                    setComposer(.note)
+                } else if activeComposer == .note {
+                    setComposer(nil)
+                }
+            }
+        )
+    }
+
+    private var addingReminderBinding: Binding<Bool> {
+        Binding(
+            get: { activeComposer == .reminder },
+            set: { open in
+                if open {
+                    setComposer(.reminder)
+                } else if activeComposer == .reminder {
+                    setComposer(nil)
+                }
+            }
+        )
+    }
 
     /// Available synchronously on frame 1 when messages are prefetched in memory, so opening
     /// the reader slides in with full message cards immediately instead of flashing a spinner.
@@ -77,11 +129,8 @@ struct ThreadDetailView: View {
                 // The note and reminder editors open at the top, wherever you've scrolled to.
                 // Go there once the editor is in place; before that, the keyboard coming up
                 // can leave the view parked halfway down the email.
-                .onChange(of: addingNote) { _, adding in
-                    if adding { showTop(proxy) }
-                }
-                .onChange(of: addingReminder) { _, adding in
-                    if adding { showTop(proxy) }
+                .onChange(of: activeComposer) { _, composer in
+                    if composer != nil { showTop(proxy) }
                 }
             }
             #else
@@ -111,18 +160,18 @@ struct ThreadDetailView: View {
         }
         #endif
         .onChange(of: threadID) {
-            addingNote = false
+            localComposer = nil
             inlineReplyKind = nil
         }
         .onChange(of: model.noteRequest, initial: true) { _, request in
             if request == threadID {
-                addingNote = true
+                setComposer(.note)
                 model.noteRequest = nil
             }
         }
         .onChange(of: model.reminderRequest, initial: true) { _, request in
             if request == threadID {
-                addingReminder = true
+                setComposer(.reminder)
                 model.reminderRequest = nil
             }
         }
@@ -146,10 +195,12 @@ struct ThreadDetailView: View {
             .fill(.primary.opacity(colorScheme == .dark ? 0.07 : 0.08))
             .frame(height: 1)
         if inboxID == nil || inboxID == model.selectedInboxID || model.isUnified {
-            NotesPanel(threadID: threadID, isAdding: $addingNote)
+            NotesPanel(threadID: threadID, isAdding: addingNoteBinding)
+                .transition(.move(edge: .top).combined(with: .opacity))
         }
         if let actionInbox = resolvedInboxID {
-            ActionPanel(threadID: threadID, inboxID: actionInbox, isActive: isActive, isAdding: $addingReminder)
+            ActionPanel(threadID: threadID, inboxID: actionInbox, isActive: isActive, isAdding: addingReminderBinding)
+                .transition(.move(edge: .top).combined(with: .opacity))
         }
 
         if emails.isEmpty && isLoading {
@@ -440,12 +491,16 @@ struct ThreadDetailView: View {
         }
 
         if !actionsInIsland {
-            ReaderPillButton("Note", systemImage: "note.text.badge.plus") { addingNote = true }
-                .help("Add a private note, with files if you like")
+            ReaderPillButton("Note", systemImage: "note.text.badge.plus", emphasized: activeComposer == .note) {
+                toggleComposer(.note)
+            }
+            .help("Add a private note, with files if you like")
 
             if resolvedInboxID != nil {
-                ReaderPillButton("Remind", systemImage: "bell.badge") { addingReminder = true }
-                    .help("Set a reminder or calendar event for this email")
+                ReaderPillButton("To-Do", systemImage: "bell.badge", emphasized: activeComposer == .reminder) {
+                    toggleComposer(.reminder)
+                }
+                .help("Set a reminder or calendar event for this email")
             }
         }
 
@@ -490,12 +545,18 @@ struct ThreadDetailView: View {
         }
 
         if !actionsInIsland {
-            Button("Add Note", systemImage: "note.text.badge.plus") { addingNote = true }
-                .help("Add a private note, with files if you like")
+            Button("Add Note", systemImage: activeComposer == .note ? "note.text" : "note.text.badge.plus") {
+                toggleComposer(.note)
+            }
+            .tint(activeComposer == .note ? .orange : nil)
+            .help("Add a private note, with files if you like")
 
             if resolvedInboxID != nil {
-                Button("Add Reminder", systemImage: "bell.badge") { addingReminder = true }
-                    .help("Set a reminder or calendar event for this email")
+                Button("Add To-Do", systemImage: activeComposer == .reminder ? "bell.badge.fill" : "bell.badge") {
+                    toggleComposer(.reminder)
+                }
+                .tint(activeComposer == .reminder ? .purple : nil)
+                .help("Set a reminder or calendar event for this email")
             }
         }
 

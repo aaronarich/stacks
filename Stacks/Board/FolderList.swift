@@ -62,13 +62,19 @@ struct FolderList: View {
                 }
                 .padding(.horizontal, isCompact ? 12 : 16)
                 .padding(.top, 10)
-                .padding(.bottom, chips.isEmpty ? 6 : 10)
+                .padding(.bottom, chips.isEmpty ? (isCompact ? 2 : 6) : (isCompact ? 6 : 10))
                 .frame(maxWidth: 820)
                 .frame(maxWidth: .infinity)
             }
             if !chips.isEmpty {
-                LaneChips(chips: chips, filter: $lane, noun: noun)
-                    .padding(.top, showFilter ? 0 : 10)
+                LaneChips(
+                    chips: chips,
+                    filter: $lane,
+                    noun: noun,
+                    horizontalPadding: isCompact ? 12 : 20,
+                    bottomPadding: isCompact ? 4 : 12
+                )
+                .padding(.top, showFilter ? 0 : 10)
             }
 
             ScrollView {
@@ -83,7 +89,7 @@ struct FolderList: View {
                     )
                     .containerRelativeFrame([.horizontal, .vertical])
                 } else {
-                    LazyVStack(spacing: 6) {
+                    LazyVStack(spacing: isCompact ? 8 : 6) {
                         ForEach(Array(shown.enumerated()), id: \.element.id) { index, thread in
                             row(thread)
                                 .dealsIn(index: index, isActive: dealing)
@@ -92,7 +98,7 @@ struct FolderList: View {
                         }
                     }
                     .padding(.horizontal, isCompact ? 12 : 16)
-                    .padding(.vertical, isCompact ? 8 : 16)
+                    .padding(.vertical, isCompact ? 10 : 16)
                     .frame(maxWidth: 820)
                     .frame(maxWidth: .infinity)
                     .animation(.spring(duration: 0.5, bounce: 0.28), value: shown.map(\.id))
@@ -180,13 +186,15 @@ struct FolderList: View {
             isCompact: isCompact,
             showsLane: info.lane != nil,
             note: sortedOut ? "Moved by the sorter" : (folder == .sent && !thread.to.isEmpty ? "To \(thread.to.joined(separator: ", "))" : nil),
-            noteHelp: sortedOut ? model.decisions[thread.id]?.reason ?? "" : ""
+            noteHelp: sortedOut ? model.decisions[thread.id]?.reason ?? "" : "",
+            hasAccessory: folder != .sent
         ) {
             if folder != .sent {
                 Button(folder == .spam ? "Not Spam" : "Move to Inbox") {
                     if isOpen { selectedThreadID = nil }
                     Task { await model.unarchive(thread) }
                 }
+                .buttonStyle(.bordered)
                 .controlSize(.small)
                 .fixedSize()
             }

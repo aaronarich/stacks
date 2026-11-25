@@ -1197,6 +1197,7 @@ struct ThreadPager: View {
     let onClose: () -> Void
     @State private var position: String?
     @State private var isSettled = true
+    @State private var activeComposer: ReaderComposer?
 
     var body: some View {
         let currentIndex = ids.firstIndex(of: current) ?? 0
@@ -1206,7 +1207,14 @@ struct ThreadPager: View {
                 ForEach(Array(ids.enumerated()), id: \.element) { index, id in
                     Group {
                         if abs(index - currentIndex) <= 1 {
-                            ThreadDetailView(threadID: id, isActive: id == current, actionsInIsland: true, onArchive: onArchive, onClose: onClose)
+                            ThreadDetailView(
+                                threadID: id,
+                                isActive: id == current,
+                                actionsInIsland: true,
+                                externalComposer: id == current ? $activeComposer : nil,
+                                onArchive: onArchive,
+                                onClose: onClose
+                            )
                         } else {
                             Color.clear
                         }
@@ -1233,6 +1241,7 @@ struct ThreadPager: View {
         .onChange(of: position) { if isSettled { commit() } }
         // The open email changed some other way (trashed, J/K, a search result): go to its page.
         .onChange(of: current) { _, id in
+            activeComposer = nil
             if position != id { withAnimation(.smooth(duration: 0.3)) { position = id } }
         }
         .overlay(alignment: .bottom) { island }
@@ -1243,13 +1252,19 @@ struct ThreadPager: View {
         if let position, position != current, ids.contains(position) { onSelect(position) }
     }
 
-    /// Reply, note, reminder, spam, and trash for the open email right within thumb reach.
-    /// Tap Reply to reply; touch and hold for Reply All or Forward. Trash is the tap; touch and
-    /// hold offers Archive instead.
+    private func toggleComposer(_ composer: ReaderComposer) {
+        withAnimation(.spring(duration: 0.28, bounce: 0.08)) {
+            activeComposer = (activeComposer == composer) ? nil : composer
+        }
+    }
+
+    /// Reply, note, to-do, archive, spam, and trash for the open email right within thumb reach.
+    /// Tap Reply to reply; touch and hold for Reply All or Forward. Tapping Note or To-Do again
+    /// dismisses its composer at the top of the email.
     @ViewBuilder
     private var island: some View {
         let onBoard = model.thread(current)?.folder == .inbox
-        HStack(spacing: 22) {
+        HStack(spacing: 18) {
             Menu {
                 Button("Reply", systemImage: "arrowshape.turn.up.left") {
                     model.replyRequest = ReplyRequest(threadID: current, kind: .reply)
@@ -1266,17 +1281,24 @@ struct ThreadPager: View {
                 model.replyRequest = ReplyRequest(threadID: current, kind: .reply)
             }
 
-            Button("Add Note", systemImage: "note.text.badge.plus") { model.noteRequest = current }
-            Button("Add Reminder", systemImage: "bell.badge") { model.reminderRequest = current }
+            Button {
+                toggleComposer(.note)
+            } label: {
+                Label("Note", systemImage: activeComposer == .note ? "note.text" : "note.text.badge.plus")
+                    .foregroundStyle(activeComposer == .note ? Color.orange : .primary)
+            }
+
+            Button {
+                toggleComposer(.reminder)
+            } label: {
+                Label("To-Do", systemImage: activeComposer == .reminder ? "bell.badge.fill" : "bell.badge")
+                    .foregroundStyle(activeComposer == .reminder ? Color.purple : .primary)
+            }
+
             if onBoard {
+                Button("Archive", systemImage: "archivebox", action: onArchive)
                 Button("Mark as Spam", systemImage: "xmark.bin", action: onSpam)
-                Menu {
-                    Button("Archive", systemImage: "archivebox", action: onArchive)
-                } label: {
-                    Label("Move to Trash", systemImage: "trash")
-                } primaryAction: {
-                    onTrash()
-                }
+                Button("Move to Trash", systemImage: "trash", action: onTrash)
             }
         }
         .labelStyle(.iconOnly)
@@ -1284,8 +1306,8 @@ struct ThreadPager: View {
         // White on the dark glass (black in light mode): the accent blue was too faint to read.
         .tint(.primary)
         .foregroundStyle(.primary)
-        .padding(.horizontal, 26)
-        .padding(.vertical, 14)
+        .padding(.horizontal, 22)
+        .padding(.vertical, 13)
         .glassEffect(.regular.interactive(), in: .capsule)
         .padding(.bottom, 12)
         // Out of the way while you're typing a note or a reminder title.

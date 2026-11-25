@@ -50,7 +50,13 @@ struct NewMailList: View {
             if !chips.isEmpty || !unreadShown.isEmpty {
                 HStack(spacing: 12) {
                     if !chips.isEmpty {
-                        LaneChips(chips: chips, filter: $filter, noun: "new mail")
+                        LaneChips(
+                            chips: chips,
+                            filter: $filter,
+                            noun: "new mail",
+                            horizontalPadding: isCompact ? 12 : 20,
+                            bottomPadding: isCompact ? 4 : 12
+                        )
                     } else {
                         Spacer()
                     }
@@ -120,7 +126,7 @@ struct NewMailList: View {
                 )
                 .containerRelativeFrame([.horizontal, .vertical])
             } else {
-                LazyVStack(spacing: 6) {
+                LazyVStack(spacing: isCompact ? 8 : 6) {
                     ForEach(Array(shown.enumerated()), id: \.element.id) { index, thread in
                         MailRow(
                             thread: thread,
@@ -139,7 +145,7 @@ struct NewMailList: View {
                     }
                 }
                 .padding(.horizontal, isCompact ? 12 : 16)
-                .padding(.vertical, isCompact ? 8 : 16)
+                .padding(.vertical, isCompact ? 10 : 16)
                 .frame(maxWidth: 820)
                 .frame(maxWidth: .infinity)
                 .animation(.spring(duration: 0.5, bounce: 0.28), value: shown.map(\.id))

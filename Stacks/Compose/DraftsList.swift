@@ -40,7 +40,7 @@ struct DraftsList: View {
                 }
                 .padding(.horizontal, isCompact ? 12 : 16)
                 .padding(.top, 10)
-                .padding(.bottom, 6)
+                .padding(.bottom, isCompact ? 2 : 6)
                 .frame(maxWidth: 820)
                 .frame(maxWidth: .infinity)
             }
@@ -77,7 +77,7 @@ struct DraftsList: View {
                         }
                     }
                     .padding(.horizontal, isCompact ? 12 : 16)
-                    .padding(.vertical, isCompact ? 8 : 16)
+                    .padding(.vertical, isCompact ? 10 : 16)
                     .frame(maxWidth: 820)
                     .frame(maxWidth: .infinity)
                 }
