@@ -29,7 +29,7 @@ nonisolated enum LocalStore {
     }
 
     static func saveInboxes(_ inboxes: [Inbox]) {
-        write(inboxes, to: cacheRoot.appending(path: "inboxes.json"))
+        writer.async { write(inboxes, to: cacheRoot.appending(path: "inboxes.json")) }
     }
 
     static func loadBoard(inboxID: String) -> BoardSnapshot? {
@@ -76,7 +76,7 @@ nonisolated enum LocalStore {
     }
 
     static func saveTriageMemory(_ memory: TriageMemory, inboxID: String) {
-        write(memory, to: supportRoot.appending(path: "\(safe(inboxID))/triage.json"))
+        writer.async { write(memory, to: supportRoot.appending(path: "\(safe(inboxID))/triage.json")) }
     }
 
     // MARK: Analytics
@@ -91,8 +91,10 @@ nonisolated enum LocalStore {
 
     /// Removes everything Stacks stored on this device (used when disconnecting).
     static func removeAll() {
-        try? FileManager.default.removeItem(at: cacheRoot)
-        try? FileManager.default.removeItem(at: supportRoot)
+        writer.sync {
+            try? FileManager.default.removeItem(at: cacheRoot)
+            try? FileManager.default.removeItem(at: supportRoot)
+        }
     }
 
     // MARK: - Plumbing

@@ -91,10 +91,15 @@ private struct Beacon: View {
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.scenePhase) private var scenePhase
     /// Goes up each time more mail lands in the lane, which plays the ripple and the nudge.
     @State private var pings = 0
     @State private var swelled = false
     @State private var hovering = false
+
+    private var shouldBreathe: Bool {
+        !reduceMotion && scenePhase == .active && !PowerState.shared.isLowPowerMode
+    }
 
     private struct Ripple {
         var scale = 1.0
@@ -144,9 +149,16 @@ private struct Beacon: View {
         .onChange(of: item.unread) { old, new in
             if new > old, !reduceMotion { pings += 1 }
         }
-        .onAppear {
-            guard !reduceMotion else { return }
-            withAnimation(.easeInOut(duration: 4.2).repeatForever(autoreverses: true)) { swelled = true }
+        .onChange(of: shouldBreathe, initial: true) { _, active in
+            if active {
+                withAnimation(.easeInOut(duration: 4.2).repeatForever(autoreverses: true)) {
+                    swelled = true
+                }
+            } else {
+                withAnimation(.easeOut(duration: 0.25)) {
+                    swelled = false
+                }
+            }
         }
         .help("\(item.unread) new in \(item.title). Click to scroll there.")
         .accessibilityLabel("\(item.title), \(item.unread) new, off screen")

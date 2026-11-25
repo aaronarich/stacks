@@ -27,6 +27,11 @@ final class ActionsModel {
     @ObservationIgnored private let bridge = CalendarBridge()
     @ObservationIgnored private var isScanning = false
     @ObservationIgnored private var isSyncing = false
+    @ObservationIgnored private var lastSyncedAt: Date?
+    @ObservationIgnored private var eventStoreSyncTask: Task<Void, Never>?
+    /// Threads that failed extraction for their current `receivedAt` this session; not retried on
+    /// every background scan (opening the email still allows an explicit attempt).
+    @ObservationIgnored private var failedReads: [String: Date] = [:]
     /// Automatic adds that failed this session (e.g. permission denied); not retried until relaunch.
     @ObservationIgnored private var autoFailed: Set<String> = []
 
@@ -36,9 +41,12 @@ final class ActionsModel {
            let saved = try? JSONDecoder().decode([String: ActionRecord].self, from: data) {
             records = saved
         }
-        // The Reminders/Calendar app (or another device, through iCloud) changed something: catch up.
+        // The Reminders/Calendar app (or another device, through iCloud) changed something: catch up
+        // after a short debounce so bursts of EventKit notifications collapse into one sync.
         NotificationCenter.default.addObserver(forName: .EKEventStoreChanged, object: nil, queue: .main) { [weak self] _ in
-            Task { @MainActor in await self?.syncReminders() }
+            Task { @MainActor [weak self] in
+                self?.scheduleEventStoreSync()
+            }
         }
         #if os(macOS)
         // On macOS, `scenePhase` stays `.active` when switching to Reminders or Calendar on the same
@@ -47,6 +55,21 @@ final class ActionsModel {
             Task { @MainActor in await self?.syncReminders() }
         }
         #endif
+    }
+
+    private func scheduleEventStoreSync() {
+        eventStoreSyncTask?.cancel()
+        eventStoreSyncTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(1))
+            guard !Task.isCancelled, let self else { return }
+            await self.syncReminders(force: true)
+        }
+    }
+
+    /// Cancels deferred sync work when the app moves to the background.
+    func pauseBackgroundWork() {
+        eventStoreSyncTask?.cancel()
+        eventStoreSyncTask = nil
     }
 
     func record(for threadID: String) -> ActionRecord? { records[threadID] }
@@ -62,24 +85,64 @@ final class ActionsModel {
 
     // MARK: Reading mail
 
+    struct ReadOutcome: Sendable {
+        let savedRecord: Bool
+        let usedModel: Bool
+    }
+
     /// Reads recent threads that haven't been read since their last message, one at a time,
-    /// pausing while sorting runs (both use the on-device model). Then applies automatic lanes.
+    /// pausing while sorting runs (both use the on-device model). Steps back in Low Power Mode
+    /// or when the device is warm, and caps per-pass work on iOS so a backlog doesn't burn
+    /// battery in one burst.
     func scan(app: AppModel) async {
         await syncReminders()
-        guard !isScanning, let active = app.selectedInboxID else { return }
+        guard !isScanning, !Task.isCancelled, let active = app.selectedInboxID else { return }
         isScanning = true
         defer { isScanning = false }
 
-        let cutoff = Date.now.addingTimeInterval(-Self.recentWindow)
-        let pending = app.threads.filter { $0.receivedAt >= cutoff && needsReading($0) }
-        for thread in pending {
-            while app.sortProgress != nil, !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(1))
+        if !PowerState.shared.shouldConservePower {
+            let cutoff = Date.now.addingTimeInterval(-Self.recentWindow)
+            let pending = app.threads.filter { thread in
+                thread.receivedAt >= cutoff
+                    && needsReading(thread)
+                    && failedReads[thread.id] != thread.receivedAt
             }
-            guard !Task.isCancelled, active == app.selectedInboxID else { return }
-            guard let owner = app.inboxID(for: thread.id) else { continue }
-            await read(thread, inboxID: owner, app: app)
+
+            #if os(iOS)
+            let maxThreadsPerPass = 20
+            let maxModelRunsPerPass = 8
+            #else
+            let maxThreadsPerPass = Int.max
+            let maxModelRunsPerPass = Int.max
+            #endif
+
+            var threadsChecked = 0
+            var modelRuns = 0
+            var unsavedChanges = 0
+            defer {
+                if unsavedChanges > 0 { save() }
+            }
+
+            for thread in pending {
+                guard threadsChecked < maxThreadsPerPass, modelRuns < maxModelRunsPerPass else { break }
+                while app.sortProgress != nil, !Task.isCancelled, !PowerState.shared.shouldConservePower {
+                    try? await Task.sleep(for: .seconds(1))
+                }
+                guard !Task.isCancelled, !PowerState.shared.shouldConservePower, active == app.selectedInboxID else { return }
+                guard let owner = app.inboxID(for: thread.id) else { continue }
+                let outcome = await read(thread, inboxID: owner, app: app, saveImmediately: false)
+                threadsChecked += 1
+                if outcome.usedModel { modelRuns += 1 }
+                if outcome.savedRecord {
+                    unsavedChanges += 1
+                    if unsavedChanges >= 8 {
+                        save()
+                        unsavedChanges = 0
+                    }
+                }
+            }
         }
+        guard !Task.isCancelled, active == app.selectedInboxID else { return }
         await applyAutomatic(app: app)
         pruneStaleSuggestions(app: app)
     }
@@ -90,34 +153,50 @@ final class ActionsModel {
     }
 
     /// Reads one thread for a dated action. Also runs when you open a thread that hasn't been read.
-    func read(_ thread: ThreadSummary, inboxID: String, app: AppModel) async {
-        guard !working.contains(thread.id) else { return }
+    @discardableResult
+    func read(
+        _ thread: ThreadSummary,
+        inboxID: String,
+        app: AppModel,
+        saveImmediately: Bool = true
+    ) async -> ReadOutcome {
+        guard !working.contains(thread.id) else { return ReadOutcome(savedRecord: false, usedModel: false) }
         working.insert(thread.id)
         defer { working.remove(thread.id) }
 
         do {
             let emails = try await app.emails(in: thread.id, inboxID: inboxID)
-            guard let email = emails.last(where: { $0.direction == "inbound" }) ?? emails.last else { return }
+            guard !Task.isCancelled else { return ReadOutcome(savedRecord: false, usedModel: false) }
+            guard let email = emails.last(where: { $0.direction == "inbound" }) ?? emails.last else {
+                return ReadOutcome(savedRecord: false, usedModel: false)
+            }
             let extractor = ActionExtractor(claudeAPIKey: Keychain.read(.anthropicAPIKey))
-            let suggestion = try await extractor.extract(.init(
+            let result = try await extractor.extractResult(.init(
                 sender: email.from,
                 subject: email.subject ?? thread.subject ?? "",
-                body: EmailText.plain(email),
+                text: email.text,
+                html: email.html,
                 receivedAt: email.receivedAt
             ))
 
+            failedReads.removeValue(forKey: thread.id)
             var record = records[thread.id] ?? ActionRecord(threadStamp: thread.receivedAt)
-            guard !record.isAdded else { return }
-            record.suggestion = suggestion
+            guard !record.isAdded else { return ReadOutcome(savedRecord: false, usedModel: result.usedModel) }
+            record.suggestion = result.suggestion
             record.dismissed = false
             record.threadStamp = thread.receivedAt
             record.inboxID = inboxID
             record.subject = thread.subject
             record.sender = app.senderName(of: thread)
             records[thread.id] = record
-            save()
+            if saveImmediately { save() }
+            return ReadOutcome(savedRecord: true, usedModel: result.usedModel)
+        } catch is CancellationError {
+            return ReadOutcome(savedRecord: false, usedModel: false)
         } catch {
-            // Left unread, so the next pass tries again.
+            // Remember the failure for this timestamp so background scans don't loop on it every refresh.
+            failedReads[thread.id] = thread.receivedAt
+            return ReadOutcome(savedRecord: false, usedModel: true)
         }
     }
 
@@ -269,16 +348,22 @@ final class ActionsModel {
     /// Brings every tracked reminder and calendar event in line with Apple Reminders and Apple
     /// Calendar: done in Reminders marks done here, rescheduled titles/dates update here, and
     /// items deleted in Reminders or Calendar drop out of the tab. Never prompts for permissions.
-    func syncReminders() async {
-        let hasReminders = records.values.contains { $0.reminderID != nil }
-        let hasEvents = records.values.contains { $0.eventID != nil }
-        guard !isSyncing, hasReminders || hasEvents else { return }
+    func syncReminders(force: Bool = false) async {
+        if !force, let lastSyncedAt, Date.now.timeIntervalSince(lastSyncedAt) < 15 { return }
+        let hasReminders = records.values.contains { $0.reminderID != nil && (force || $0.reminderGone != true) }
+        let activeEventIDs = records.values.compactMap { $0.eventGone == true ? nil : $0.eventID }
+        let hasGoneEvents = records.values.contains { $0.eventID != nil && $0.eventGone == true }
+        let shouldSyncEvents = !activeEventIDs.isEmpty || (force && hasGoneEvents)
+        guard !isSyncing, hasReminders || shouldSyncEvents else { return }
         isSyncing = true
-        defer { isSyncing = false }
+        defer {
+            isSyncing = false
+            lastSyncedAt = .now
+        }
 
         var changed = false
 
-        if hasReminders, let states = await CalendarBridge.reminderStates() {
+        if hasReminders, let states = await CalendarBridge.reminderStates(refreshSources: force) {
             let byID = Dictionary(states.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
             let byThread = Dictionary(states.compactMap { state in state.threadID.map { ($0, state) } }, uniquingKeysWith: { first, _ in first })
 
@@ -302,7 +387,11 @@ final class ActionsModel {
             }
         }
 
-        if hasEvents, let events = await CalendarBridge.eventStates() {
+        if shouldSyncEvents, let events = await CalendarBridge.eventStates(
+            trackedIDs: activeEventIDs,
+            allowFullScan: force && hasGoneEvents,
+            refreshSources: force
+        ) {
             let byID = Dictionary(events.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
             let byCalendarItem = Dictionary(events.map { ($0.calendarItemID, $0) }, uniquingKeysWith: { first, _ in first })
             let byThread = Dictionary(events.compactMap { event in event.threadID.map { ($0, event) } }, uniquingKeysWith: { first, _ in first })
@@ -342,11 +431,13 @@ final class ActionsModel {
             save()
         } catch {
             errorMessage = error.localizedDescription
-            Task { await syncReminders() }
+            Task { await syncReminders(force: true) }
         }
     }
 
     // MARK: Storage
+
+    nonisolated private static let writer = DispatchQueue(label: "stacks.actions.writer", qos: .utility)
 
     nonisolated private static var fileURL: URL {
         URL.applicationSupportDirectory.appending(path: "Stacks/actions.json")
@@ -358,7 +449,7 @@ final class ActionsModel {
             for (id, _) in oldest { records[id] = nil }
         }
         let snapshot = records
-        Task.detached(priority: .utility) {
+        Self.writer.async {
             guard let data = try? JSONEncoder().encode(snapshot) else { return }
             try? FileManager.default.createDirectory(at: Self.fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
             try? data.write(to: Self.fileURL, options: .atomic)

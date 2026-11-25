@@ -62,10 +62,18 @@ final class AppModel {
     }
 
     private(set) var hasResendKey: Bool
-    private(set) var inboxes: [Inbox] = []
-    private(set) var selectedInboxID: String?
-    private(set) var labels: [InboxLabel] = []
-    private(set) var threads: [ThreadSummary] = []
+    private(set) var inboxes: [Inbox] = [] {
+        didSet { invalidateLaneCache() }
+    }
+    private(set) var selectedInboxID: String? {
+        didSet { invalidateLaneCache() }
+    }
+    private(set) var labels: [InboxLabel] = [] {
+        didSet { invalidateLaneCache() }
+    }
+    private(set) var threads: [ThreadSummary] = [] {
+        didSet { invalidateThreadCache() }
+    }
     private(set) var isRefreshing = false
     private(set) var lastRefreshed: Date?
     var errorMessage: String? {
@@ -113,7 +121,9 @@ final class AppModel {
     private(set) var stats = MailStats()
 
     /// Your merges and notes for the open inbox.
-    private(set) var annotations = Annotations()
+    private(set) var annotations = Annotations() {
+        didSet { invalidateMergeDependentCaches() }
+    }
 
     /// Threads opened from search that aren't on the board, so the reader can show and act on them.
     private(set) var offBoard: [String: ThreadSummary] = [:]
@@ -123,7 +133,9 @@ final class AppModel {
     /// Moves of note files (aside on delete, back on undo), in the order they were asked for.
     @ObservationIgnored private var noteFileWork: Task<Void, Never>?
 
-    private var laneSettings = LaneSettings()
+    private var laneSettings = LaneSettings() {
+        didSet { invalidateLaneCache() }
+    }
     @ObservationIgnored private var triageMemory = TriageMemory()
     @ObservationIgnored private var client: ResendClient?
     /// Senders' names by address ("vsco@customer.vsco.co" → "VSCO"). Resend's thread list only
@@ -132,7 +144,38 @@ final class AppModel {
     /// Messages already read from disk or Resend this run, keyed by inbox and thread, so opening
     /// an email is instant. Filled ahead of time by `prefetchEmails`.
     @ObservationIgnored private var emailMemory: [String: CachedThreadEmails] = [:]
+    @ObservationIgnored private var inFlightEmails: [String: Task<[ThreadEmail], Error>] = [:]
     @ObservationIgnored private var prefetchTask: Task<Void, Never>?
+    @ObservationIgnored private var autoSortTask: Task<Void, Never>?
+    @ObservationIgnored private var senderNamesSaveTask: Task<Void, Never>?
+    @ObservationIgnored private var pendingSenderNamesSave: (inboxID: String, names: [String: String])?
+
+    // Derived board caches (cleared via `didSet` whenever underlying inputs mutate).
+    @ObservationIgnored private var cachedLanes: [Lane]?
+    @ObservationIgnored private var cachedLanesByID: [String: Lane]?
+    @ObservationIgnored private var cachedLabelToLaneID: [String: String]?
+    @ObservationIgnored private var cachedThreadsByColumn: [Column: [ThreadSummary]]?
+    @ObservationIgnored private var cachedUnreadCards: [ThreadSummary]?
+    @ObservationIgnored private var cachedThreadsByID: [String: ThreadSummary]?
+
+    private func invalidateLaneCache() {
+        cachedLanes = nil
+        cachedLanesByID = nil
+        cachedLabelToLaneID = nil
+        cachedThreadsByColumn = nil
+        cachedUnreadCards = nil
+    }
+
+    private func invalidateThreadCache() {
+        cachedThreadsByColumn = nil
+        cachedUnreadCards = nil
+        cachedThreadsByID = nil
+    }
+
+    private func invalidateMergeDependentCaches() {
+        cachedThreadsByColumn = nil
+        cachedUnreadCards = nil
+    }
 
     // MARK: Unified ("All Inboxes") ownership maps
 
@@ -142,7 +185,9 @@ final class AppModel {
     private(set) var draftInboxID: [String: String] = [:]
     /// Each inbox's raw Resend labels in unified mode, so moves map merged lane names back to the
     /// thread's own inbox label ID.
-    private(set) var labelsByInbox: [String: [InboxLabel]] = [:]
+    private(set) var labelsByInbox: [String: [InboxLabel]] = [:] {
+        didSet { invalidateLaneCache() }
+    }
     /// Per-inbox annotations when in unified mode, so notes still save under the right inbox.
     private var annotationsByInbox: [String: Annotations] = [:]
 
@@ -384,6 +429,9 @@ final class AppModel {
     /// Maps every raw Resend label ID to its lane ID (identity in single-inbox mode; canonical
     /// name-based ID in unified mode so matching lanes across mailboxes share one column).
     private var labelToLaneID: [String: String] {
+        // Touch tracked inputs so @Observable still records the dependency on cache hits.
+        _ = (selectedInboxID, inboxes.isEmpty, labels.isEmpty)
+        if let cached = cachedLabelToLaneID { return cached }
         var map: [String: String] = [:]
         if isUnified {
             for label in labels where !label.name.lowercased().hasPrefix(Self.reservedLabelPrefix) {
@@ -394,10 +442,15 @@ final class AppModel {
                 map[label.id] = label.id
             }
         }
+        cachedLabelToLaneID = map
         return map
     }
 
     var lanes: [Lane] {
+        _ = (selectedInboxID, inboxes.isEmpty, labels.isEmpty, labelsByInbox.isEmpty, laneSettings.order.isEmpty)
+        if let cached = cachedLanes { return cached }
+
+        let computed: [Lane]
         if isUnified {
             var seen = Set<String>()
             var grouped: [Lane] = []
@@ -420,22 +473,29 @@ final class AppModel {
                 }
             }
             let unifiedOrder = laneSettings.order
-            if unifiedOrder.isEmpty { return grouped }
-            return grouped.sorted { a, b in
-                let ia = unifiedOrder.firstIndex(of: a.id) ?? .max
-                let ib = unifiedOrder.firstIndex(of: b.id) ?? .max
-                return ia != ib ? ia < ib : false
+            if unifiedOrder.isEmpty {
+                computed = grouped
+            } else {
+                computed = grouped.sorted { a, b in
+                    let ia = unifiedOrder.firstIndex(of: a.id) ?? .max
+                    let ib = unifiedOrder.firstIndex(of: b.id) ?? .max
+                    return ia != ib ? ia < ib : false
+                }
             }
+        } else {
+            let order = laneSettings.order
+            computed = labels
+                .filter { !$0.name.lowercased().hasPrefix(Self.reservedLabelPrefix) }
+                .sorted { a, b in
+                    let ia = order.firstIndex(of: a.id) ?? .max
+                    let ib = order.firstIndex(of: b.id) ?? .max
+                    return ia != ib ? ia < ib : a.createdAt < b.createdAt
+                }
+                .map { Lane(id: $0.id, name: $0.name, colorHex: $0.color, description: laneSettings.descriptions[$0.id] ?? "") }
         }
-        let order = laneSettings.order
-        return labels
-            .filter { !$0.name.lowercased().hasPrefix(Self.reservedLabelPrefix) }
-            .sorted { a, b in
-                let ia = order.firstIndex(of: a.id) ?? .max
-                let ib = order.firstIndex(of: b.id) ?? .max
-                return ia != ib ? ia < ib : a.createdAt < b.createdAt
-            }
-            .map { Lane(id: $0.id, name: $0.name, colorHex: $0.color, description: laneSettings.descriptions[$0.id] ?? "") }
+        cachedLanes = computed
+        cachedLanesByID = Dictionary(computed.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        return computed
     }
 
     var columns: [Column] { [.inbox] + lanes.map { .lane($0.id) } }
@@ -449,18 +509,21 @@ final class AppModel {
     }
 
     var hasUnsortedMail: Bool {
-        if annotations.merges.isEmpty {
-            let map = labelToLaneID
-            return threads.contains { thread in !thread.labels.contains { map[$0.id] != nil } }
-        }
-        return !threads(in: .inbox).isEmpty
+        !threads(in: .inbox).isEmpty
     }
 
-    func lane(_ id: String) -> Lane? { lanes.first { $0.id == id } }
+    func lane(_ id: String) -> Lane? {
+        _ = lanes
+        return cachedLanesByID?[id]
+    }
 
     /// A thread on the board, or one opened from search that isn't on it (archived mail).
     func thread(_ id: String) -> ThreadSummary? {
-        if let onBoard = threads.first(where: { $0.id == id }) { return onBoard }
+        _ = threads.isEmpty
+        if cachedThreadsByID == nil {
+            cachedThreadsByID = Dictionary(threads.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        }
+        if let onBoard = cachedThreadsByID?[id] { return onBoard }
         if let opened = offBoard[id] { return opened }
         for list in folderThreads.values {
             if let found = list.first(where: { $0.id == id }) { return found }
@@ -468,39 +531,63 @@ final class AppModel {
         return nil
     }
 
+    /// Partitions every board thread into its column(s) in a single pass, resolving merged groups
+    /// once so SwiftUI redraws don't rescan `threads` for every column and card.
+    private func threadsByColumnMap() -> [Column: [ThreadSummary]] {
+        let map = labelToLaneID
+        _ = (threads.isEmpty, annotations.merges.isEmpty)
+        if let cached = cachedThreadsByColumn { return cached }
+
+        var buckets: [Column: [ThreadSummary]] = [:]
+        let hasMerges = !annotations.merges.isEmpty
+        var cardFor: [String: String] = [:]
+        var unreadGroups = Set<String>()
+        if hasMerges {
+            // `threads` is newest first, so the first member seen is the group's card.
+            for thread in threads {
+                guard let group = annotations.group(containing: thread.id) else { continue }
+                if cardFor[group.id] == nil { cardFor[group.id] = thread.id }
+                if !thread.read { unreadGroups.insert(group.id) }
+            }
+        }
+
+        for thread in threads {
+            var card = thread
+            if hasMerges, let group = annotations.group(containing: thread.id) {
+                guard cardFor[group.id] == thread.id else { continue }
+                card.read = !unreadGroups.contains(group.id)
+            }
+            var placed = false
+            var seenLanes = Set<String>()
+            for label in thread.labels {
+                if let laneID = map[label.id], seenLanes.insert(laneID).inserted {
+                    buckets[.lane(laneID), default: []].append(card)
+                    placed = true
+                }
+            }
+            if !placed {
+                buckets[.inbox, default: []].append(card)
+            }
+        }
+
+        cachedThreadsByColumn = buckets
+        return buckets
+    }
+
     /// The cards in a column. A merged group shows as one card: its most recently active thread,
     /// unread if any thread in the group is.
     func threads(in column: Column) -> [ThreadSummary] {
-        let map = labelToLaneID
-        let matching: [ThreadSummary]
-        switch column {
-        case .inbox:
-            matching = threads.filter { thread in !thread.labels.contains { map[$0.id] != nil } }
-        case .lane(let laneID):
-            matching = threads.filter { thread in thread.labels.contains { map[$0.id] == laneID } }
-        }
-        guard !annotations.merges.isEmpty else { return matching }
-
-        // `threads` is newest first, so the first member seen is the group's card.
-        var cardFor: [String: String] = [:]
-        var unreadGroups = Set<String>()
-        for thread in threads {
-            guard let group = annotations.group(containing: thread.id) else { continue }
-            if cardFor[group.id] == nil { cardFor[group.id] = thread.id }
-            if !thread.read { unreadGroups.insert(group.id) }
-        }
-        return matching.compactMap { thread in
-            guard let group = annotations.group(containing: thread.id) else { return thread }
-            guard cardFor[group.id] == thread.id else { return nil }
-            var card = thread
-            card.read = !unreadGroups.contains(group.id)
-            return card
-        }
+        threadsByColumnMap()[column] ?? []
     }
 
     /// The cards on the board that hold unread mail, across every lane.
     var unreadCards: [ThreadSummary] {
-        columns.flatMap { threads(in: $0) }.filter { !$0.read }
+        let buckets = threadsByColumnMap()
+        let cols = columns
+        if let cached = cachedUnreadCards { return cached }
+        let unread = cols.flatMap { buckets[$0] ?? [] }.filter { !$0.read }
+        cachedUnreadCards = unread
+        return unread
     }
 
     /// Who put this thread where it is, for the New tab: the sorter that filed it, or "Left for
@@ -764,6 +851,14 @@ final class AppModel {
         annotationsByInbox = [:]
         offBoard = [:]
         prefetchTask?.cancel()
+        prefetchTask = nil
+        autoSortTask?.cancel()
+        autoSortTask = nil
+        senderNamesSaveTask?.cancel()
+        senderNamesSaveTask = nil
+        pendingSenderNamesSave = nil
+        for task in inFlightEmails.values { task.cancel() }
+        inFlightEmails = [:]
         emailMemory = [:]
         senderNames = [:]
         history.clear()
@@ -772,6 +867,7 @@ final class AppModel {
 
     func selectInbox(_ id: String?) {
         guard id != selectedInboxID else { return }
+        flushPendingSenderNames()
         selectedInboxID = id
         UserDefaults.standard.set(id, forKey: Self.selectedInboxKey)
         laneSettings = id.map(LaneSettingsStore.load(inboxID:)) ?? LaneSettings()
@@ -784,6 +880,25 @@ final class AppModel {
     func switchInbox(to id: String) async {
         selectInbox(id)
         await refresh()
+    }
+
+    /// Refreshes only when no refresh is already running and the last successful refresh is older
+    /// than `minimumAge`. Used for lifecycle and timer triggers so brief focus changes or launch
+    /// races don't fire redundant network passes.
+    func refreshIfStale(minimumAge: TimeInterval) async {
+        guard !isRefreshing else { return }
+        if let lastRefreshed, Date.now.timeIntervalSince(lastRefreshed) < minimumAge { return }
+        await refresh()
+    }
+
+    /// Cancels speculative prefetching and automatic background sorting when the app moves to the
+    /// background, flushing any coalesced disk writes first.
+    func pauseBackgroundWork() {
+        prefetchTask?.cancel()
+        prefetchTask = nil
+        autoSortTask?.cancel()
+        autoSortTask = nil
+        flushPendingSenderNames()
     }
 
     /// If a refresh is requested while one is running (e.g. you switch inboxes mid-load),
@@ -952,6 +1067,7 @@ final class AppModel {
             }
         }
         prefetchEmails(inboxID: inboxID)
+        let previousHandled = triageMemory.handled
         if triageMemory.handled == nil {
             // First refresh on this device: mail already sitting in Inbox is the backlog, not new
             // mail. Leave it for "Sort Inbox" instead of sorting hundreds of threads unasked.
@@ -959,7 +1075,9 @@ final class AppModel {
         } else {
             triageMemory.handled?.formIntersection(loaded)
         }
-        saveTriageMemory()
+        if triageMemory.handled != previousHandled {
+            saveTriageMemory()
+        }
 
         if !isUnified {
             Task.detached(priority: .utility) {
@@ -967,7 +1085,8 @@ final class AppModel {
             }
         }
         if autoSortEnabled {
-            Task { await sortNewMail() }
+            autoSortTask?.cancel()
+            autoSortTask = Task { await sortNewMail() }
         }
         Task { await expireOldMail() }
     }
@@ -1002,7 +1121,29 @@ final class AppModel {
         }
         guard names != senderNames else { return }
         senderNames = names
-        LocalStore.saveSenderNames(names, inboxID: inboxID)
+        scheduleSenderNamesSave(names, inboxID: inboxID)
+    }
+
+    /// Coalesces rapid sender-name discoveries during prefetching into a single disk write.
+    private func scheduleSenderNamesSave(_ names: [String: String], inboxID: String) {
+        if let pending = pendingSenderNamesSave, pending.inboxID != inboxID {
+            LocalStore.saveSenderNames(pending.names, inboxID: pending.inboxID)
+        }
+        pendingSenderNamesSave = (inboxID, names)
+        senderNamesSaveTask?.cancel()
+        senderNamesSaveTask = Task(priority: .utility) { [weak self] in
+            try? await Task.sleep(for: .seconds(1.5))
+            guard !Task.isCancelled else { return }
+            self?.flushPendingSenderNames()
+        }
+    }
+
+    private func flushPendingSenderNames() {
+        senderNamesSaveTask?.cancel()
+        senderNamesSaveTask = nil
+        guard let pending = pendingSenderNamesSave else { return }
+        pendingSenderNamesSave = nil
+        LocalStore.saveSenderNames(pending.names, inboxID: pending.inboxID)
     }
 
     /// A thread's messages if they're already in memory and current: no waiting, no spinner.
@@ -1017,51 +1158,128 @@ final class AppModel {
         return all.isEmpty ? nil : all.sorted { $0.receivedAt < $1.receivedAt }
     }
 
-    /// Loads every board thread's messages in the background after a refresh (from disk when
-    /// they're saved, otherwise from Resend), newest first, so nothing waits on the network when
-    /// you open it. Only Resend is contacted: no images are fetched, so no sender sees anything.
+    /// Loads likely-to-be-opened board threads in the background after a refresh (from disk when
+    /// saved, otherwise from Resend), unread first then newest, so opening mail feels instant
+    /// without draining iOS battery over hundreds of older threads. Only Resend is contacted: no
+    /// remote images are fetched, so no sender sees anything.
     private func prefetchEmails(inboxID: String) {
         prefetchTask?.cancel()
-        let ids: [(threadID: String, ownerID: String)] = threads.compactMap { thread in
+        #if os(iOS)
+        guard !PowerState.shared.shouldConservePower else { return }
+        #endif
+
+        let prioritized = threads.filter { !$0.read } + threads.filter(\.read)
+        let maxPrefetch: Int
+        let maxWarmImages: Int
+        let maxConcurrency: Int
+        #if os(iOS)
+        maxPrefetch = 25
+        maxWarmImages = 10
+        maxConcurrency = 2
+        #else
+        maxPrefetch = prioritized.count
+        maxWarmImages = 40
+        maxConcurrency = 3
+        #endif
+
+        var items: [(threadID: String, ownerID: String, warmImages: Bool)] = []
+        items.reserveCapacity(min(prioritized.count, maxPrefetch))
+        for thread in prioritized {
+            guard items.count < maxPrefetch else { break }
             let owner = isUnified ? (threadInboxID[thread.id] ?? "") : inboxID
-            guard !owner.isEmpty, emailMemory["\(owner)/\(thread.id)"] == nil else { return nil }
-            return (thread.id, owner)
+            guard !owner.isEmpty, emailMemory["\(owner)/\(thread.id)"] == nil else { continue }
+            items.append((thread.id, owner, items.count < maxWarmImages))
         }
-        guard !ids.isEmpty else { return }
-        prefetchTask = Task { [weak self] in
+        guard !items.isEmpty else { return }
+
+        prefetchTask = Task(priority: .utility) { [weak self] in
             // A few at a time: well under Resend's 10 requests a second, and room for your own clicks.
             await withTaskGroup(of: Void.self) { group in
-                var next = ids.makeIterator()
+                var next = items.makeIterator()
                 func start() {
-                    guard let pair = next.next() else { return }
+                    guard let item = next.next() else { return }
                     group.addTask { [weak self] in
                         guard !Task.isCancelled, let self, await self.selectedInboxID == inboxID else { return }
-                        if let loaded = try? await self.emailsOfOne(pair.threadID, inboxID: pair.ownerID) {
+                        #if os(iOS)
+                        if await PowerState.shared.shouldConservePower { return }
+                        #endif
+                        if let loaded = try? await self.emailsOfOne(item.threadID, inboxID: item.ownerID, diskPriority: .utility), item.warmImages {
                             for email in loaded {
+                                guard !Task.isCancelled else { return }
                                 await PrivateImageLoader.warmFromDisk(key: email.id)
                             }
                         }
                     }
                 }
-                for _ in 0..<3 { start() }
+                for _ in 0..<maxConcurrency { start() }
                 while await group.next() != nil {
                     if Task.isCancelled { break }
+                    #if os(iOS)
+                    if PowerState.shared.shouldConservePower { break }
+                    #endif
                     start()
                 }
             }
         }
     }
 
-    private func emailsOfOne(_ threadID: String, inboxID: String?, forceRefresh: Bool = false) async throws -> [ThreadEmail] {
+    private func emailsOfOne(
+        _ threadID: String,
+        inboxID: String?,
+        forceRefresh: Bool = false,
+        diskPriority: TaskPriority = .userInitiated
+    ) async throws -> [ThreadEmail] {
         guard let client, let inboxID = inboxID ?? self.inboxID(for: threadID) else { return [] }
         let key = "\(inboxID)/\(threadID)"
         let summary = (inboxID == selectedInboxID || isUnified) ? thread(threadID) : nil
         if !forceRefresh, let held = emailMemory[key], let summary, held.matches(summary) { return held.emails }
+
+        if forceRefresh {
+            return try await loadEmailsOfOne(
+                client: client,
+                threadID: threadID,
+                inboxID: inboxID,
+                key: key,
+                summary: summary,
+                forceRefresh: true,
+                diskPriority: diskPriority
+            )
+        }
+
+        // Deduplicate concurrent fetches from prefetching, action scanning, and the reader.
+        if let existing = inFlightEmails[key] {
+            return try await existing.value
+        }
+        let task = Task<[ThreadEmail], Error> {
+            try await self.loadEmailsOfOne(
+                client: client,
+                threadID: threadID,
+                inboxID: inboxID,
+                key: key,
+                summary: summary,
+                forceRefresh: false,
+                diskPriority: diskPriority
+            )
+        }
+        inFlightEmails[key] = task
+        defer { inFlightEmails.removeValue(forKey: key) }
+        return try await task.value
+    }
+
+    private func loadEmailsOfOne(
+        client: ResendClient,
+        threadID: String,
+        inboxID: String,
+        key: String,
+        summary: ThreadSummary?,
+        forceRefresh: Bool,
+        diskPriority: TaskPriority
+    ) async throws -> [ThreadEmail] {
         // Decoding a saved thread can take a moment for long HTML; keep it off the main thread.
         let cached: CachedThreadEmails? = if forceRefresh {
             nil
         } else {
-            await Task.detached(priority: .userInitiated) {
+            await Task.detached(priority: diskPriority) {
                 LocalStore.loadThreadEmails(inboxID: inboxID, threadID: threadID)
             }.value
         }
@@ -1986,8 +2204,13 @@ final class AppModel {
                 } else if modelProblem != nil {
                     needsModel += 1
                     continue
+                } else if !announce && PowerState.shared.isThermallyConstrained {
+                    // Wait until the device cools down before running automatic LLM triage;
+                    // known senders above still sort instantly with zero model cost.
+                    continue
                 } else {
                     let emails = try await emails(in: thread.id, inboxID: self.inboxID(for: thread.id))
+                    guard !Task.isCancelled else { break }
                     guard let email = emails.last(where: { $0.direction == "inbound" }) ?? emails.last else { continue }
                     let sender = EmailAddress(parsing: email.from).address
                     let precedents = triageMemory.examples(relevantTo: sender, validLanes: laneIDs, limit: 12).map { example in
@@ -1997,8 +2220,12 @@ final class AppModel {
                             laneName: example.laneID.flatMap { id in currentLanes.first { $0.id == id }?.name }
                         )
                     }
+                    let plainBody = await Task.detached(priority: .utility) {
+                        EmailText.plain(email)
+                    }.value
+                    guard !Task.isCancelled else { break }
                     decision = try await engine.classify(
-                        TriageCandidate(sender: email.from, subject: email.subject ?? thread.subject ?? "", body: EmailText.plain(email)),
+                        TriageCandidate(sender: email.from, subject: email.subject ?? thread.subject ?? "", body: plainBody),
                         precedents: precedents
                     )
                 }
@@ -2039,6 +2266,8 @@ final class AppModel {
                     stats.sorts[thread.id] = record
                     if record.moved { movedRecords[thread.id] = record }
                 }
+            } catch is CancellationError {
+                break
             } catch {
                 // Not marked as handled, so the next refresh tries again.
                 failures.append("\(thread.subject ?? "A message"): \(error.localizedDescription)")

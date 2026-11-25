@@ -188,7 +188,7 @@ struct TodoBoard: View {
                     .refreshable {
                         await model.refresh()
                         actions.pruneStaleSuggestions(app: model)
-                        await actions.syncReminders()
+                        await actions.syncReminders(force: true)
                     }
                     .tag(stage)
                 }
@@ -279,7 +279,7 @@ struct TodoBoard: View {
             .refreshable {
                 await model.refresh()
                 actions.pruneStaleSuggestions(app: model)
-                await actions.syncReminders()
+                await actions.syncReminders(force: true)
             }
             #endif
             .overlay {

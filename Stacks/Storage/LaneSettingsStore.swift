@@ -39,15 +39,24 @@ nonisolated struct LaneSettings: Codable, Hashable, Sendable {
 }
 
 enum LaneSettingsStore {
+    private static var cache: [String: LaneSettings] = [:]
     private static func key(_ inboxID: String) -> String { "laneSettings.\(inboxID)" }
 
     static func load(inboxID: String) -> LaneSettings {
-        guard let data = UserDefaults.standard.data(forKey: key(inboxID)),
-              let settings = try? JSONDecoder().decode(LaneSettings.self, from: data) else { return LaneSettings() }
-        return settings
+        if let cached = cache[inboxID] { return cached }
+        let loaded: LaneSettings
+        if let data = UserDefaults.standard.data(forKey: key(inboxID)),
+           let settings = try? JSONDecoder().decode(LaneSettings.self, from: data) {
+            loaded = settings
+        } else {
+            loaded = LaneSettings()
+        }
+        cache[inboxID] = loaded
+        return loaded
     }
 
     static func save(_ settings: LaneSettings, inboxID: String) {
+        cache[inboxID] = settings
         guard let data = try? JSONEncoder().encode(settings) else { return }
         UserDefaults.standard.set(data, forKey: key(inboxID))
     }

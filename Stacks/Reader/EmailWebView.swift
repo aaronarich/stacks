@@ -38,16 +38,20 @@ struct EmailWebView {
         warmView = view
     }
 
+    /// Drops the idle warm-up view (when backgrounding on iOS or once a real email view exists)
+    /// so WebKit doesn't hold an extra blank page in memory.
+    static func releaseWarmView() {
+        warmView = nil
+    }
+
     private func makeWebView(_ coordinator: Coordinator) -> WKWebView {
+        // The real view now shares `dataStore` and keeps WebKit warm; no need to retain the stub.
+        Self.warmView = nil
         let configuration = Self.makeConfiguration()
         let webView = FittingWebView(frame: .zero, configuration: configuration)
         webView.navigationDelegate = coordinator
         webView.onWidthChange = { [weak coordinator] in
-            coordinator?.measure()
-            Task { @MainActor [weak coordinator] in
-                try? await Task.sleep(for: .milliseconds(250))
-                coordinator?.measure()
-            }
+            coordinator?.handleWidthChange()
         }
         coordinator.webView = webView
         #if os(iOS)
@@ -107,8 +111,10 @@ struct EmailWebView {
         var zoom = 1.0
         weak var webView: WKWebView?
         private var remeasureTask: Task<Void, Never>?
+        private var widthMeasureTask: Task<Void, Never>?
         #if os(iOS)
         private var contentSizeObservation: NSKeyValueObservation?
+        private var scrollMeasureTask: Task<Void, Never>?
         private var lastObservedScrollHeight: CGFloat = 0
 
         func observeScrollContentSize(of webView: WKWebView) {
@@ -117,16 +123,35 @@ struct EmailWebView {
                 Task { @MainActor [weak self] in
                     guard let self, abs(newHeight - self.lastObservedScrollHeight) > 2 else { return }
                     self.lastObservedScrollHeight = newHeight
-                    self.measure()
+                    self.scrollMeasureTask?.cancel()
+                    self.scrollMeasureTask = Task { [weak self] in
+                        try? await Task.sleep(for: .milliseconds(60))
+                        guard !Task.isCancelled else { return }
+                        self?.measure()
+                    }
                 }
             }
         }
         #endif
 
+        func handleWidthChange() {
+            measure()
+            widthMeasureTask?.cancel()
+            widthMeasureTask = Task { [weak self] in
+                try? await Task.sleep(for: .milliseconds(250))
+                guard !Task.isCancelled else { return }
+                self?.measure()
+            }
+        }
+
         func cancelPendingMeasurements() {
             remeasureTask?.cancel()
             remeasureTask = nil
+            widthMeasureTask?.cancel()
+            widthMeasureTask = nil
             #if os(iOS)
+            scrollMeasureTask?.cancel()
+            scrollMeasureTask = nil
             lastObservedScrollHeight = 0
             #endif
         }
@@ -220,14 +245,13 @@ struct EmailWebView {
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
             measure()
             measureAfterImagesDecode()
-            // Re-check as late layout, web fonts, and large base64 images finish settling on mobile.
+            // One short safety re-check for late CSS/font layout; image decode callbacks and
+            // scrollView.contentSize KVO catch any further size shifts without multi-second polling.
             remeasureTask?.cancel()
             remeasureTask = Task { [weak self] in
-                for delay in [150, 450, 1100, 2200] {
-                    try? await Task.sleep(for: .milliseconds(delay))
-                    guard !Task.isCancelled else { return }
-                    self?.measure()
-                }
+                try? await Task.sleep(for: .milliseconds(400))
+                guard !Task.isCancelled else { return }
+                self?.measure()
             }
         }
 

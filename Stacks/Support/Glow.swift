@@ -64,13 +64,23 @@ private struct AuroraBorder<S: InsettableShape>: ViewModifier {
     let shape: S
     let isActive: Bool
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.scenePhase) private var scenePhase
+
+    private static var frameInterval: Double {
+        #if os(iOS)
+        1.0 / 30
+        #else
+        1.0 / 60
+        #endif
+    }
 
     func body(content: Content) -> some View {
+        let paused = reduceMotion || scenePhase != .active || PowerState.shared.isLowPowerMode
         content
             .overlay {
                 if isActive {
-                    TimelineView(.animation(minimumInterval: 1.0 / 60, paused: reduceMotion)) { timeline in
-                        let time = reduceMotion ? 0 : timeline.date.timeIntervalSinceReferenceDate
+                    TimelineView(.animation(minimumInterval: Self.frameInterval, paused: paused)) { timeline in
+                        let time = paused ? 0 : timeline.date.timeIntervalSinceReferenceDate
                         let gradient = AngularGradient(stops: Aurora.stops, center: .center, angle: .degrees(time * 110))
                         ZStack {
                             shape.strokeBorder(gradient, lineWidth: 5).blur(radius: 6).opacity(0.7)
@@ -89,13 +99,22 @@ private struct AuroraBorder<S: InsettableShape>: ViewModifier {
 private struct Shimmer: ViewModifier {
     let isActive: Bool
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.scenePhase) private var scenePhase
+
+    private static var frameInterval: Double {
+        #if os(iOS)
+        1.0 / 30
+        #else
+        1.0 / 60
+        #endif
+    }
 
     func body(content: Content) -> some View {
-        if isActive, !reduceMotion {
+        if isActive, !reduceMotion, scenePhase == .active, !PowerState.shared.isLowPowerMode {
             content
                 .opacity(0.5)
                 .overlay {
-                    TimelineView(.animation(minimumInterval: 1.0 / 60)) { timeline in
+                    TimelineView(.animation(minimumInterval: Self.frameInterval)) { timeline in
                         // One pass every 2.4 seconds, with a rest between passes.
                         let cycle = timeline.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: 2.4) / 1.7
                         let phase = min(1, cycle)
@@ -121,13 +140,35 @@ private struct BreathingGlow: ViewModifier {
     let color: Color
     @State private var swelled = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.scenePhase) private var scenePhase
+
+    private var shouldBreathe: Bool {
+        !reduceMotion && scenePhase == .active && !PowerState.shared.isLowPowerMode
+    }
 
     func body(content: Content) -> some View {
+        // Animate scale and opacity on a fixed-radius blurred copy instead of animating
+        // `.shadow(radius:)`, which forces Core Animation to re-blur every frame.
         content
-            .shadow(color: color.opacity(swelled ? 0.55 : 0.25), radius: swelled ? 14 : 7)
-            .onAppear {
-                guard !reduceMotion else { return }
-                withAnimation(.easeInOut(duration: 2.6).repeatForever(autoreverses: true)) { swelled = true }
+            .background {
+                content
+                    .foregroundStyle(color)
+                    .blur(radius: 10)
+                    .scaleEffect(swelled ? 1.16 : 0.92)
+                    .opacity(swelled ? 0.62 : 0.26)
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+            }
+            .onChange(of: shouldBreathe, initial: true) { _, active in
+                if active {
+                    withAnimation(.easeInOut(duration: 2.6).repeatForever(autoreverses: true)) {
+                        swelled = true
+                    }
+                } else {
+                    withAnimation(.easeOut(duration: 0.25)) {
+                        swelled = false
+                    }
+                }
             }
     }
 }

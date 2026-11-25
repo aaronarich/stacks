@@ -102,6 +102,7 @@ nonisolated struct TriageEngine: Sendable {
         return "Can't sort: \(why), and there's no Claude API key in Settings."
     }
 
+    @concurrent
     func classify(_ candidate: TriageCandidate, precedents: [TriagePrecedent] = []) async throws -> TriageDecision {
         var onDeviceResult: TriageDecision?
         var onDeviceError: Error?

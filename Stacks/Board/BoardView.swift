@@ -62,6 +62,11 @@ struct BoardView: View {
         case thread(String), archive(String)
     }
 
+    private struct ScanSchedule: Equatable {
+        let refreshed: Date?
+        let isActive: Bool
+    }
+
     private var openItem: ReaderItem? {
         if let selectedArchiveID { .archive(selectedArchiveID) } else { selectedThreadID.map(ReaderItem.thread) }
     }
@@ -164,12 +169,20 @@ struct BoardView: View {
                     #endif
                 }
                 .task {
-                    EmailWebView.warmUp()
                     Task.detached(priority: .background) {
                         PrivateImageLoader.pruneCacheIfNeeded()
                         AppModel.pruneAttachmentCache()
                     }
                     if FeatureFlags.icloudArchive { await archive.refreshCount() }
+                    #if os(iOS)
+                    // Wait briefly so quick glance-and-lock phone checks don't spawn WebKit helper processes.
+                    guard !PowerState.shared.isLowPowerMode else { return }
+                    try? await Task.sleep(for: .seconds(1.5))
+                    guard !Task.isCancelled, scenePhase == .active, !PowerState.shared.isLowPowerMode else { return }
+                    EmailWebView.warmUp()
+                    #else
+                    EmailWebView.warmUp()
+                    #endif
                 }
                 .mailShortcuts(
                     isEnabled: (selectedThreadID != nil || !selection.isEmpty) && !showingPalette && laneEditor == nil && model.composeRequest == nil,
@@ -184,7 +197,7 @@ struct BoardView: View {
                     refresh: {
                         Task {
                             await model.refresh()
-                            await actions.syncReminders()
+                            await actions.syncReminders(force: true)
                         }
                     },
                     selectAll: selectAllAction,
@@ -299,9 +312,12 @@ struct BoardView: View {
             }
         }
         #endif
-        .task { await model.refresh() }
-        // Look for due dates and events in new mail after each refresh (and in the saved board at launch).
-        .task(id: model.lastRefreshed) { await actions.scan(app: model) }
+        .task { await model.refreshIfStale(minimumAge: 15) }
+        // Look for due dates and events in new mail after each refresh while active; cancel on background.
+        .task(id: ScanSchedule(refreshed: model.lastRefreshed, isActive: scenePhase == .active)) {
+            guard scenePhase == .active else { return }
+            await actions.scan(app: model)
+        }
         .onChange(of: model.threads) {
             // Mail that left the board some other way (a refresh, another device) can't be acted on.
             if !selection.isEmpty { selection.formIntersection(model.threads.map(\.id)) }
@@ -965,7 +981,7 @@ struct BoardView: View {
                 TopRefreshButton(isRefreshing: model.isRefreshing) {
                     Task {
                         await model.refresh()
-                        await actions.syncReminders()
+                        await actions.syncReminders(force: true)
                     }
                 }
 

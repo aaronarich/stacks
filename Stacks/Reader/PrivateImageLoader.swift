@@ -73,12 +73,13 @@ nonisolated enum PrivateImageLoader {
         cache.object(forKey: key as NSString)?.outcome
     }
 
-    /// Loads an existing, non-expired disk cache entry into memory without making any network calls,
-    /// so clicking recently viewed emails renders images on frame 0 even after a relaunch.
+    /// Loads an existing, non-expired disk cache entry into memory without making any network calls
+    /// or touching its modification date, so clicking recently viewed emails renders images on
+    /// frame 0 without defeating the 48-hour expiration budget.
     @concurrent
     static func warmFromDisk(key: String) async {
         guard cache.object(forKey: key as NSString) == nil else { return }
-        guard let saved = readFreshDiskOutcome(for: key) else { return }
+        guard let saved = readFreshDiskOutcome(for: key, touch: false) else { return }
         cache.setObject(CachedOutcome(saved), forKey: key as NSString)
     }
 
@@ -88,10 +89,7 @@ nonisolated enum PrivateImageLoader {
     @concurrent
     static func load(_ html: String, key: String) async -> Outcome {
         if let cached = cache.object(forKey: key as NSString) { return cached.outcome }
-        let saved = await Task.detached(priority: .userInitiated) {
-            readFreshDiskOutcome(for: key)
-        }.value
-        if let saved {
+        if let saved = readFreshDiskOutcome(for: key, touch: true) {
             cache.setObject(CachedOutcome(saved), forKey: key as NSString)
             return saved
         }
@@ -143,15 +141,18 @@ nonisolated enum PrivateImageLoader {
         return blobsDirectory.appending(path: "\(hex).uri")
     }
 
-    private static func readFreshDiskOutcome(for key: String) -> Outcome? {
+    private static func readFreshDiskOutcome(for key: String, touch: Bool) -> Outcome? {
         let file = diskFile(for: key)
         guard isFresh(file),
               let data = try? Data(contentsOf: file),
               let outcome = try? JSONDecoder().decode(Outcome.self, from: data) else {
             return nil
         }
-        // Touch modification date so actively revisited emails stay warm for another 48 hours.
-        try? FileManager.default.setAttributes([.modificationDate: Date.now], ofItemAtPath: file.path)
+        // Only touch modification date on real opens so speculative warming doesn't churn flash
+        // or keep unopened emails pinned in the cache forever.
+        if touch {
+            try? FileManager.default.setAttributes([.modificationDate: Date.now], ofItemAtPath: file.path)
+        }
         return outcome
     }
 
@@ -246,13 +247,15 @@ nonisolated enum PrivateImageLoader {
         let proxy = PrivacyProxy.active
         var outcome = Outcome(html: html, viaProxy: proxy != nil)
         var toFetch: [String] = []
+        var queued = Set<String>()
         var skipped = Set<String>()
 
         func consider(_ raw: String, tag: String?) {
-            guard isRemote(raw), !toFetch.contains(raw), !skipped.contains(raw) else { return }
+            guard isRemote(raw), !queued.contains(raw), !skipped.contains(raw) else { return }
             if looksLikeTracker(url: raw, tag: tag) || isFont(raw) {
                 skipped.insert(raw)
             } else if toFetch.count < maxImages {
+                queued.insert(raw)
                 toFetch.append(raw)
             }
         }
@@ -455,11 +458,36 @@ nonisolated enum PrivateImageLoader {
 
     // MARK: - HTML helpers
 
+    private static let attributeRegexes: [String: NSRegularExpression] = {
+        var map: [String: NSRegularExpression] = [:]
+        for name in ["src", "width", "height", "style"] {
+            map[name] = try! NSRegularExpression(
+                pattern: #"\s"# + name + #"\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))"#,
+                options: .caseInsensitive
+            )
+        }
+        return map
+    }()
+
     private static func attribute(_ name: String, in tag: String) -> String? {
-        guard let regex = try? Regex(#"(?i)\s"# + name + #"\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))"#),
-              let match = tag.firstMatch(of: regex) else { return nil }
+        let regex: NSRegularExpression
+        if let cached = attributeRegexes[name] {
+            regex = cached
+        } else if let built = try? NSRegularExpression(
+            pattern: #"\s"# + NSRegularExpression.escapedPattern(for: name) + #"\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))"#,
+            options: .caseInsensitive
+        ) {
+            regex = built
+        } else {
+            return nil
+        }
+        let fullRange = NSRange(tag.startIndex..., in: tag)
+        guard let match = regex.firstMatch(in: tag, range: fullRange) else { return nil }
         for index in 1...3 {
-            if let value = match.output[index].substring { return String(value) }
+            let capture = match.range(at: index)
+            if capture.location != NSNotFound, let range = Range(capture, in: tag) {
+                return String(tag[range])
+            }
         }
         return nil
     }

@@ -94,8 +94,8 @@ struct ThreadDetailView: View {
         .onChange(of: isActive) { _, active in
             if active, !isLoading { Task { await model.setRead(true, threadID: threadID, byUser: false) } }
         }
-        .task(id: listEmail?.id) {
-            if let listEmail { await model.findUnsubscribe(for: listEmail) }
+        .task(id: isActive ? listEmail?.id : nil) {
+            if isActive, let listEmail { await model.findUnsubscribe(for: listEmail) }
         }
         #if os(macOS)
         // ⇧⌘O still pops the email out; the unlabeled toolbar button for it is gone.
@@ -149,7 +149,7 @@ struct ThreadDetailView: View {
             NotesPanel(threadID: threadID, isAdding: $addingNote)
         }
         if let actionInbox = resolvedInboxID {
-            ActionPanel(threadID: threadID, inboxID: actionInbox, isAdding: $addingReminder)
+            ActionPanel(threadID: threadID, inboxID: actionInbox, isActive: isActive, isAdding: $addingReminder)
         }
 
         if emails.isEmpty && isLoading {
@@ -552,7 +552,8 @@ struct ThreadDetailView: View {
                     showSubject: showSubjects && emails.count > 1,
                     accentColor: laneColor,
                     isLatest: index == 0,
-                    carded: true
+                    carded: true,
+                    isActive: isActive
                 )
             }
         }
@@ -805,6 +806,8 @@ struct MessageView: View {
     var isLatest = true
     /// Wraps the message in a rounded elevated card.
     var carded = false
+    /// False while peeking as a neighbor page in `ThreadPager`; defer network image fetches until active.
+    var isActive = true
     @State private var webHeight: CGFloat = 120
     /// The loaded images, and which email they belong to (this view is reused across emails).
     @State private var imageLoadFor: (id: String, outcome: PrivateImageLoader.Outcome)?
@@ -1010,8 +1013,8 @@ struct MessageView: View {
             }
         }
         .quickLookPreview($previewURL)
-        .task(id: "\(email.id) \(autoLoadImages)") {
-            if autoLoadImages, storedImageLoad == nil, let html = email.html, facts?.hasRemoteContent == true {
+        .task(id: isActive ? "\(email.id) \(autoLoadImages)" : nil) {
+            if isActive, autoLoadImages, imageLoad == nil, let html = email.html, facts?.hasRemoteContent == true {
                 await loadImages(html)
             }
         }

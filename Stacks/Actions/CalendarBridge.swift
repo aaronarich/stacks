@@ -107,51 +107,23 @@ final class CalendarBridge {
 
     /// Every reminder's state, or `nil` if Stacks hasn't been given access to Reminders (this
     /// never asks; access is requested the first time you add a reminder).
-    nonisolated static func reminderStates() async -> [ReminderState]? {
-        guard EKEventStore.authorizationStatus(for: .reminder) == .fullAccess else { return nil }
-        let store = EKEventStore()
-        store.refreshSourcesIfNecessary()
-        let predicate = store.predicateForReminders(in: nil)
-        return await withCheckedContinuation { continuation in
-            store.fetchReminders(matching: predicate) { reminders in
-                continuation.resume(returning: reminders?.map { reminder in
-                    ReminderState(
-                        id: reminder.calendarItemIdentifier,
-                        threadID: reminder.url.flatMap(DeepLink.parse)?.threadID,
-                        title: reminder.title,
-                        dueDate: reminder.dueDateComponents.flatMap(Calendar.current.date(from:)),
-                        isCompleted: reminder.isCompleted,
-                        completedAt: reminder.completionDate
-                    )
-                })
-            }
-        }
+    nonisolated static func reminderStates(refreshSources: Bool = false) async -> [ReminderState]? {
+        await EventKitReader.shared.reminderStates(refreshSources: refreshSources)
     }
 
-    /// Every Stacks-linked or tracked event in Calendar within a 3-year window, or `nil` if Stacks
-    /// doesn't have full Calendar access (never prompts unasked).
-    nonisolated static func eventStates() async -> [EventState]? {
-        guard EKEventStore.authorizationStatus(for: .event) == .fullAccess else { return nil }
-        let store = EKEventStore()
-        store.refreshSourcesIfNecessary()
-        let now = Date.now
-        let start = now.addingTimeInterval(-365 * 86_400)
-        let end = now.addingTimeInterval(2 * 365 * 86_400)
-        let predicate = store.predicateForEvents(withStart: start, end: end, calendars: nil)
-        return store.events(matching: predicate).compactMap { event in
-            let threadID = event.url.flatMap(DeepLink.parse)?.threadID
-            guard let id = event.eventIdentifier else { return nil }
-            return EventState(
-                id: id,
-                calendarItemID: event.calendarItemIdentifier,
-                threadID: threadID,
-                title: event.title,
-                startDate: event.startDate,
-                endDate: event.endDate,
-                isAllDay: event.isAllDay,
-                location: event.location
-            )
-        }
+    /// Tracked calendar events (by direct identifier lookup first, falling back to a bounded
+    /// predicate scan only when an event ID is missing or an explicit full scan is requested).
+    /// Returns `nil` if Stacks doesn't have full Calendar access (never prompts unasked).
+    nonisolated static func eventStates(
+        trackedIDs: [String] = [],
+        allowFullScan: Bool = false,
+        refreshSources: Bool = false
+    ) async -> [EventState]? {
+        await EventKitReader.shared.eventStates(
+            trackedIDs: trackedIDs,
+            allowFullScan: allowFullScan,
+            refreshSources: refreshSources
+        )
     }
 
     /// Ticks a reminder off (or back on) in the Reminders app.
@@ -178,3 +150,70 @@ final class CalendarBridge {
         return list
     }
 }
+
+/// Runs read-only EventKit queries off the main thread on a single reused `EKEventStore` so
+/// routine syncs don't open fresh XPC connections or block UI rendering.
+private actor EventKitReader {
+    static let shared = EventKitReader()
+    private let store = EKEventStore()
+
+    func reminderStates(refreshSources: Bool) async -> [CalendarBridge.ReminderState]? {
+        guard EKEventStore.authorizationStatus(for: .reminder) == .fullAccess else { return nil }
+        if refreshSources { store.refreshSourcesIfNecessary() }
+        let predicate = store.predicateForReminders(in: nil)
+        return await withCheckedContinuation { continuation in
+            store.fetchReminders(matching: predicate) { reminders in
+                let states = reminders?.map { reminder in
+                    CalendarBridge.ReminderState(
+                        id: reminder.calendarItemIdentifier,
+                        threadID: reminder.url.flatMap(DeepLink.parse)?.threadID,
+                        title: reminder.title,
+                        dueDate: reminder.dueDateComponents.flatMap(Calendar.current.date(from:)),
+                        isCompleted: reminder.isCompleted,
+                        completedAt: reminder.completionDate
+                    )
+                }
+                continuation.resume(returning: states)
+            }
+        }
+    }
+
+    func eventStates(trackedIDs: [String], allowFullScan: Bool, refreshSources: Bool) -> [CalendarBridge.EventState]? {
+        guard EKEventStore.authorizationStatus(for: .event) == .fullAccess else { return nil }
+        if refreshSources { store.refreshSourcesIfNecessary() }
+
+        // Direct identifier lookup avoids scanning every calendar on routine syncs.
+        var direct: [CalendarBridge.EventState] = []
+        var missing = false
+        for id in trackedIDs {
+            if let event = store.event(withIdentifier: id) ?? (store.calendarItem(withIdentifier: id) as? EKEvent),
+               let state = makeEventState(event) {
+                direct.append(state)
+            } else {
+                missing = true
+            }
+        }
+        guard missing || allowFullScan else { return direct }
+
+        let now = Date.now
+        let start = now.addingTimeInterval(-90 * 86_400)
+        let end = now.addingTimeInterval(400 * 86_400)
+        let predicate = store.predicateForEvents(withStart: start, end: end, calendars: nil)
+        return store.events(matching: predicate).compactMap { makeEventState($0) }
+    }
+
+    private func makeEventState(_ event: EKEvent) -> CalendarBridge.EventState? {
+        guard let id = event.eventIdentifier else { return nil }
+        return CalendarBridge.EventState(
+            id: id,
+            calendarItemID: event.calendarItemIdentifier,
+            threadID: event.url.flatMap(DeepLink.parse)?.threadID,
+            title: event.title,
+            startDate: event.startDate,
+            endDate: event.endDate,
+            isAllDay: event.isAllDay,
+            location: event.location
+        )
+    }
+}
+

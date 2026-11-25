@@ -61,6 +61,8 @@ struct ActionPanel: View {
     @Environment(AppModel.self) private var model
     let threadID: String
     let inboxID: String
+    /// False while peeking as a neighbor page in `ThreadPager`; defer extraction until landed on.
+    var isActive = true
     /// Set by the reader's "Add Reminder" button to open the editor.
     @Binding var isAdding: Bool
 
@@ -80,7 +82,8 @@ struct ActionPanel: View {
                 Divider()
             }
         }
-        .task(id: threadID) {
+        .task(id: isActive ? threadID : nil) {
+            guard isActive else { return }
             if actions.record(for: threadID) == nil,
                (inboxID == model.selectedInboxID || model.isUnified),
                let thread = model.thread(threadID) {

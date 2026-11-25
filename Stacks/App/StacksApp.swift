@@ -46,7 +46,7 @@ struct StacksApp: App {
                 Button("Refresh") {
                     Task {
                         await model.refresh()
-                        await actions.syncReminders()
+                        await actions.syncReminders(force: true)
                     }
                 }
                 .keyboardShortcut("r")
