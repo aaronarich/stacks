@@ -68,7 +68,13 @@ final class AppModel {
     private(set) var threads: [ThreadSummary] = []
     private(set) var isRefreshing = false
     private(set) var lastRefreshed: Date?
-    var errorMessage: String?
+    var errorMessage: String? {
+        didSet {
+            if let errorMessage, !errorMessage.isEmpty {
+                DiagnosticsLog.record(.error, category: "AppModel", errorMessage)
+            }
+        }
+    }
 
     /// Set while "Sort Inbox" runs.
     private(set) var sortProgress: (done: Int, total: Int)?

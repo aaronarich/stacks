@@ -2,10 +2,17 @@ import SwiftUI
 
 @main
 struct StacksApp: App {
+    #if os(iOS)
+    @UIApplicationDelegateAdaptor(StacksAppDelegate.self) private var appDelegate
+    #endif
     @State private var model = AppModel()
     @State private var actions = ActionsModel()
     @State private var archive = ArchiveModel()
     @AppStorage("readerTextScale") private var readerTextScale = 1.0
+
+    init() {
+        DiagnosticsLog.start()
+    }
 
     var body: some Scene {
         WindowGroup {

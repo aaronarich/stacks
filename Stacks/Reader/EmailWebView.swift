@@ -132,33 +132,62 @@ struct EmailWebView {
         }
 
         /// Asks the page how tall its content is. Runs in the app's own script world; the
-        /// email's JavaScript stays off. Walks top-level children as well so tall tables or
-        /// positioned blocks aren't clipped when an email sets `height: 100%` on `body`.
+        /// email's JavaScript stays off. Collapses `html`/`body` height while measuring and avoids
+        /// `documentElement.scrollHeight` so the result never depends on the web view's current
+        /// height (which otherwise feeds back into `observeScrollContentSize` and grows forever).
         func measure() {
             guard onHeight != nil, let webView, webView.bounds.width > 1 else { return }
             let script = """
             (function () {
+              var html = document.documentElement;
               var body = document.body;
-              if (!body) { return 0; }
+              if (!html || !body) { return 0; }
+              var prevHtmlH = html.style.getPropertyValue('height');
+              var prevHtmlHP = html.style.getPropertyPriority('height');
+              var prevHtmlMinH = html.style.getPropertyValue('min-height');
+              var prevHtmlMinHP = html.style.getPropertyPriority('min-height');
+              var prevBodyH = body.style.getPropertyValue('height');
+              var prevBodyHP = body.style.getPropertyPriority('height');
+              var prevBodyMinH = body.style.getPropertyValue('min-height');
+              var prevBodyMinHP = body.style.getPropertyPriority('min-height');
+              html.style.setProperty('height', 'auto', 'important');
+              html.style.setProperty('min-height', '0', 'important');
+              body.style.setProperty('height', 'auto', 'important');
+              body.style.setProperty('min-height', '0', 'important');
               var margin = parseFloat(getComputedStyle(body).marginBottom) || 0;
-              var maxBottom = body.getBoundingClientRect().bottom + window.scrollY;
+              var bodyRect = body.getBoundingClientRect();
+              var maxBottom = bodyRect.bottom + window.scrollY;
               var children = body.children;
               for (var i = 0; i < children.length; i++) {
                 var r = children[i].getBoundingClientRect();
-                if (r.height > 0) {
+                if (r.height > 0 && r.width > 0) {
                   var b = r.bottom + window.scrollY;
                   if (b > maxBottom) { maxBottom = b; }
                 }
               }
-              var rectHeight = maxBottom + margin;
-              var scrollHeight = Math.max(body.scrollHeight || 0, document.documentElement ? document.documentElement.scrollHeight : 0);
-              return Math.ceil(Math.max(rectHeight, scrollHeight)) + 12;
+              var result = maxBottom + margin;
+              if (document.compatMode !== 'BackCompat') {
+                var bodyScroll = body.scrollHeight + (bodyRect.top + window.scrollY) + margin;
+                if (bodyScroll > result) { result = bodyScroll; }
+              }
+              if (prevHtmlH) { html.style.setProperty('height', prevHtmlH, prevHtmlHP); } else { html.style.removeProperty('height'); }
+              if (prevHtmlMinH) { html.style.setProperty('min-height', prevHtmlMinH, prevHtmlMinHP); } else { html.style.removeProperty('min-height'); }
+              if (prevBodyH) { body.style.setProperty('height', prevBodyH, prevBodyHP); } else { body.style.removeProperty('height'); }
+              if (prevBodyMinH) { body.style.setProperty('min-height', prevBodyMinH, prevBodyMinHP); } else { body.style.removeProperty('min-height'); }
+              return Math.ceil(result);
             })()
             """
-            webView.evaluateJavaScript(script, in: nil, in: .defaultClient) { [weak self] result in
-                guard let self, case .success(let value) = result,
+            webView.evaluateJavaScript(script, in: nil, in: .defaultClient) { [weak self, weak webView] result in
+                guard let self, let webView, case .success(let value) = result,
                       let height = (value as? NSNumber)?.doubleValue, height > 0 else { return }
+                #if os(iOS)
+                // Fixed-width newsletters (e.g. 600px) shrink-to-fit on iPhone via scrollView.zoomScale;
+                // convert CSS pixels into the scaled view height so no blank tail is left underneath.
+                let scale = webView.scrollView.zoomScale > 0 ? webView.scrollView.zoomScale : 1
+                self.onHeight?(height * self.zoom * scale)
+                #else
                 self.onHeight?(height * self.zoom)
+                #endif
             }
         }
 

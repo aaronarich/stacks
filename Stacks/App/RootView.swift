@@ -15,7 +15,18 @@ struct RootView: View {
         }
         // Always refresh when the app comes to the foreground; otherwise poll at the chosen interval.
         .onChange(of: scenePhase) { _, phase in
-            if phase == .active { Task { await model.refresh() } }
+            switch phase {
+            case .active:
+                DiagnosticsLog.record(.info, category: "Lifecycle", "Scene became active")
+                Task { await model.refresh() }
+            case .background:
+                DiagnosticsLog.record(.info, category: "Lifecycle", "Scene moved to background")
+                #if os(iOS)
+                QuickActionRouter.registerShortcuts()
+                #endif
+            default:
+                break
+            }
         }
         .appAppearance()
         .task(id: interval) { await poll() }

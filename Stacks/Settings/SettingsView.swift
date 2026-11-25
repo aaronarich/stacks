@@ -31,6 +31,7 @@ struct SettingsView: View {
     @State private var anthropicKey = ""
     @State private var hasAnthropicKey = Keychain.read(.anthropicAPIKey) != nil
     @State private var isSavingResend = false
+    @State private var logSummary = DiagnosticsLog.summary()
 
     var body: some View {
         Form {
@@ -338,9 +339,45 @@ struct SettingsView: View {
             } footer: {
                 Text("Stacks always checks when you open it. Longer intervals save battery.")
             }
+
+            Section {
+                LabeledContent("Recorded logs") {
+                    Text(diagnosticsSummaryText)
+                        .foregroundStyle(.secondary)
+                        .monospacedDigit()
+                }
+                HStack {
+                    ShareLink(
+                        item: DiagnosticsReport(),
+                        preview: SharePreview("Stacks Diagnostics")
+                    ) {
+                        Label("Export Logs", systemImage: "square.and.arrow.up")
+                    }
+                    Spacer()
+                    Button("Clear Logs", role: .destructive) {
+                        DiagnosticsLog.clear()
+                        logSummary = DiagnosticsLog.summary()
+                    }
+                    .disabled(logSummary.totalBytes == 0)
+                }
+            } header: {
+                Text("Diagnostics")
+            } footer: {
+                Text("Keeps recent errors, app lifecycle events, and Apple crash reports on this device so you can share them when troubleshooting. Nothing is sent automatically.")
+            }
+            .onAppear { logSummary = DiagnosticsLog.summary() }
         }
         .formStyle(.grouped)
         .navigationTitle("Settings")
+    }
+
+    private var diagnosticsSummaryText: String {
+        let size = logSummary.totalBytes.formatted(.byteCount(style: .file))
+        if logSummary.crashReportCount == 0 {
+            return size
+        }
+        let crashes = logSummary.crashReportCount == 1 ? "1 crash report" : "\(logSummary.crashReportCount) crash reports"
+        return "\(size) · \(crashes)"
     }
 }
 

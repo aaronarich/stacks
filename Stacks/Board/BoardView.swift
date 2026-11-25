@@ -119,11 +119,31 @@ struct BoardView: View {
                         wasInBackground = true
                     } else if phase == .active, wasInBackground {
                         wasInBackground = false
-                        if alwaysOpenToNew, !showingSettings, model.composeRequest == nil, actions.requestedThread == nil {
+                        #if os(iOS)
+                        let launchedByQuickAction = QuickActionRouter.shared.pendingAction != nil || QuickActionRouter.shared.handledRecently
+                        #else
+                        let launchedByQuickAction = false
+                        #endif
+                        if alwaysOpenToNew, !launchedByQuickAction, !showingSettings, model.composeRequest == nil, actions.requestedThread == nil {
                             place = .new
                         }
                     }
                 }
+                #if os(iOS)
+                .onChange(of: QuickActionRouter.shared.pendingAction, initial: true) { _, action in
+                    guard let action else { return }
+                    QuickActionRouter.shared.pendingAction = nil
+                    showingSettings = false
+                    showingPalette = false
+                    closeReader()
+                    switch action {
+                    case .new: place = .new
+                    case .board: place = .board
+                    case .notes: place = .notes
+                    case .todos: place = .todos
+                    }
+                }
+                #endif
                 .onChange(of: model.selectedInboxID) {
                     selectedThreadID = nil
                     selection = []
