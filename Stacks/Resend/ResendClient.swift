@@ -1,5 +1,133 @@
 import Foundation
 
+nonisolated enum ResendRequestPriority: Sendable {
+    /// Interactive user actions (opening mail, archiving, replying, sending, searching, refresh).
+    case user
+    /// Speculative or automated work (prefetching, auto-sort, header lookups, auto-expire).
+    case background
+}
+
+/// Shared adaptive rate limiter for all Resend API requests across the app.
+///
+/// Resend enforces a strict per-second team limit (typically 10 req/s, shared across Mac and iPhone)
+/// with no burst allowance. This actor paces outgoing requests smoothly, prioritizes interactive
+/// user actions ahead of background work, proactively pauses when `ratelimit-remaining` runs low,
+/// and coordinates global backoff on `429` responses to eliminate thundering-herd retries.
+actor ResendRateLimiter {
+    static let shared = ResendRateLimiter()
+
+    private struct Waiter {
+        let id: UUID
+        let priority: ResendRequestPriority
+        let continuation: CheckedContinuation<Void, any Error>
+    }
+
+    private var nextAllowedAt: ContinuousClock.Instant = .now
+    private var cooldownUntil: ContinuousClock.Instant = .now
+    private var observedLimit: Double = 10
+    private var waiters: [Waiter] = []
+    private var cancelledIDs: Set<UUID> = []
+    private var isDraining = false
+
+    func acquire(priority: ResendRequestPriority) async throws {
+        try Task.checkCancellation()
+        let id = UUID()
+        defer { cancelledIDs.remove(id) }
+
+        try await withTaskCancellationHandler {
+            try await waitForSlot(id: id, priority: priority)
+        } onCancel: {
+            Task { await self.cancelWaiter(id) }
+        }
+    }
+
+    private func waitForSlot(id: UUID, priority: ResendRequestPriority) async throws {
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, any Error>) in
+            if cancelledIDs.remove(id) != nil || Task.isCancelled {
+                continuation.resume(throwing: CancellationError())
+                return
+            }
+            waiters.append(Waiter(id: id, priority: priority, continuation: continuation))
+            if !isDraining {
+                isDraining = true
+                Task { await self.drain() }
+            }
+        }
+    }
+
+    /// Updates pacing state from Resend's `ratelimit-*` / `retry-after` response headers.
+    /// Returns a recommended retry delay (seconds) when `statusCode == 429`.
+    func recordResponse(_ http: HTTPURLResponse, attempt: Int) -> Double? {
+        if let limitHeader = http.value(forHTTPHeaderField: "ratelimit-limit"),
+           let parsed = Double(limitHeader), parsed >= 1 {
+            observedLimit = min(parsed, 100)
+        }
+
+        let resetSeconds = http.value(forHTTPHeaderField: "ratelimit-reset")
+            .flatMap(Double.init)
+            .map { max(0.1, min($0, 30)) }
+
+        if http.statusCode == 429 {
+            let retryHeader = http.value(forHTTPHeaderField: "retry-after").flatMap(Double.init)
+            let baseWait = retryHeader ?? resetSeconds ?? min(pow(2.0, Double(attempt)), 8.0)
+            // Add jitter so Mac and iPhone sharing one team quota don't retry in lockstep.
+            let wait = max(0.5, min(baseWait, 15.0)) + Double.random(in: 0.15...0.45)
+            let target = ContinuousClock.now + .milliseconds(Int(wait * 1000))
+            if target > cooldownUntil { cooldownUntil = target }
+            DiagnosticsLog.record(
+                .warning,
+                category: "Resend",
+                "429 rate limited (attempt \(attempt + 1), limit=\(Int(observedLimit)), waiting \(String(format: "%.2f", wait))s)"
+            )
+            return wait
+        }
+
+        // Proactively pause before hitting 0 remaining so we stay inside the current 1s window.
+        if let remainingHeader = http.value(forHTTPHeaderField: "ratelimit-remaining"),
+           let remaining = Int(remainingHeader),
+           remaining <= (observedLimit >= 4 ? 1 : 0) {
+            let pause = (resetSeconds ?? 0.6) + 0.1
+            let target = ContinuousClock.now + .milliseconds(Int(pause * 1000))
+            if target > cooldownUntil { cooldownUntil = target }
+        }
+
+        return nil
+    }
+
+    private func cancelWaiter(_ id: UUID) {
+        if let index = waiters.firstIndex(where: { $0.id == id }) {
+            let waiter = waiters.remove(at: index)
+            waiter.continuation.resume(throwing: CancellationError())
+        } else {
+            cancelledIDs.insert(id)
+        }
+    }
+
+    private func drain() async {
+        defer { isDraining = false }
+        while !waiters.isEmpty {
+            let now = ContinuousClock.now
+            let gate = max(nextAllowedAt, cooldownUntil)
+            if gate > now {
+                try? await Task.sleep(until: gate, tolerance: .milliseconds(20), clock: .continuous)
+                continue
+            }
+
+            guard !waiters.isEmpty else { break }
+            // Always dispatch interactive user requests ahead of queued background work.
+            let chosenIndex = waiters.firstIndex { $0.priority == .user } ?? 0
+            let waiter = waiters.remove(at: chosenIndex)
+
+            // Leave headroom for a second device (Mac + iPhone) sharing the team's per-second quota.
+            let rate = waiter.priority == .user
+                ? max(1.0, min(observedLimit * 0.6, 6.0))
+                : max(1.0, min(observedLimit * 0.35, 3.5))
+            nextAllowedAt = ContinuousClock.now + .milliseconds(Int((1000.0 / rate).rounded()))
+            waiter.continuation.resume()
+        }
+    }
+}
+
 nonisolated enum ResendError: LocalizedError {
     case http(status: Int, message: String)
     case invalidResponse
@@ -87,25 +215,27 @@ nonisolated struct ResendClient: Sendable {
         return page.data
     }
 
-    func updateThread(inboxID: String, threadID: String, read: Bool? = nil, folder: Folder? = nil) async throws {
+    func updateThread(inboxID: String, threadID: String, read: Bool? = nil, folder: Folder? = nil, priority: ResendRequestPriority = .user) async throws {
         let _: ObjectRef = try await send(
             "PATCH", ["inboxes", inboxID, "threads", threadID],
-            body: ThreadUpdateBody(read: read, folder: folder)
+            body: ThreadUpdateBody(read: read, folder: folder),
+            priority: priority
         )
     }
 
     /// Replaces all labels on a thread atomically. Returns the thread's labels afterwards.
-    func setThreadLabels(inboxID: String, threadID: String, labelIDs: [String]) async throws -> [ThreadLabel] {
+    func setThreadLabels(inboxID: String, threadID: String, labelIDs: [String], priority: ResendRequestPriority = .user) async throws -> [ThreadLabel] {
         let page: ResendPage<ThreadLabel> = try await send(
             "PUT", ["inboxes", inboxID, "threads", threadID, "labels"],
-            body: ThreadLabelsBody(labels: labelIDs)
+            body: ThreadLabelsBody(labels: labelIDs),
+            priority: priority
         )
         return page.data
     }
 
     /// Every message in a thread, oldest first.
-    func threadEmails(inboxID: String, threadID: String) async throws -> [ThreadEmail] {
-        try await paginate(["inboxes", inboxID, "threads", threadID, "emails"], maxPages: 10)
+    func threadEmails(inboxID: String, threadID: String, priority: ResendRequestPriority = .user) async throws -> [ThreadEmail] {
+        try await paginate(["inboxes", inboxID, "threads", threadID, "emails"], maxPages: 10, priority: priority)
     }
 
     // MARK: Sending, Replies & Drafts
@@ -173,8 +303,8 @@ nonisolated struct ResendClient: Sendable {
         return ref.id
     }
 
-    func listDrafts(inboxID: String) async throws -> [InboxDraft] {
-        try await paginate(["inboxes", inboxID, "drafts"], maxPages: 5)
+    func listDrafts(inboxID: String, priority: ResendRequestPriority = .user) async throws -> [InboxDraft] {
+        try await paginate(["inboxes", inboxID, "drafts"], maxPages: 5, priority: priority)
     }
 
     func getDraft(inboxID: String, draftID: String) async throws -> InboxDraft {
@@ -254,8 +384,8 @@ nonisolated struct ResendClient: Sendable {
 
     /// An inbound email's raw headers, lower-cased names. The inbox API doesn't return headers,
     /// but the same email ID works on the received-email endpoint, which does (checked Nov 2026).
-    func receivedHeaders(emailID: String) async throws -> [String: String] {
-        let email: ReceivedEmail = try await send("GET", ["emails", "receiving", emailID])
+    func receivedHeaders(emailID: String, priority: ResendRequestPriority = .background) async throws -> [String: String] {
+        let email: ReceivedEmail = try await send("GET", ["emails", "receiving", emailID], priority: priority)
         var headers: [String: String] = [:]
         for (name, value) in email.headers ?? [:] { headers[name.lowercased()] = value.text }
         return headers
@@ -488,14 +618,15 @@ nonisolated struct ResendClient: Sendable {
     private func paginate<Item: Decodable & Sendable & Identifiable>(
         _ path: [String],
         query: [URLQueryItem] = [],
-        maxPages: Int = 20
+        maxPages: Int = 20,
+        priority: ResendRequestPriority = .user
     ) async throws -> [Item] where Item.ID == String {
         var items: [Item] = []
         var cursor: String?
         for _ in 0..<maxPages {
             var pageQuery = query + [URLQueryItem(name: "limit", value: "100")]
             if let cursor { pageQuery.append(URLQueryItem(name: "after", value: cursor)) }
-            let page: ResendPage<Item> = try await send("GET", path, query: pageQuery)
+            let page: ResendPage<Item> = try await send("GET", path, query: pageQuery, priority: priority)
             items += page.data
             guard page.hasMore == true, let last = page.data.last else { break }
             cursor = last.id
@@ -504,18 +635,27 @@ nonisolated struct ResendClient: Sendable {
     }
 
     private func send<Response: Decodable>(
-        _ method: String, _ path: [String], query: [URLQueryItem] = [], idempotencyKey: String? = nil
+        _ method: String,
+        _ path: [String],
+        query: [URLQueryItem] = [],
+        idempotencyKey: String? = nil,
+        priority: ResendRequestPriority = .user
     ) async throws -> Response {
-        try await perform(makeRequest(method, path, query: query, idempotencyKey: idempotencyKey))
+        try await perform(makeRequest(method, path, query: query, idempotencyKey: idempotencyKey), priority: priority)
     }
 
     private func send<Response: Decodable, Body: Encodable>(
-        _ method: String, _ path: [String], query: [URLQueryItem] = [], body: Body, idempotencyKey: String? = nil
+        _ method: String,
+        _ path: [String],
+        query: [URLQueryItem] = [],
+        body: Body,
+        idempotencyKey: String? = nil,
+        priority: ResendRequestPriority = .user
     ) async throws -> Response {
         var request = makeRequest(method, path, query: query, idempotencyKey: idempotencyKey)
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.httpBody = try JSONEncoder().encode(body)
-        return try await perform(request)
+        return try await perform(request, priority: priority)
     }
 
     private func makeRequest(_ method: String, _ path: [String], query: [URLQueryItem], idempotencyKey: String? = nil) -> URLRequest {
@@ -531,15 +671,18 @@ nonisolated struct ResendClient: Sendable {
         return request
     }
 
-    private func perform<Response: Decodable>(_ request: URLRequest, attempt: Int = 0) async throws -> Response {
+    private func perform<Response: Decodable>(
+        _ request: URLRequest,
+        priority: ResendRequestPriority = .user,
+        attempt: Int = 0
+    ) async throws -> Response {
+        try await ResendRateLimiter.shared.acquire(priority: priority)
         let (data, response) = try await session.data(for: request)
         guard let http = response as? HTTPURLResponse else { throw ResendError.invalidResponse }
 
-        // Rate limit is 10 req/s per team; back off and retry a couple of times.
-        if http.statusCode == 429, attempt < 2 {
-            let wait = http.value(forHTTPHeaderField: "retry-after").flatMap(Double.init) ?? 1
-            try await Task.sleep(for: .seconds(min(wait, 10)))
-            return try await perform(request, attempt: attempt + 1)
+        if let retryWait = await ResendRateLimiter.shared.recordResponse(http, attempt: attempt), attempt < 4 {
+            try await Task.sleep(for: .milliseconds(Int(retryWait * 1000)))
+            return try await perform(request, priority: priority, attempt: attempt + 1)
         }
 
         guard (200..<300).contains(http.statusCode) else {

@@ -827,6 +827,7 @@ final class AppModel {
             }
             client = candidate
             inboxes = found
+            lastInboxesFetchAt = .now
             hasResendKey = true
             if selectedInboxID == nil || !found.contains(where: { $0.id == selectedInboxID }) {
                 selectInbox(found.first?.id)
@@ -867,6 +868,9 @@ final class AppModel {
         inFlightEmails = [:]
         emailMemory = [:]
         senderNames = [:]
+        lastInboxesFetchAt = .distantPast
+        lastLabelsFetchAt = [:]
+        lastDraftsFetchAt = [:]
         history.clear()
         LocalStore.removeAll()
     }
@@ -875,6 +879,8 @@ final class AppModel {
         guard id != selectedInboxID else { return }
         flushPendingSenderNames()
         selectedInboxID = id
+        lastLabelsFetchAt = [:]
+        lastDraftsFetchAt = [:]
         UserDefaults.standard.set(id, forKey: Self.selectedInboxKey)
         laneSettings = id.map(LaneSettingsStore.load(inboxID:)) ?? LaneSettings()
         history.clear()
@@ -925,10 +931,23 @@ final class AppModel {
     }
 
     @ObservationIgnored private var refreshRequested = false
+    /// Inboxes, labels, and drafts change far less often than threads; skip re-fetching them on
+    /// every routine refresh so multi-inbox and multi-device polling stays well under Resend's
+    /// 10 req/s team rate limit.
+    private static let inboxesRefreshInterval: TimeInterval = 10 * 60
+    private static let labelsRefreshInterval: TimeInterval = 5 * 60
+    private static let draftsRefreshInterval: TimeInterval = 10 * 60
+    @ObservationIgnored private var lastInboxesFetchAt: Date = .distantPast
+    @ObservationIgnored private var lastLabelsFetchAt: [String: Date] = [:]
+    @ObservationIgnored private var lastDraftsFetchAt: [String: Date] = [:]
 
     private func performRefresh(_ client: ResendClient) async {
         do {
-            inboxes = try await client.listInboxes()
+            let now = Date.now
+            if inboxes.isEmpty || now.timeIntervalSince(lastInboxesFetchAt) > Self.inboxesRefreshInterval {
+                inboxes = try await client.listInboxes()
+                lastInboxesFetchAt = .now
+            }
             if selectedInboxID == nil || (selectedInboxID != Self.allInboxesID && !inboxes.contains(where: { $0.id == selectedInboxID })) {
                 selectInbox(inboxes.first?.id)
             } else if selectedInboxID == Self.allInboxesID, inboxes.count <= 1 {
@@ -941,27 +960,41 @@ final class AppModel {
                 return
             }
 
-            async let fetchedLabels = client.listLabels(inboxID: inboxID)
+            let needLabels = labelsByInbox[inboxID] == nil
+                || now.timeIntervalSince(lastLabelsFetchAt[inboxID] ?? .distantPast) > Self.labelsRefreshInterval
+            let needDrafts = now.timeIntervalSince(lastDraftsFetchAt[inboxID] ?? .distantPast) > Self.draftsRefreshInterval
+            let cachedLabels = labelsByInbox[inboxID] ?? labels
+
+            async let fetchedLabels: [InboxLabel] = needLabels
+                ? try await client.listLabels(inboxID: inboxID)
+                : cachedLabels
             async let fetchedThreads = client.recentThreads(inboxID: inboxID)
-            async let fetchedDrafts: Result<[InboxDraft], Error> = {
-                do { return .success(try await client.listDrafts(inboxID: inboxID)) }
+            async let fetchedDrafts: Result<[InboxDraft], Error>? = {
+                guard needDrafts else { return nil }
+                do { return .success(try await client.listDrafts(inboxID: inboxID, priority: .background)) }
                 catch { return .failure(error) }
             }()
             let (newLabels, newThreads, draftResult) = try await (fetchedLabels, fetchedThreads, fetchedDrafts)
             guard inboxID == selectedInboxID else { return }
-            labels = newLabels
-            labelsByInbox = [inboxID: newLabels]
+            if needLabels {
+                labels = newLabels
+                labelsByInbox = [inboxID: newLabels]
+                lastLabelsFetchAt[inboxID] = .now
+            }
             threads = newThreads
             threadInboxID = Dictionary(uniqueKeysWithValues: newThreads.map { ($0.id, inboxID) })
-            switch draftResult {
-            case .success(let list):
-                drafts = Self.sortedDrafts(list)
-                draftInboxID = Dictionary(uniqueKeysWithValues: list.map { ($0.id, inboxID) })
-                draftsError = nil
-            case .failure(let error) where !(error is CancellationError):
-                draftsError = error.localizedDescription
-            case .failure:
-                break
+            if let draftResult {
+                switch draftResult {
+                case .success(let list):
+                    drafts = Self.sortedDrafts(list)
+                    draftInboxID = Dictionary(uniqueKeysWithValues: list.map { ($0.id, inboxID) })
+                    draftsError = nil
+                    lastDraftsFetchAt[inboxID] = .now
+                case .failure(let error) where !(error is CancellationError):
+                    draftsError = error.localizedDescription
+                case .failure:
+                    break
+                }
             }
             lastRefreshed = .now
             didRefresh(inboxID: inboxID)
@@ -974,30 +1007,55 @@ final class AppModel {
 
     private func performUnifiedRefresh(_ client: ResendClient) async {
         let targets = inboxes
+        let now = Date.now
+        struct InboxFetchPlan: Sendable {
+            let inboxID: String
+            let needLabels: Bool
+            let needDrafts: Bool
+            let cachedLabels: [InboxLabel]
+            let cachedDrafts: [InboxDraft]
+        }
+        let plans = targets.map { inbox in
+            InboxFetchPlan(
+                inboxID: inbox.id,
+                needLabels: labelsByInbox[inbox.id] == nil
+                    || now.timeIntervalSince(lastLabelsFetchAt[inbox.id] ?? .distantPast) > Self.labelsRefreshInterval,
+                needDrafts: now.timeIntervalSince(lastDraftsFetchAt[inbox.id] ?? .distantPast) > Self.draftsRefreshInterval,
+                cachedLabels: labelsByInbox[inbox.id] ?? [],
+                cachedDrafts: drafts.filter { draftInboxID[$0.id] == inbox.id }
+            )
+        }
         struct InboxBatch: Sendable {
             let inboxID: String
             let labels: [InboxLabel]
+            let fetchedLabels: Bool
             let threads: [ThreadSummary]
             let drafts: Result<[InboxDraft], Error>
+            let fetchedDrafts: Bool
         }
         var batches: [InboxBatch] = []
         var firstError: Error?
 
         await withTaskGroup(of: Result<InboxBatch, Error>.self) { group in
-            for inbox in targets {
+            for plan in plans {
                 group.addTask {
                     do {
-                        async let labels = client.listLabels(inboxID: inbox.id)
-                        async let threads = client.recentThreads(inboxID: inbox.id)
+                        async let labels: [InboxLabel] = plan.needLabels
+                            ? try await client.listLabels(inboxID: plan.inboxID)
+                            : plan.cachedLabels
+                        async let threads = client.recentThreads(inboxID: plan.inboxID)
                         async let drafts: Result<[InboxDraft], Error> = {
-                            do { return .success(try await client.listDrafts(inboxID: inbox.id)) }
+                            guard plan.needDrafts else { return .success(plan.cachedDrafts) }
+                            do { return .success(try await client.listDrafts(inboxID: plan.inboxID, priority: .background)) }
                             catch { return .failure(error) }
                         }()
                         return .success(InboxBatch(
-                            inboxID: inbox.id,
+                            inboxID: plan.inboxID,
                             labels: try await labels,
+                            fetchedLabels: plan.needLabels,
                             threads: try await threads,
-                            drafts: await drafts
+                            drafts: await drafts,
+                            fetchedDrafts: plan.needDrafts
                         ))
                     } catch {
                         return .failure(error)
@@ -1030,6 +1088,7 @@ final class AppModel {
 
         for batch in batches {
             newLabelsByInbox[batch.inboxID] = batch.labels
+            if batch.fetchedLabels { lastLabelsFetchAt[batch.inboxID] = .now }
             allLabels += batch.labels
             for thread in batch.threads {
                 newThreadInbox[thread.id] = batch.inboxID
@@ -1037,6 +1096,7 @@ final class AppModel {
             }
             switch batch.drafts {
             case .success(let list):
+                if batch.fetchedDrafts { lastDraftsFetchAt[batch.inboxID] = .now }
                 for draft in list {
                     newDraftInbox[draft.id] = batch.inboxID
                     allDrafts.append(draft)
@@ -1113,13 +1173,18 @@ final class AppModel {
     /// A thread's messages. Served from disk while the thread is unchanged since they were saved;
     /// if Resend can't be reached, an older saved copy is better than nothing.
     /// For a merged group, that's every member's messages in date order.
-    func emails(in threadID: String, inboxID: String? = nil, forceRefresh: Bool = false) async throws -> [ThreadEmail] {
+    func emails(
+        in threadID: String,
+        inboxID: String? = nil,
+        forceRefresh: Bool = false,
+        requestPriority: ResendRequestPriority = .user
+    ) async throws -> [ThreadEmail] {
         let others = (inboxID ?? selectedInboxID) == selectedInboxID ? members(of: threadID).filter { $0 != threadID } : []
-        var all = try await emailsOfOne(threadID, inboxID: inboxID, forceRefresh: forceRefresh)
+        var all = try await emailsOfOne(threadID, inboxID: inboxID, forceRefresh: forceRefresh, requestPriority: requestPriority)
         guard !others.isEmpty else { return all }
         for id in others {
             // A member that can't be loaded (deleted, say) shouldn't hide the rest.
-            all += (try? await emailsOfOne(id, inboxID: inboxID, forceRefresh: forceRefresh)) ?? []
+            all += (try? await emailsOfOne(id, inboxID: inboxID, forceRefresh: forceRefresh, requestPriority: requestPriority)) ?? []
         }
         return all.sorted { $0.receivedAt < $1.receivedAt }
     }
@@ -1198,7 +1263,7 @@ final class AppModel {
         #else
         maxPrefetch = prioritized.count
         maxWarmImages = 40
-        maxConcurrency = 3
+        maxConcurrency = 2
         #endif
 
         var items: [(threadID: String, ownerID: String, warmImages: Bool)] = []
@@ -1212,7 +1277,8 @@ final class AppModel {
         guard !items.isEmpty else { return }
 
         prefetchTask = Task(priority: .utility) { [weak self] in
-            // A few at a time: well under Resend's 10 requests a second, and room for your own clicks.
+            // Paced at `.background` priority by `ResendRateLimiter` so prefetching stays well
+            // under Resend's per-second team limit and always yields to interactive clicks.
             await withTaskGroup(of: Void.self) { group in
                 var next = items.makeIterator()
                 func start() {
@@ -1222,7 +1288,7 @@ final class AppModel {
                         #if os(iOS)
                         if await PowerState.shared.shouldConservePower { return }
                         #endif
-                        if let loaded = try? await self.emailsOfOne(item.threadID, inboxID: item.ownerID, diskPriority: .utility), item.warmImages {
+                        if let loaded = try? await self.emailsOfOne(item.threadID, inboxID: item.ownerID, diskPriority: .utility, requestPriority: .background), item.warmImages {
                             for email in loaded {
                                 guard !Task.isCancelled else { return }
                                 await PrivateImageLoader.warmFromDisk(key: email.id)
@@ -1246,7 +1312,8 @@ final class AppModel {
         _ threadID: String,
         inboxID: String?,
         forceRefresh: Bool = false,
-        diskPriority: TaskPriority = .userInitiated
+        diskPriority: TaskPriority = .userInitiated,
+        requestPriority: ResendRequestPriority = .user
     ) async throws -> [ThreadEmail] {
         guard let client, let inboxID = inboxID ?? self.inboxID(for: threadID) else { return [] }
         let key = "\(inboxID)/\(threadID)"
@@ -1261,7 +1328,8 @@ final class AppModel {
                 key: key,
                 summary: summary,
                 forceRefresh: true,
-                diskPriority: diskPriority
+                diskPriority: diskPriority,
+                requestPriority: requestPriority
             )
         }
 
@@ -1277,7 +1345,8 @@ final class AppModel {
                 key: key,
                 summary: summary,
                 forceRefresh: false,
-                diskPriority: diskPriority
+                diskPriority: diskPriority,
+                requestPriority: requestPriority
             )
         }
         inFlightEmails[key] = task
@@ -1292,7 +1361,8 @@ final class AppModel {
         key: String,
         summary: ThreadSummary?,
         forceRefresh: Bool,
-        diskPriority: TaskPriority
+        diskPriority: TaskPriority,
+        requestPriority: ResendRequestPriority
     ) async throws -> [ThreadEmail] {
         // Decoding a saved thread can take a moment for long HTML; keep it off the main thread.
         let cached: CachedThreadEmails? = if forceRefresh {
@@ -1310,7 +1380,7 @@ final class AppModel {
         }
 
         do {
-            let emails = try await client.threadEmails(inboxID: inboxID, threadID: threadID)
+            let emails = try await client.threadEmails(inboxID: inboxID, threadID: threadID, priority: requestPriority)
             learnSenderNames(from: emails, inboxID: inboxID)
             inspectOTPs(in: emails, threadID: threadID)
             if let summary {
@@ -1657,7 +1727,7 @@ final class AppModel {
     private func checkFreshOTPs(in freshThreads: [ThreadSummary]) async {
         for thread in freshThreads {
             guard let owner = inboxID(for: thread.id),
-                  let loaded = try? await emailsOfOne(thread.id, inboxID: owner),
+                  let loaded = try? await emailsOfOne(thread.id, inboxID: owner, diskPriority: .utility, requestPriority: .background),
                   let latest = loaded.last(where: { $0.direction == "inbound" }) else { continue }
             await findUnsubscribe(for: latest, threadID: thread.id)
             let otp = otpCodes[latest.id] ?? OTPCode.extract(from: latest)
@@ -1821,6 +1891,7 @@ final class AppModel {
                         for await (ownerID, result) in group {
                             switch result {
                             case .success(let list):
+                                lastDraftsFetchAt[ownerID] = .now
                                 for draft in list { ownership[draft.id] = ownerID }
                                 merged += list
                             case .failure(let error) where !(error is CancellationError):
@@ -1839,6 +1910,7 @@ final class AppModel {
                 } else {
                     let fetched = try await client.listDrafts(inboxID: active)
                     guard active == selectedInboxID else { return }
+                    lastDraftsFetchAt[active] = .now
                     drafts = Self.sortedDrafts(fetched)
                     draftInboxID = Dictionary(uniqueKeysWithValues: fetched.map { ($0.id, active) })
                     draftsError = nil
@@ -2285,7 +2357,11 @@ final class AppModel {
                     // known senders above still sort instantly with zero model cost.
                     continue
                 } else {
-                    let emails = try await emails(in: thread.id, inboxID: self.inboxID(for: thread.id))
+                    let emails = try await emails(
+                        in: thread.id,
+                        inboxID: self.inboxID(for: thread.id),
+                        requestPriority: announce ? .user : .background
+                    )
                     guard !Task.isCancelled else { break }
                     guard let email = emails.last(where: { $0.direction == "inbound" }) ?? emails.last else { continue }
                     let sender = EmailAddress(parsing: email.from).address
@@ -2552,6 +2628,7 @@ final class AppModel {
                         LaneSettingsStore.save(perInbox, inboxID: inbox.id)
                         let fresh = try await client.listLabels(inboxID: inbox.id)
                         labelsByInbox[inbox.id] = fresh
+                        lastLabelsFetchAt[inbox.id] = .now
                     }
                 }
                 let unifiedID = Self.unifiedLaneID(forName: name)
@@ -2572,6 +2649,7 @@ final class AppModel {
             saveLaneSettings()
             labels = try await client.listLabels(inboxID: active)
             labelsByInbox[active] = labels
+            lastLabelsFetchAt[active] = .now
             return true
         } catch {
             errorMessage = error.localizedDescription
@@ -2590,6 +2668,7 @@ final class AppModel {
                     if name != match.name || colorHex.uppercased() != match.color.uppercased() {
                         try await client.updateLabel(inboxID: inbox.id, labelID: match.id, name: name, color: colorHex)
                         labelsByInbox[inbox.id] = try await client.listLabels(inboxID: inbox.id)
+                        lastLabelsFetchAt[inbox.id] = .now
                     }
                     var perInbox = LaneSettingsStore.load(inboxID: inbox.id)
                     perInbox.descriptions[match.id] = description
@@ -2613,6 +2692,7 @@ final class AppModel {
                 try await client.updateLabel(inboxID: active, labelID: lane.id, name: name, color: colorHex)
                 labels = try await client.listLabels(inboxID: active)
                 labelsByInbox[active] = labels
+                lastLabelsFetchAt[active] = .now
                 threads = try await client.recentThreads(inboxID: active)
             }
             laneSettings.descriptions[lane.id] = description

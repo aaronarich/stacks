@@ -86,7 +86,7 @@ struct DraftsList: View {
             #if os(iOS)
             .scrollBounceBehavior(.always)
             #endif
-            .refreshable { await model.refresh() }
+            .refreshable { await model.loadDrafts() }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .background(Color.canvasBackground)

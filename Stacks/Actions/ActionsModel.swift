@@ -165,7 +165,7 @@ final class ActionsModel {
         defer { working.remove(thread.id) }
 
         do {
-            let emails = try await app.emails(in: thread.id, inboxID: inboxID)
+            let emails = try await app.emails(in: thread.id, inboxID: inboxID, requestPriority: .background)
             guard !Task.isCancelled else { return ReadOutcome(savedRecord: false, usedModel: false) }
             guard let email = emails.last(where: { $0.direction == "inbound" }) ?? emails.last else {
                 return ReadOutcome(savedRecord: false, usedModel: false)
