@@ -40,7 +40,48 @@ private extension ActionSuggestion.Kind {
     }
 }
 
-/// The due-date / event line on a board card, with a one-click add.
+/// A round checkbox that ticks a Stacks to-do off in Apple Reminders too (and reopens it).
+/// The hit area extends past the drawn circle so small sizes stay easy to tap.
+struct ReminderCheckbox: View {
+    let isDone: Bool
+    var tint: Color = .purple
+    var diameter: CGFloat = 20
+    var hitPadding: CGFloat = 5
+    let action: () -> Void
+    @State private var hovering = false
+
+    var body: some View {
+        Button(action: action) {
+            ZStack {
+                Circle()
+                    .fill(isDone ? Color.green : tint.opacity(hovering ? 0.14 : 0))
+                Circle()
+                    .strokeBorder(isDone ? Color.green : tint.opacity(hovering ? 1 : 0.75), lineWidth: diameter >= 18 ? 2 : 1.6)
+                Image(systemName: "checkmark")
+                    .font(.system(size: diameter * 0.5, weight: .heavy))
+                    .foregroundStyle(.white)
+                    .scaleEffect(isDone ? 1 : 0.4)
+                    .opacity(isDone ? 1 : 0)
+            }
+            .frame(width: diameter, height: diameter)
+            .shadow(color: isDone ? Color.green.opacity(0.35) : .clear, radius: 4)
+            .scaleEffect(hovering ? 1.08 : 1)
+            .padding(hitPadding)
+            .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .padding(-hitPadding)
+        .onHover { hovering = $0 }
+        .animation(.spring(duration: 0.3, bounce: 0.45), value: isDone)
+        .animation(.smooth(duration: 0.15), value: hovering)
+        .sensoryFeedback(.success, trigger: isDone) { old, new in new && !old }
+        .help(isDone ? "Mark as not done (in Reminders too)" : "Mark as done (in Reminders too)")
+        .accessibilityLabel(isDone ? "Mark as not done" : "Mark as done")
+    }
+}
+
+/// The due-date / event line on a board card, with a one-click add. Once it's in Reminders,
+/// the leading circle ticks it off there too.
 struct ActionChip: View {
     @Environment(ActionsModel.self) private var actions
     @Environment(AppModel.self) private var model
@@ -54,14 +95,26 @@ struct ActionChip: View {
            record.isAdded || (record.isPending && !suggestion.isPast) {
             // Done (ticked off here or in Reminders) goes quiet; added-but-open stays green.
             let done = record.stage == .completed
+            let checkable = record.reminderID != nil && record.reminderGone != true
             let tint: Color = done ? .secondary : record.isAdded ? .green : suggestion.isPast ? .red : suggestion.tint
             HStack(spacing: 6) {
-                Image(systemName: done ? "checkmark.circle.fill" : record.isAdded ? "checkmark.circle" : suggestion.kind.symbol)
+                if checkable {
+                    ReminderCheckbox(isDone: done, tint: .green, diameter: 14 * CGFloat(scale), hitPadding: 6) {
+                        actions.setCompleted(!done, threadID: thread.id)
+                    }
+                } else {
+                    Image(systemName: done ? "checkmark.circle.fill" : record.isAdded ? "checkmark.circle" : suggestion.kind.symbol)
+                }
                 Text(suggestion.shortDescription)
                     .strikethrough(done && record.reminderID != nil)
                     .lineLimit(1)
                 Spacer(minLength: 4)
-                if !record.isAdded {
+                if checkable {
+                    Text(done ? "Done" : "In Reminders")
+                        .opacity(0.8)
+                        .lineLimit(1)
+                        .contentTransition(.opacity)
+                } else if !record.isAdded {
                     if actions.working.contains(thread.id) {
                         ProgressView().controlSize(.mini)
                     } else if let inboxID = model.inboxID(for: thread.id) {
@@ -78,6 +131,8 @@ struct ActionChip: View {
             .padding(.horizontal, 8)
             .padding(.vertical, 4)
             .background(tint.opacity(0.12), in: RoundedRectangle(cornerRadius: 6))
+            .opacity(done ? 0.75 : 1)
+            .animation(.smooth(duration: 0.25), value: done)
             .help(done ? "Done: \(suggestion.title)" : record.isAdded
                   ? "Added to \(suggestion.kind.goesToCalendar ? "Calendar" : "Reminders"): \(suggestion.title)"
                   : "\(suggestion.title). Found by \(suggestion.source).")
@@ -114,6 +169,9 @@ struct ActionPanel: View {
     private var cardAccent: Color {
         if let activeDraft { return activeDraft.tint }
         if let record = actions.record(for: threadID), let suggestion = record.suggestion, !record.dismissed {
+            if record.reminderID != nil, record.reminderGone != true {
+                return record.stage == .completed ? .green : suggestion.tint
+            }
             return record.isAdded ? .green : suggestion.tint
         }
         return .purple
@@ -192,6 +250,9 @@ struct ActionPanel: View {
 
         if let activeDraft {
             editor(activeDraft)
+        } else if let record, let suggestion = record.suggestion, record.isAdded,
+                  record.reminderID != nil, record.reminderGone != true {
+            reminderRow(record: record, suggestion: suggestion)
         } else if let record, let suggestion = record.suggestion, record.isAdded {
             HStack(spacing: 10) {
                 Image(systemName: "checkmark.circle.fill")
@@ -232,6 +293,53 @@ struct ActionPanel: View {
             .padding(.horizontal, 14)
             .padding(.vertical, 11)
         }
+    }
+
+    /// A to-do that's in Reminders: tick the circle to complete it there too, tap again to reopen.
+    private func reminderRow(record: ActionRecord, suggestion: ActionSuggestion) -> some View {
+        let done = record.stage == .completed
+        let accent: Color = done ? .green : suggestion.tint
+        let subtitle: String = {
+            guard done else { return suggestion.shortDescription }
+            guard let completedAt = record.completedAt else { return "Completed" }
+            if Date.now.timeIntervalSince(completedAt) < 60 { return "Completed just now" }
+            return "Completed \(completedAt.formatted(.relative(presentation: .named)))"
+        }()
+
+        return HStack(spacing: 12) {
+            ReminderCheckbox(isDone: done, tint: suggestion.tint, diameter: 22, hitPadding: 6) {
+                actions.setCompleted(!done, threadID: threadID)
+            }
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(suggestion.title)
+                    .font(.system(size: 13, weight: .semibold, design: .rounded))
+                    .strikethrough(done)
+                    .foregroundStyle(done ? .secondary : .primary)
+                    .lineLimit(2)
+                Text(subtitle)
+                    .font(.caption)
+                    .foregroundStyle(!done && suggestion.isPast ? AnyShapeStyle(.red) : AnyShapeStyle(.secondary))
+                    .contentTransition(.opacity)
+            }
+
+            Spacer(minLength: 8)
+
+            HStack(spacing: 4) {
+                Image(systemName: done ? "checkmark" : "checklist")
+                    .font(.system(size: 10, weight: .bold))
+                Text(done ? "Done" : "In Reminders")
+                    .font(.system(size: 11, weight: .semibold, design: .rounded))
+            }
+            .foregroundStyle(accent)
+            .padding(.horizontal, 9)
+            .padding(.vertical, 4)
+            .background(accent.opacity(colorScheme == .dark ? 0.16 : 0.12), in: Capsule())
+            .fixedSize()
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 11)
+        .animation(.smooth(duration: 0.25), value: done)
     }
 
     private func suggestedRow(_ suggestion: ActionSuggestion) -> some View {
