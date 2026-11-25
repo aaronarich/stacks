@@ -15,6 +15,8 @@ struct NewMailList: View {
     @Binding var selectedThreadID: String?
     /// The list as it's showing, top to bottom. The board steps through it with J and K.
     @Binding var order: [String]
+    /// Whether this view is currently on screen (false when paged off-screen inside `CompactBoard`).
+    var isActive = true
     /// Mail that has been unread at some point since the tab opened.
     @State private var kept: Set<String> = []
     /// Mail that turned up while the tab was open; it blooms as it lands.
@@ -55,6 +57,7 @@ struct NewMailList: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .background(Color.canvasBackground)
         .onChange(of: Set(unread.map(\.id)), initial: true) { old, ids in
+            guard isActive else { return }
             // Whatever is unread when the tab opens is just the list; what arrives after blooms.
             let arrived = kept.isEmpty ? [] : ids.subtracting(old).subtracting(kept)
             kept.formUnion(ids)
@@ -65,7 +68,18 @@ struct NewMailList: View {
                 fresh.subtract(arrived)
             }
         }
-        .onChange(of: shown.map(\.id), initial: true) { _, ids in order = ids }
+        .onChange(of: isActive) { _, active in
+            if active {
+                kept = Set(unread.map(\.id))
+                order = shown.map(\.id)
+            } else {
+                kept = []
+                filter = nil
+            }
+        }
+        .onChange(of: shown.map(\.id), initial: true) { _, ids in
+            if isActive { order = ids }
+        }
         .onChange(of: model.selectedInboxID) {
             kept = []
             filter = nil

@@ -15,7 +15,7 @@ struct BoardView: View {
     /// An archived (iCloud) message open in the reader, instead of a thread.
     @State private var selectedArchiveID: String?
     /// Archive, Spam or Trash when one of them is being browsed instead of the board.
-    @State private var place: Place = .board
+    @State private var place: Place = UserDefaults.standard.bool(forKey: AppModel.alwaysOpenToNewKey) ? .new : .board
 
     /// What the window is showing: the board, one of the collected views, drafts, or a folder.
     private enum Place: Hashable {
@@ -75,11 +75,16 @@ struct BoardView: View {
     @State private var comets: [Comet] = []
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.scenePhase) private var scenePhase
     #if os(macOS)
     @Environment(\.openWindow) private var openWindow
     @Environment(\.openSettings) private var openSettings
     #endif
     @AppStorage("boardTextScale") private var boardTextScale = 1.0
+    @AppStorage(AppModel.alwaysOpenToNewKey) private var alwaysOpenToNew = false
+    /// Tracks whether the app actually went to the background so brief `.inactive` transitions
+    /// (Control Center, Notification Center, Face ID) don't jump away from what you're reading.
+    @State private var wasInBackground = false
 
     var body: some View {
         @Bindable var model = model
@@ -87,11 +92,15 @@ struct BoardView: View {
         NavigationStack {
             content
                 .environment(\.boardTextScale, boardTextScale)
-                .navigationTitle(model.isUnified ? "All Inboxes" : (model.selectedInbox?.displayName ?? "Stacks"))
                 #if os(iOS)
+                // On compact iPhone, leave the center title empty so the top-left view picker has
+                // room to show the current view's label cleanly.
+                .navigationTitle(sizeClass == .compact ? "" : (model.isUnified ? "All Inboxes" : (model.selectedInbox?.displayName ?? "Stacks")))
                 // A large title costs a phone a fifth of its screen, and it was being drawn over
                 // the open email's subject.
                 .navigationBarTitleDisplayMode(.inline)
+                #else
+                .navigationTitle(model.isUnified ? "All Inboxes" : (model.selectedInbox?.displayName ?? "Stacks"))
                 #endif
                 #if os(macOS)
                 // The top bar carries the inbox anchor on the left; the window keeps its title for
@@ -104,6 +113,16 @@ struct BoardView: View {
                 .onChange(of: place) {
                     closeReader()
                     selection = []
+                }
+                .onChange(of: scenePhase) { _, phase in
+                    if phase == .background {
+                        wasInBackground = true
+                    } else if phase == .active, wasInBackground {
+                        wasInBackground = false
+                        if alwaysOpenToNew, !showingSettings, model.composeRequest == nil, actions.requestedThread == nil {
+                            place = .new
+                        }
+                    }
                 }
                 .onChange(of: model.selectedInboxID) {
                     selectedThreadID = nil
@@ -159,6 +178,16 @@ struct BoardView: View {
                 // opening an email covers off-screen beacons cleanly and keeps the top bar centered.
                 .overlay { macReaderDrawer }
                 #else
+                .overlay(alignment: .bottomLeading) {
+                    if sizeClass == .compact, model.inboxes.count > 1, selection.isEmpty {
+                        InboxPicker(isFloating: true)
+                            .padding(.leading, 16)
+                            .padding(.bottom, 12)
+                            .ignoresSafeArea(.keyboard, edges: .bottom)
+                            .transition(.scale(scale: 0.9).combined(with: .opacity))
+                    }
+                }
+                .animation(.smooth(duration: 0.25), value: selection.isEmpty)
                 .inspector(isPresented: Binding(
                     get: { readerOpen },
                     set: { if !$0 { closeReader() } }
@@ -305,8 +334,30 @@ struct BoardView: View {
 
     @ViewBuilder
     private var content: some View {
+        #if os(iOS)
+        if sizeClass == .compact, place == .board || place == .new {
+            CompactBoard(
+                isShowingNew: Binding(
+                    get: { place == .new },
+                    set: { place = $0 ? .new : .board }
+                ),
+                selectedThreadID: $selectedThreadID,
+                laneEditor: $laneEditor,
+                selection: $selection,
+                newMailOrder: $newMailOrder
+            )
+        } else {
+            standardContent
+        }
+        #else
+        standardContent
+        #endif
+    }
+
+    @ViewBuilder
+    private var standardContent: some View {
         switch place {
-        case .board: board
+        case .board: columns
         case .new: NewMailList(selectedThreadID: $selectedThreadID, order: $newMailOrder)
         case .notes: NotesList(selectedThreadID: $selectedThreadID)
         case .todos: TodoBoard(selectedThreadID: $selectedThreadID)
@@ -314,19 +365,6 @@ struct BoardView: View {
         case .drafts: DraftsList()
         case .folder(let folder): FolderList(folder: folder, selectedThreadID: $selectedThreadID)
         }
-    }
-
-    @ViewBuilder
-    private var board: some View {
-        #if os(iOS)
-        if sizeClass == .compact {
-            CompactBoard(selectedThreadID: $selectedThreadID, laneEditor: $laneEditor, selection: $selection)
-        } else {
-            columns
-        }
-        #else
-        columns
-        #endif
     }
 
     private var columns: some View {
@@ -945,7 +983,7 @@ struct BoardView: View {
     #else
     @ToolbarContentBuilder
     private var toolbar: some ToolbarContent {
-        if model.inboxes.count > 1 {
+        if model.inboxes.count > 1, sizeClass != .compact {
             ToolbarItem(placement: .navigation) {
                 InboxPicker()
             }
@@ -954,17 +992,46 @@ struct BoardView: View {
         ToolbarItem(placement: .navigation) {
             let unread = model.unreadCards.count
             let draftCount = model.drafts.count
-            Picker("Show", selection: $place) {
-                ForEach(Place.all, id: \.self) { option in
-                    let title: String = switch option {
-                    case .new where unread > 0: "New (\(unread))"
-                    case .drafts where draftCount > 0: "Drafts (\(draftCount))"
-                    default: option.title
+            Menu {
+                Picker("Show", selection: $place) {
+                    ForEach(Place.all, id: \.self) { option in
+                        let title: String = switch option {
+                        case .new where unread > 0: "New (\(unread))"
+                        case .drafts where draftCount > 0: "Drafts (\(draftCount))"
+                        default: option.title
+                        }
+                        Label(title, systemImage: option.systemImage).tag(option)
                     }
-                    Label(title, systemImage: option.systemImage).tag(option)
                 }
+            } label: {
+                HStack(spacing: 5) {
+                    Image(systemName: place.systemImage)
+                        .font(.subheadline.weight(.semibold))
+                    Text(place.title)
+                        .font(.system(.subheadline, design: .rounded, weight: .semibold))
+                        .lineLimit(1)
+                        .fixedSize()
+                    if place == .new, unread > 0 {
+                        Text("\(unread)")
+                            .font(.system(.caption, design: .rounded, weight: .bold))
+                            .monospacedDigit()
+                            .foregroundStyle(.secondary)
+                            .fixedSize()
+                    } else if place == .drafts, draftCount > 0 {
+                        Text("\(draftCount)")
+                            .font(.system(.caption, design: .rounded, weight: .bold))
+                            .monospacedDigit()
+                            .foregroundStyle(.secondary)
+                            .fixedSize()
+                    }
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundStyle(.secondary)
+                }
+                .foregroundStyle(.primary)
+                .fixedSize()
             }
-            .pickerStyle(.menu)
+            .tint(.primary)
         }
 
         if let progress = model.sortProgress {
@@ -1187,60 +1254,101 @@ struct ThreadPager: View {
 }
 #endif
 
-/// iPhone: one lane at a time. Swipe between lanes or tap a chip.
+/// iPhone: one lane at a time, with the New view parked to the left of the first lane.
+/// Swipe all the way left from the boards to reach New, and swipe right to return to the boards.
 #if os(iOS)
 struct CompactBoard: View {
+    private enum Page: Hashable {
+        case new
+        case column(Column)
+        case emptyBoard
+    }
+
     @Environment(AppModel.self) private var model
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Binding var isShowingNew: Bool
     @Binding var selectedThreadID: String?
     @Binding var laneEditor: LaneEditor.Mode?
     @Binding var selection: Set<String>
-    @State private var current: Column = .inbox
+    @Binding var newMailOrder: [String]
+    @State private var currentPage: Page
+    @State private var lastColumn: Column = .inbox
+
+    init(
+        isShowingNew: Binding<Bool>,
+        selectedThreadID: Binding<String?>,
+        laneEditor: Binding<LaneEditor.Mode?>,
+        selection: Binding<Set<String>>,
+        newMailOrder: Binding<[String]>
+    ) {
+        self._isShowingNew = isShowingNew
+        self._selectedThreadID = selectedThreadID
+        self._laneEditor = laneEditor
+        self._selection = selection
+        self._newMailOrder = newMailOrder
+        self._currentPage = State(initialValue: isShowingNew.wrappedValue ? .new : .column(.inbox))
+    }
+
+    private var activeColumn: Column? {
+        if case .column(let column) = currentPage { column } else { nil }
+    }
 
     var body: some View {
         let visibleColumns = model.boardColumns
-        let activeColor = ColumnInfo(column: current, model: model).color
+        let activeColor: Color = activeColumn.map { ColumnInfo(column: $0, model: model).color } ?? Color(hex: "#38A3FF")
         let countsByColumn: [Column: [ThreadSummary]] = Dictionary(
             uniqueKeysWithValues: visibleColumns.map { ($0, model.threads(in: $0)) }
         )
 
-        Group {
-            if visibleColumns.isEmpty {
-                QuietEmptyState(
-                    title: "All sorted",
-                    detail: "Unsorted mail shows up in Inbox. Create a lane to start organizing.",
-                    systemImage: "sparkles"
-                )
-            } else {
-                VStack(spacing: 0) {
-                    ScrollViewReader { proxy in
-                        ScrollView(.horizontal, showsIndicators: false) {
-                            HStack(spacing: 8) {
-                                ForEach(visibleColumns) { column in
-                                    let unread = countsByColumn[column]?.count { !$0.read } ?? 0
-                                    chip(for: column, unread: unread).id(column.id)
-                                }
+        VStack(spacing: 0) {
+            if currentPage != .new, !visibleColumns.isEmpty {
+                ScrollViewReader { proxy in
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            ForEach(visibleColumns) { column in
+                                let unread = countsByColumn[column]?.count { !$0.read } ?? 0
+                                chip(for: column, unread: unread).id(column.id)
                             }
-                            .padding(.horizontal, 16)
-                            .padding(.vertical, 8)
                         }
-                        .onChange(of: current) { _, column in
-                            withAnimation(reduceMotion ? nil : .snappy(duration: 0.25)) {
-                                proxy.scrollTo(column.id, anchor: .center)
-                            }
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 8)
+                    }
+                    .onChange(of: activeColumn) { _, column in
+                        guard let column else { return }
+                        withAnimation(reduceMotion ? nil : .snappy(duration: 0.25)) {
+                            proxy.scrollTo(column.id, anchor: .center)
                         }
                     }
+                }
+                .transition(.move(edge: .top).combined(with: .opacity))
+            }
 
-                    TabView(selection: $current) {
-                        ForEach(visibleColumns) { column in
-                            list(for: column, threads: countsByColumn[column] ?? []).tag(column)
-                        }
+            TabView(selection: $currentPage) {
+                NewMailList(
+                    selectedThreadID: $selectedThreadID,
+                    order: $newMailOrder,
+                    isActive: currentPage == .new
+                )
+                .tag(Page.new)
+
+                if visibleColumns.isEmpty {
+                    QuietEmptyState(
+                        title: "All sorted",
+                        detail: "Unsorted mail shows up in Inbox. Create a lane to start organizing.",
+                        systemImage: "sparkles"
+                    )
+                    .tag(Page.emptyBoard)
+                } else {
+                    ForEach(visibleColumns) { column in
+                        list(for: column, threads: countsByColumn[column] ?? [])
+                            .tag(Page.column(column))
                     }
-                    .tabViewStyle(.page(indexDisplayMode: .never))
                 }
             }
+            .tabViewStyle(.page(indexDisplayMode: .never))
         }
+        .animation(reduceMotion ? nil : .snappy(duration: 0.25), value: currentPage == .new)
         .background {
             ZStack(alignment: .top) {
                 Color.canvasBackground
@@ -1256,22 +1364,66 @@ struct CompactBoard: View {
                 )
                 .frame(height: 180)
                 .allowsHitTesting(false)
-                .animation(reduceMotion ? nil : .smooth(duration: 0.35), value: current)
+                .animation(reduceMotion ? nil : .smooth(duration: 0.35), value: currentPage)
             }
             .ignoresSafeArea(edges: .bottom)
         }
-        .sensoryFeedback(.selection, trigger: current)
+        .sensoryFeedback(.selection, trigger: currentPage)
+        .onChange(of: currentPage) { _, page in
+            if case .column(let column) = page {
+                lastColumn = column
+            }
+            let nowNew = (page == .new)
+            if isShowingNew != nowNew {
+                isShowingNew = nowNew
+            }
+        }
+        .onChange(of: isShowingNew) { _, showNew in
+            let target: Page
+            if showNew {
+                target = .new
+            } else if visibleColumns.isEmpty {
+                target = .emptyBoard
+            } else if visibleColumns.contains(lastColumn) {
+                target = .column(lastColumn)
+            } else if let first = visibleColumns.first {
+                target = .column(first)
+            } else {
+                target = .emptyBoard
+            }
+            if currentPage != target {
+                withAnimation(reduceMotion ? nil : .snappy(duration: 0.28)) {
+                    currentPage = target
+                }
+            }
+        }
         .onChange(of: visibleColumns, initial: true) { _, columns in
-            if let first = columns.first, !columns.contains(current) { current = first }
+            if let first = columns.first, !columns.contains(lastColumn) {
+                lastColumn = first
+            }
+            switch currentPage {
+            case .new:
+                break
+            case .column(let column):
+                if columns.isEmpty {
+                    currentPage = .emptyBoard
+                } else if let first = columns.first, !columns.contains(column) {
+                    currentPage = .column(first)
+                }
+            case .emptyBoard:
+                if let first = columns.first {
+                    currentPage = .column(first)
+                }
+            }
         }
     }
 
     /// A lane's chip: its dot glows while the lane holds unread mail, and says how much.
     private func chip(for column: Column, unread: Int) -> some View {
         let info = ColumnInfo(column: column, model: model)
-        let isCurrent = column == current
+        let isCurrent = currentPage == .column(column)
         return Button {
-            withAnimation(reduceMotion ? nil : .snappy(duration: 0.28)) { current = column }
+            withAnimation(reduceMotion ? nil : .snappy(duration: 0.28)) { currentPage = .column(column) }
         } label: {
             HStack(spacing: 6) {
                 if unread > 0 {

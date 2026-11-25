@@ -49,6 +49,7 @@ final class AppModel {
     private static let selectedInboxKey = "selectedInboxID"
     private static let defaultInboxKey = "defaultInboxID"
     static let autoSortKey = "autoSortNewMail"
+    static let alwaysOpenToNewKey = "alwaysOpenToNew"
 
     /// On unless turned off in Settings.
     private var autoSortEnabled: Bool {

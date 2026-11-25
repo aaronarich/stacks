@@ -1,8 +1,13 @@
 import SwiftUI
 
-/// Toolbar drop-down for switching between Resend inboxes.
+/// Toolbar drop-down (or floating bottom-left button on iPhone) for switching between Resend inboxes.
 struct InboxPicker: View {
     @Environment(AppModel.self) private var model
+    var isFloating = false
+
+    private var currentTitle: String {
+        model.isUnified ? "All Inboxes" : (model.selectedInbox?.displayName ?? "Inbox")
+    }
 
     var body: some View {
         Menu {
@@ -43,10 +48,36 @@ struct InboxPicker: View {
                 }
             }
         } label: {
-            Label(model.isUnified ? "All Inboxes" : (model.selectedInbox?.displayName ?? "Inbox"), systemImage: "tray.2")
-                .labelStyle(.titleAndIcon)
+            if isFloating {
+                floatingLabel
+            } else {
+                Label(currentTitle, systemImage: "tray.2")
+                    .labelStyle(.titleAndIcon)
+            }
         }
+        .tint(isFloating ? Color.primary : nil)
         .help("Switch inbox (⌥⌘0, ⌘1–⌘9)")
+        .accessibilityLabel(currentTitle)
+    }
+
+    private var floatingLabel: some View {
+        ZStack(alignment: .topTrailing) {
+            Image(systemName: model.isUnified ? "tray.2" : "tray")
+                .font(.system(size: 16, weight: .medium))
+                .foregroundStyle(.primary)
+                .frame(width: 44, height: 44)
+                #if os(iOS)
+                .glassEffect(.regular.interactive(), in: .circle)
+                #endif
+            // Subtle dot when narrowed to a single inbox instead of All Inboxes.
+            if !model.isUnified {
+                Circle()
+                    .fill(Color.accentColor)
+                    .frame(width: 8, height: 8)
+                    .offset(x: -4, y: 4)
+            }
+        }
+        .contentShape(Circle())
     }
 
     private func title(for inbox: Inbox) -> String {

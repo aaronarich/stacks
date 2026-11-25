@@ -13,6 +13,7 @@ struct SettingsView: View {
     @AppStorage("readerTextScale") private var readerTextScale = 1.0
     @AppStorage("smartDarkEmails") private var smartDarkEmails = true
     @AppStorage(AppModel.autoSortKey) private var autoSort = true
+    @AppStorage(AppModel.alwaysOpenToNewKey) private var alwaysOpenToNew = false
     @AppStorage("aiSpamFilter") private var aiSpamFilter = true
     @AppStorage(AppAppearance.key) private var appearance: AppAppearance = .system
     @AppStorage("autoLoadImages") private var autoLoadImages = true
@@ -112,6 +113,14 @@ struct SettingsView: View {
                 Text("Sorting")
             } footer: {
                 Text("New mail is sorted as it arrives. Senders you've filed before go straight to the same lane; everything else is read by the on-device model. Mail already in Inbox is only sorted when you choose Sort Inbox.\n\nWith spam catching on, the sorter also moves obvious junk to Spam, along with anything from a sender you've marked as spam. Mail it only suspects stays in Inbox with a “Spam?” mark. Choosing Not Spam on a message stops its sender being treated as spam again.")
+            }
+
+            Section {
+                Toggle("Always open to New", isOn: $alwaysOpenToNew)
+            } header: {
+                Text("Startup")
+            } footer: {
+                Text("Open straight to the New view of unread mail each time you launch or return to Stacks.")
             }
 
             Section {
