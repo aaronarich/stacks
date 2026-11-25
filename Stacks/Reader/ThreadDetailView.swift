@@ -95,7 +95,7 @@ struct ThreadDetailView: View {
             if active, !isLoading { Task { await model.setRead(true, threadID: threadID, byUser: false) } }
         }
         .task(id: isActive ? listEmail?.id : nil) {
-            if isActive, let listEmail { await model.findUnsubscribe(for: listEmail) }
+            if isActive, let listEmail { await model.findUnsubscribe(for: listEmail, threadID: threadID) }
         }
         #if os(macOS)
         // ⇧⌘O still pops the email out; the unlabeled toolbar button for it is gone.
@@ -969,6 +969,10 @@ struct MessageView: View {
                 .fill(.primary.opacity(colorScheme == .dark ? 0.055 : 0.06))
                 .frame(height: 1)
 
+            if let otp = model.otpCode(for: email) {
+                otpBanner(otp)
+            }
+
             if let html = email.html, !html.isEmpty, let facts {
                 if imageLoad == nil, facts.hasRemoteContent {
                     imageBanner(html)
@@ -1086,6 +1090,26 @@ struct MessageView: View {
         guard !Task.isCancelled else { return }
         isLoadingImages = false
         imageLoadFor = (id, outcome)
+    }
+
+    private func otpBanner(_ otp: OTPCode) -> some View {
+        HStack(spacing: 10) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Verification code")
+                    .font(.system(.caption, design: .rounded, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                if let host = otp.originHost {
+                    Text(host)
+                        .font(.caption2)
+                        .foregroundStyle(.tertiary)
+                }
+            }
+            Spacer(minLength: 8)
+            CopyOTPPill(otp: otp, accentColor: accentColor)
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 9)
+        .background(accentColor.opacity(colorScheme == .dark ? 0.08 : 0.05))
     }
 
     private func proxyAuthBanner(_ html: String) -> some View {

@@ -77,6 +77,11 @@ struct ThreadCard: View {
                 .foregroundStyle(.secondary)
             }
 
+            if let otp = model.recentOTP(for: thread) {
+                CopyOTPPill(otp: otp, accentColor: laneColor, compact: true)
+                    .padding(.top, 2)
+            }
+
             ActionChip(thread: thread)
         }
         #if os(iOS)

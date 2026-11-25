@@ -1,4 +1,5 @@
 import SwiftUI
+import UserNotifications
 
 struct SettingsView: View {
     @Environment(AppModel.self) private var model
@@ -17,6 +18,8 @@ struct SettingsView: View {
     @AppStorage("aiSpamFilter") private var aiSpamFilter = true
     @AppStorage(AppAppearance.key) private var appearance: AppAppearance = .system
     @AppStorage("autoLoadImages") private var autoLoadImages = true
+    @AppStorage(OTPNotifier.enabledKey) private var otpNotifications = false
+    @State private var notificationDenied = false
     @State private var proxyMode = PrivacyProxy.mode
     @AppStorage(PrivacyProxy.nativeURLKey) private var nativeProxyURL = ""
     @AppStorage(PrivacyProxy.nativeUsernameKey) private var nativeProxyUsername = ""
@@ -386,6 +389,38 @@ struct SettingsView: View {
                 Text("Refresh")
             } footer: {
                 Text("Stacks always checks when you open it. Longer intervals save battery.")
+            }
+
+            Section {
+                Toggle("Verification code notifications", isOn: Binding(
+                    get: { otpNotifications },
+                    set: { enabled in
+                        if enabled {
+                            Task {
+                                let granted = await OTPNotifier.shared.requestAuthorization()
+                                otpNotifications = granted
+                                notificationDenied = !granted
+                            }
+                        } else {
+                            otpNotifications = false
+                            notificationDenied = false
+                        }
+                    }
+                ))
+                if notificationDenied {
+                    Text("Notifications are turned off for Stacks in System Settings.")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                }
+            } header: {
+                Text("Notifications")
+            } footer: {
+                Text("Posts a local notification with a Copy Code button when a new verification code arrives while Stacks is running, so macOS and iOS AutoFill can suggest it.")
+            }
+            .task {
+                let status = await OTPNotifier.shared.authorizationStatus()
+                notificationDenied = (status == .denied)
+                if status == .denied { otpNotifications = false }
             }
 
             Section {

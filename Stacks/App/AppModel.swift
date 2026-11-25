@@ -96,6 +96,12 @@ final class AppModel {
     /// How to unsubscribe from the list that sent an email, by email ID, once looked up.
     private(set) var unsubscribeOptions: [String: UnsubscribeOption] = [:]
     @ObservationIgnored private var unsubscribeChecked: Set<String> = []
+    /// Verification codes extracted from `OTP-Token` headers or email text, by email ID.
+    private(set) var otpCodes: [String: OTPCode] = [:]
+    /// Latest verification code per thread ID, for quick lookup on board cards and New rows.
+    private(set) var threadOTPCodes: [String: OTPCode] = [:]
+    /// Threads already seen on a previous refresh so only genuinely new arrivals notify.
+    @ObservationIgnored private var seenThreadIDsForOTP: Set<String>?
     /// Senders you unsubscribed from this run, so the button can say so.
     private(set) var unsubscribedSenders: Set<String> = []
     /// Threads the sorter filed a moment ago; their rows catch the light as they land.
@@ -1060,6 +1066,16 @@ final class AppModel {
         if stats.noteArrivals(threads) { saveStats() }
 
         let loaded = Set(threads.map(\.id))
+        let newlyArrivedForOTP: [ThreadSummary]
+        if let seen = seenThreadIDsForOTP {
+            let cutoff = Date.now.addingTimeInterval(-10 * 60)
+            newlyArrivedForOTP = threads.filter { !$0.read && !seen.contains($0.id) && $0.receivedAt >= cutoff }
+            seenThreadIDsForOTP = seen.union(loaded)
+        } else {
+            // First refresh after launch: baseline existing threads so old unread OTPs don't notify.
+            seenThreadIDsForOTP = loaded
+            newlyArrivedForOTP = []
+        }
         offBoard = offBoard.filter { !loaded.contains($0.key) }
         if !isUnified {
             emailMemory = emailMemory.filter { key, _ in
@@ -1087,6 +1103,9 @@ final class AppModel {
         if autoSortEnabled {
             autoSortTask?.cancel()
             autoSortTask = Task { await sortNewMail() }
+        }
+        if !newlyArrivedForOTP.isEmpty {
+            Task { await checkFreshOTPs(in: newlyArrivedForOTP) }
         }
         Task { await expireOldMail() }
     }
@@ -1286,12 +1305,14 @@ final class AppModel {
         if let cached, let summary, cached.matches(summary) {
             emailMemory[key] = cached
             learnSenderNames(from: cached.emails, inboxID: inboxID)
+            inspectOTPs(in: cached.emails, threadID: threadID)
             return cached.emails
         }
 
         do {
             let emails = try await client.threadEmails(inboxID: inboxID, threadID: threadID)
             learnSenderNames(from: emails, inboxID: inboxID)
+            inspectOTPs(in: emails, threadID: threadID)
             if let summary {
                 let entry = CachedThreadEmails(emailCount: max(summary.emailCount, emails.count), receivedAt: max(summary.receivedAt, emails.last?.receivedAt ?? summary.receivedAt), emails: emails)
                 emailMemory[key] = entry
@@ -1605,14 +1626,69 @@ final class AppModel {
         }
     }
 
-    // MARK: Unsubscribe
+    // MARK: Unsubscribe & OTP
 
-    /// Looks up an email's List-Unsubscribe header (once) so the reader can offer the button.
-    func findUnsubscribe(for email: ThreadEmail) async {
+    /// Verification code for a recent unread thread (within 30 minutes), shown on cards and New rows.
+    func recentOTP(for thread: ThreadSummary) -> OTPCode? {
+        guard !thread.read, Date.now.timeIntervalSince(thread.receivedAt) <= 30 * 60 else { return nil }
+        return threadOTPCodes[thread.id]
+    }
+
+    /// Verification code for a specific email shown in the reader.
+    func otpCode(for email: ThreadEmail) -> OTPCode? {
+        otpCodes[email.id] ?? OTPCode.extract(from: email)
+    }
+
+    /// Scans loaded messages for OTP codes (preferring any `OTP-Token` header already fetched).
+    private func inspectOTPs(in emails: [ThreadEmail], threadID: String) {
+        guard let latest = emails.last(where: { $0.direction == "inbound" }) else { return }
+        if let existing = otpCodes[latest.id], existing.source == .header {
+            threadOTPCodes[threadID] = existing
+            return
+        }
+        if let extracted = OTPCode.extract(from: latest) {
+            otpCodes[latest.id] = extracted
+            threadOTPCodes[threadID] = extracted
+        }
+    }
+
+    /// Inspects newly arrived unread threads for `OTP-Token` headers or body codes and posts a
+    /// local notification when enabled.
+    private func checkFreshOTPs(in freshThreads: [ThreadSummary]) async {
+        for thread in freshThreads {
+            guard let owner = inboxID(for: thread.id),
+                  let loaded = try? await emailsOfOne(thread.id, inboxID: owner),
+                  let latest = loaded.last(where: { $0.direction == "inbound" }) else { continue }
+            await findUnsubscribe(for: latest, threadID: thread.id)
+            let otp = otpCodes[latest.id] ?? OTPCode.extract(from: latest)
+            if let otp {
+                otpCodes[latest.id] = otp
+                threadOTPCodes[thread.id] = otp
+                OTPNotifier.shared.notifyIfNeeded(
+                    emailID: latest.id,
+                    threadID: thread.id,
+                    inboxID: owner,
+                    sender: latest.sender.displayName,
+                    otp: otp,
+                    receivedAt: latest.receivedAt
+                )
+            }
+        }
+    }
+
+    /// Looks up an email's inbound headers once to extract `List-Unsubscribe` and `OTP-Token`.
+    func findUnsubscribe(for email: ThreadEmail, threadID: String? = nil) async {
         guard let client, email.direction == "inbound", unsubscribeChecked.insert(email.id).inserted else { return }
         do {
-            if let option = UnsubscribeOption(headers: try await client.receivedHeaders(emailID: email.id)) {
+            let headers = try await client.receivedHeaders(emailID: email.id)
+            if let option = UnsubscribeOption(headers: headers) {
                 unsubscribeOptions[email.id] = option
+            }
+            if let otp = OTPCode.parse(headers: headers) {
+                otpCodes[email.id] = otp
+                if let threadID {
+                    threadOTPCodes[threadID] = otp
+                }
             }
         } catch is CancellationError {
             unsubscribeChecked.remove(email.id)

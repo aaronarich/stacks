@@ -12,6 +12,7 @@ struct StacksApp: App {
 
     init() {
         DiagnosticsLog.start()
+        OTPNotifier.shared.configure()
     }
 
     var body: some Scene {

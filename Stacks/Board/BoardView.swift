@@ -169,20 +169,7 @@ struct BoardView: View {
                     #endif
                 }
                 .task {
-                    Task.detached(priority: .background) {
-                        PrivateImageLoader.pruneCacheIfNeeded()
-                        AppModel.pruneAttachmentCache()
-                    }
-                    if FeatureFlags.icloudArchive { await archive.refreshCount() }
-                    #if os(iOS)
-                    // Wait briefly so quick glance-and-lock phone checks don't spawn WebKit helper processes.
-                    guard !PowerState.shared.isLowPowerMode else { return }
-                    try? await Task.sleep(for: .seconds(1.5))
-                    guard !Task.isCancelled, scenePhase == .active, !PowerState.shared.isLowPowerMode else { return }
-                    EmailWebView.warmUp()
-                    #else
-                    EmailWebView.warmUp()
-                    #endif
+                    await runStartupTasks()
                 }
                 .mailShortcuts(
                     isEnabled: (selectedThreadID != nil || !selection.isEmpty) && !showingPalette && laneEditor == nil && model.composeRequest == nil,
@@ -877,6 +864,23 @@ struct BoardView: View {
         actions.removeSuggested(for: model.members(of: id))
         selectedThreadID = model.thread(id).flatMap(neighbor)
         Task { await model.trash(threadID: id) }
+    }
+
+    private func runStartupTasks() async {
+        Task.detached(priority: .background) {
+            PrivateImageLoader.pruneCacheIfNeeded()
+            AppModel.pruneAttachmentCache()
+        }
+        if FeatureFlags.icloudArchive { await archive.refreshCount() }
+        #if os(iOS)
+        // Wait briefly so quick glance-and-lock phone checks don't spawn WebKit helper processes.
+        guard !PowerState.shared.isLowPowerMode else { return }
+        try? await Task.sleep(for: .seconds(1.5))
+        guard !Task.isCancelled, scenePhase == .active, !PowerState.shared.isLowPowerMode else { return }
+        EmailWebView.warmUp()
+        #else
+        EmailWebView.warmUp()
+        #endif
     }
 
     private func closeReader() {

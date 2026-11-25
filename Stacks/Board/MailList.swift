@@ -127,10 +127,21 @@ struct MailRow<Accessory: View>: View {
                     .font(.callout.weight(thread.read ? .regular : .semibold))
                     .foregroundStyle(thread.read ? .secondary : .primary)
                     .lineLimit(1)
-                if isCompact, showsLane { laneChip }
+                if isCompact {
+                    HStack(spacing: 6) {
+                        if showsLane { laneChip }
+                        if let otp = model.recentOTP(for: thread) {
+                            CopyOTPPill(otp: otp, accentColor: info.color, compact: true)
+                        }
+                    }
+                }
             }
 
             Spacer(minLength: 8)
+
+            if !isCompact, let otp = model.recentOTP(for: thread) {
+                CopyOTPPill(otp: otp, accentColor: info.color, compact: true)
+            }
 
             if !isCompact, showsLane || note != nil {
                 VStack(alignment: .trailing, spacing: 4) {
