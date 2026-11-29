@@ -8,9 +8,35 @@ enum CloudStore {
     private static var store: NSUbiquitousKeyValueStore { .default }
     static let didChange = NSUbiquitousKeyValueStore.didChangeExternallyNotification
 
-    /// Asks iCloud for anything newer. Call once at launch.
-    static func start() {
-        store.synchronize()
+    /// True when the device is signed into iCloud and can use key-value storage.
+    static var isAvailable: Bool {
+        FileManager.default.ubiquityIdentityToken != nil
+    }
+
+    /// Asks iCloud for anything newer. Call once at launch and when the user requests a sync.
+    @discardableResult
+    static func start() -> Bool {
+        let ok = store.synchronize()
+        DiagnosticsLog.record(
+            .info,
+            category: "iCloud",
+            "Key-value store sync started (available: \(isAvailable), ok: \(ok))"
+        )
+        return ok
+    }
+
+    static func handleExternalChange(_ notification: Notification) {
+        let reason = notification.userInfo?[NSUbiquitousKeyValueStoreChangeReasonKey] as? Int
+        switch reason {
+        case NSUbiquitousKeyValueStoreQuotaViolationChange:
+            DiagnosticsLog.record(.error, category: "iCloud", "Key-value store quota exceeded")
+        case NSUbiquitousKeyValueStoreAccountChange:
+            DiagnosticsLog.record(.info, category: "iCloud", "iCloud account changed")
+        case NSUbiquitousKeyValueStoreInitialSyncChange:
+            DiagnosticsLog.record(.info, category: "iCloud", "Initial iCloud sync completed")
+        default:
+            DiagnosticsLog.record(.info, category: "iCloud", "Received iCloud key-value update")
+        }
     }
 
     static func laneSettings(inboxID: String) -> LaneSettings? {

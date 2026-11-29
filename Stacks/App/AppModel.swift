@@ -257,6 +257,7 @@ final class AppModel {
             annotations = combinedAnnotations
             triageMemory = LocalStore.loadTriageMemory(inboxID: Self.allInboxesID)
             stats = LocalStore.loadStats(inboxID: Self.allInboxesID) ?? MailStats()
+            mergeFromCloud()
             prefetchEmails(inboxID: Self.allInboxesID)
             return
         }
@@ -287,7 +288,61 @@ final class AppModel {
     /// Folds in what the other device saved to iCloud. Runs when an inbox loads and whenever
     /// iCloud delivers a change.
     func mergeFromCloud() {
-        guard hasResendKey, !isUnified, let inboxID = selectedInboxID else { return }
+        guard hasResendKey else { return }
+
+        if isUnified {
+            var combinedAnnotations = Annotations()
+            for inbox in inboxes {
+                let localSettings = LaneSettingsStore.load(inboxID: inbox.id)
+                if let remote = CloudStore.laneSettings(inboxID: inbox.id) {
+                    let merged = localSettings.merged(with: remote)
+                    if merged != localSettings { LaneSettingsStore.save(merged, inboxID: inbox.id) }
+                    if merged != remote { CloudStore.setLaneSettings(merged, inboxID: inbox.id) }
+                } else if localSettings != LaneSettings() {
+                    var seeded = localSettings
+                    if seeded.modifiedAt == nil { seeded.modifiedAt = .now }
+                    LaneSettingsStore.save(seeded, inboxID: inbox.id)
+                    CloudStore.setLaneSettings(seeded, inboxID: inbox.id)
+                }
+
+                let localMemory = LocalStore.loadTriageMemory(inboxID: inbox.id)
+                if let remote = CloudStore.triageMemory(inboxID: inbox.id) {
+                    let merged = localMemory.merged(with: remote)
+                    if merged != localMemory { LocalStore.saveTriageMemory(merged, inboxID: inbox.id) }
+                    if merged != remote { CloudStore.setTriageMemory(merged, inboxID: inbox.id) }
+                } else if localMemory != TriageMemory() {
+                    CloudStore.setTriageMemory(localMemory, inboxID: inbox.id)
+                }
+
+                var localAnnotations = annotationsByInbox[inbox.id] ?? AnnotationStore.load(inboxID: inbox.id)
+                if let remote = CloudStore.annotations(inboxID: inbox.id) {
+                    let merged = localAnnotations.merged(with: remote)
+                    if merged != localAnnotations {
+                        localAnnotations = merged
+                        AnnotationStore.save(merged, inboxID: inbox.id)
+                    }
+                    if merged != remote { CloudStore.setAnnotations(merged, inboxID: inbox.id) }
+                } else if localAnnotations != Annotations() {
+                    CloudStore.setAnnotations(localAnnotations, inboxID: inbox.id)
+                }
+                annotationsByInbox[inbox.id] = localAnnotations
+                combinedAnnotations.notes += localAnnotations.notes
+                combinedAnnotations.merges += localAnnotations.merges
+                for (id, date) in localAnnotations.deletedNotes {
+                    if let existing = combinedAnnotations.deletedNotes[id] {
+                        combinedAnnotations.deletedNotes[id] = max(existing, date)
+                    } else {
+                        combinedAnnotations.deletedNotes[id] = date
+                    }
+                }
+            }
+            if combinedAnnotations != annotations {
+                annotations = combinedAnnotations
+            }
+            return
+        }
+
+        guard let inboxID = selectedInboxID else { return }
 
         if let remote = CloudStore.laneSettings(inboxID: inboxID) {
             let merged = laneSettings.merged(with: remote)
@@ -841,7 +896,37 @@ final class AppModel {
     }
 
     func disconnect() {
+        let existingClient = client
+        Task { await PushManager.shared.disable(using: existingClient) }
         Keychain.delete(.resendAPIKey)
+        resetSessionState()
+    }
+
+    /// Signs out completely and resets every local setting, key, proxy session, and log on this device.
+    func logOut() async {
+        let existingClient = client
+        await PushManager.shared.disable(using: existingClient)
+        PrivacyProxy.signOutAccess()
+        DiagnosticsLog.setEnabled(false)
+        DiagnosticsLog.clear()
+        Keychain.deleteAll()
+
+        // Remove each key individually rather than `removePersistentDomain`, which can stall
+        // live `@AppStorage` bindings in an open Settings window until the app relaunches.
+        if let domain = Bundle.main.bundleIdentifier,
+           let saved = UserDefaults.standard.persistentDomain(forName: domain) {
+            for key in saved.keys {
+                UserDefaults.standard.removeObject(forKey: key)
+            }
+        }
+
+        selectedInboxID = nil
+        defaultInboxID = nil
+        laneSettings = LaneSettings()
+        resetSessionState()
+    }
+
+    private func resetSessionState() {
         client = nil
         hasResendKey = false
         inboxes = []
@@ -1570,6 +1655,35 @@ final class AppModel {
     /// Archiving takes a thread off the board (it stays in Resend's archive folder).
     func archive(threadID: String) async {
         await archive(threadIDs: [threadID])
+    }
+
+    // MARK: Push Notifications
+
+    func enablePushNotifications() async -> Bool {
+        guard let client else { return false }
+        return await PushManager.shared.enable(using: client)
+    }
+
+    func disablePushNotifications() async {
+        await PushManager.shared.disable(using: client)
+    }
+
+    func handleNotificationAction(inboxID: String, threadID: String, action: String) async {
+        if thread(threadID) != nil {
+            if action == OTPNotifier.markReadActionID {
+                await setRead(true, threadIDs: [threadID])
+            } else if action == OTPNotifier.archiveActionID {
+                await archive(threadID: threadID)
+            }
+            return
+        }
+        guard let client else { return }
+        if action == OTPNotifier.markReadActionID {
+            try? await client.updateThread(inboxID: inboxID, threadID: threadID, read: true)
+        } else if action == OTPNotifier.archiveActionID {
+            try? await client.updateThread(inboxID: inboxID, threadID: threadID, folder: .archive)
+        }
+        await refresh()
     }
 
     func archive(threadIDs: [String]) async {

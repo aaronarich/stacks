@@ -13,6 +13,18 @@
 			</array>
 		</dict>
 	</array>
+	<key>ITSAppUsesNonExemptEncryption</key>
+	<false/>
+	<key>SUEnableAutomaticChecks</key>
+	<true/>
+	<key>SUFeedURL</key>
+	<string>https://github.com/aaronarich/stacks/releases/latest/download/appcast.xml</string>
+	<key>SUPublicEDKey</key>
+	<string>gBj3L2CrI/cDM2OJxmNE6ygFqRQTDxfKmTHpEZL2k7A=</string>
+	<key>UIBackgroundModes</key>
+	<array>
+		<string>remote-notification</string>
+	</array>
 	<key>UIApplicationShortcutItems</key>
 	<array>
 		<dict>

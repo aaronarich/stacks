@@ -9,8 +9,14 @@ final class OTPNotifier: NSObject, UNUserNotificationCenterDelegate {
     static let enabledKey = "otpNotificationsEnabled"
 
     private static let categoryID = "stacks.otp"
+    private static let mailCategoryID = "stacks.mail"
     private nonisolated static let copyActionID = "stacks.otp.copy"
+    nonisolated static let markReadActionID = "stacks.mail.markRead"
+    nonisolated static let archiveActionID = "stacks.mail.archive"
     private static let notifiedKey = "otpNotifiedEmailIDs"
+
+    nonisolated static let didTapThreadNotification = Notification.Name("StacksDidTapThreadNotification")
+    nonisolated static let didTriggerMailAction = Notification.Name("StacksDidTriggerMailAction")
 
     private var notifiedIDs: [String]
     private var configured = false
@@ -34,13 +40,29 @@ final class OTPNotifier: NSObject, UNUserNotificationCenterDelegate {
             title: "Copy Code",
             options: []
         )
-        let category = UNNotificationCategory(
+        let otpCategory = UNNotificationCategory(
             identifier: Self.categoryID,
             actions: [copyAction],
             intentIdentifiers: [],
             options: []
         )
-        center.setNotificationCategories([category])
+        let markReadAction = UNNotificationAction(
+            identifier: Self.markReadActionID,
+            title: "Mark as Read",
+            options: []
+        )
+        let archiveAction = UNNotificationAction(
+            identifier: Self.archiveActionID,
+            title: "Archive",
+            options: []
+        )
+        let mailCategory = UNNotificationCategory(
+            identifier: Self.mailCategoryID,
+            actions: [markReadAction, archiveAction],
+            intentIdentifiers: [],
+            options: []
+        )
+        center.setNotificationCategories([otpCategory, mailCategory])
     }
 
     func requestAuthorization() async -> Bool {
@@ -123,11 +145,39 @@ final class OTPNotifier: NSObject, UNUserNotificationCenterDelegate {
         didReceive response: UNNotificationResponse
     ) async {
         let userInfo = response.notification.request.content.userInfo
-        if response.actionIdentifier == Self.copyActionID,
-           let code = userInfo["otpCode"] as? String {
-            await MainActor.run {
-                OTPClipboard.copy(code)
+        let inboxID = (userInfo["inboxID"] as? String) ?? (userInfo["inbox_id"] as? String)
+        let threadID = (userInfo["threadID"] as? String) ?? (userInfo["thread_id"] as? String)
+
+        switch response.actionIdentifier {
+        case Self.copyActionID:
+            if let code = userInfo["otpCode"] as? String {
+                await MainActor.run {
+                    OTPClipboard.copy(code)
+                }
             }
+        case Self.markReadActionID, Self.archiveActionID:
+            if let inboxID, let threadID {
+                let action = response.actionIdentifier
+                await MainActor.run {
+                    NotificationCenter.default.post(
+                        name: Self.didTriggerMailAction,
+                        object: nil,
+                        userInfo: ["inboxID": inboxID, "threadID": threadID, "action": action]
+                    )
+                }
+            }
+        case UNNotificationDefaultActionIdentifier:
+            if let inboxID, let threadID {
+                await MainActor.run {
+                    NotificationCenter.default.post(
+                        name: Self.didTapThreadNotification,
+                        object: nil,
+                        userInfo: ["inboxID": inboxID, "threadID": threadID]
+                    )
+                }
+            }
+        default:
+            break
         }
     }
 }

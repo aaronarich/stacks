@@ -8,13 +8,16 @@ import Security
 /// signed by a free Personal Team doesn't get (errSecMissingEntitlement, -34018). On macOS we then
 /// fall back to the classic login keychain, which works for sandboxed apps without it.
 nonisolated enum Keychain {
-    enum Key: String {
+    enum Key: String, CaseIterable {
         case resendAPIKey = "resend-api-key"
         case anthropicAPIKey = "anthropic-api-key"
         case proxyToken = "privacy-proxy-token"
         case proxyAccessToken = "privacy-proxy-access-token"
         case nativeProxyPassword = "native-proxy-password"
         case icloudAppPassword = "icloud-app-password"
+        case pushHookID = "push-hook-id"
+        case pushManageToken = "push-manage-token"
+        case pushResendWebhookID = "push-resend-webhook-id"
     }
 
     private static let service = "com.aaronrich.Stacks"
@@ -59,6 +62,12 @@ nonisolated enum Keychain {
     static func delete(_ key: Key) {
         for store in Store.allCases {
             SecItemDelete(baseQuery(key, store) as CFDictionary)
+        }
+    }
+
+    static func deleteAll() {
+        for key in Key.allCases {
+            delete(key)
         }
     }
 

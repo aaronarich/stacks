@@ -1,9 +1,17 @@
 import SwiftUI
+#if os(macOS)
+import AppKit
+#endif
 
 @main
 struct StacksApp: App {
     #if os(iOS)
     @UIApplicationDelegateAdaptor(StacksAppDelegate.self) private var appDelegate
+    #else
+    @NSApplicationDelegateAdaptor(StacksMacAppDelegate.self) private var macAppDelegate
+    #endif
+    #if os(macOS)
+    @State private var updater = AppUpdater()
     #endif
     @State private var model = AppModel()
     @State private var actions = ActionsModel()
@@ -13,6 +21,7 @@ struct StacksApp: App {
     init() {
         DiagnosticsLog.start()
         OTPNotifier.shared.configure()
+        PushManager.shared.startIfEnabled()
     }
 
     var body: some Scene {
@@ -31,6 +40,10 @@ struct StacksApp: App {
         #if os(macOS)
         .defaultSize(width: 1320, height: 840)
         .commands {
+            CommandGroup(after: .appInfo) {
+                Button("Check for Updates…") { updater.checkForUpdates() }
+                    .disabled(!updater.canCheckForUpdates)
+            }
             ComposeCommands(model: model)
             UndoCommands(model: model)
             PaletteCommands()
@@ -94,6 +107,7 @@ struct StacksApp: App {
                 .environment(model)
                 .environment(actions)
                 .environment(archive)
+                .environment(updater)
                 .frame(width: 520)
         }
         #endif
@@ -101,6 +115,29 @@ struct StacksApp: App {
 }
 
 #if os(macOS)
+private final class StacksMacAppDelegate: NSObject, NSApplicationDelegate {
+    func application(
+        _ application: NSApplication,
+        didRegisterForRemoteNotificationsWithDeviceToken deviceToken: Data
+    ) {
+        PushManager.shared.didRegister(deviceToken: deviceToken)
+    }
+
+    func application(
+        _ application: NSApplication,
+        didFailToRegisterForRemoteNotificationsWithError error: any Error
+    ) {
+        PushManager.shared.didFailToRegister(error: error)
+    }
+
+    func application(
+        _ application: NSApplication,
+        didReceiveRemoteNotification userInfo: [String: Any]
+    ) {
+        _ = PushManager.shared.handleRemoteNotification(userInfo: userInfo)
+    }
+}
+
 private struct ComposeCommands: Commands {
     let model: AppModel
 

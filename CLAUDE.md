@@ -131,22 +131,20 @@ Set these up on each machine; none of it is committed.
   iCloud: `IMAPClient(host:port:tls: false)` talks plain TCP to a local stand-in server, and each
   file compiles standalone with `swiftc` alongside the model files it uses.
 
-## Pending: iCloud sync
+## iCloud sync, Push Relay & Releases
 
-The sync code is written (`CloudStore` for lane settings, sorting memory, merges, note text;
-`NoteFiles` for note attachments in an iCloud Drive container) but **switched off**, because the
-project's team (`DEVELOPMENT_TEAM`) was a free Personal Team, which can't use iCloud. The owner's
-paid Apple Developer enrollment was pending as of 2026-11-17.
-
-To switch it on once Xcode → Settings → Apple Accounts shows a non-personal team:
-
-1. Select that team for the target (Signing & Capabilities).
-2. Set the target's `CODE_SIGN_ENTITLEMENTS` build setting to `Config/Stacks.entitlements`.
-3. Do a signed build. If it fails with "Personal development teams … do not support the iCloud
-   capability", the enrollment still isn't active; remove the setting again so the app builds.
-
-None of the iCloud paths have run against real iCloud. Expect to debug them, the attachment
-container most of all.
+- **iCloud sync**: enabled via `Config/Stacks-iOS.entitlements`, `Config/Stacks-macOS-Debug.entitlements`,
+  and `Config/Stacks-macOS-Release.entitlements` (iCloud KV store for lane settings, sorting memory,
+  merges, note text; iCloud Drive container for `NoteFiles`; `keychain-access-groups` for iCloud Keychain
+  syncing of API keys and sharing them with `StacksNotificationService`).
+- **Zero-knowledge Push Relay** (`Push/worker.js`, deployed at `stacks-push.aarich.dev`): translates
+  Resend `inbox.email.received` webhooks into opaque `mutable-content: 1` APNs pushes (`{ inbox_id,
+  thread_id, email_id }`). `StacksNotificationService` fetches the email locally using the shared
+  Keychain API key. Run `node Push/test.mjs` to test the Worker locally.
+- **macOS Auto-Updates & Releases**: Sparkle 2 (`AppUpdater.swift`) checks
+  `https://github.com/aaronarich/stacks/releases/latest/download/appcast.xml`. Run
+  `./scripts/release.sh <version>` to archive, Developer ID export, package `.dmg`, notarize,
+  staple, sign `appcast.xml`, and publish to GitHub Releases.
 
 ## Tooling notes
 

@@ -391,6 +391,45 @@ nonisolated struct ResendClient: Sendable {
         return headers
     }
 
+    // MARK: Webhooks
+
+    struct CreatedWebhook: Decodable, Sendable {
+        let id: String
+        let signingSecret: String
+    }
+
+    struct WebhookSummary: Decodable, Sendable {
+        let id: String
+        let endpoint: String
+        let events: [String]?
+        let status: String?
+    }
+
+    private struct CreateWebhookBody: Encodable {
+        let endpoint: String
+        let events: [String]
+    }
+
+    private struct WebhookListResponse: Decodable, Sendable {
+        let data: [WebhookSummary]
+    }
+
+    /// Creates a Resend webhook directly from this device so the push relay never needs the user's API key.
+    func createWebhook(endpoint: String, events: [String]) async throws -> CreatedWebhook {
+        try await send("POST", ["webhooks"], body: CreateWebhookBody(endpoint: endpoint, events: events))
+    }
+
+    /// Lists webhooks on the user's Resend account.
+    func listWebhooks() async throws -> [WebhookSummary] {
+        let page: WebhookListResponse = try await send("GET", ["webhooks"])
+        return page.data
+    }
+
+    /// Removes a previously created Resend webhook.
+    func deleteWebhook(id: String) async throws {
+        let _: ObjectRef = try await send("DELETE", ["webhooks", id])
+    }
+
     /// Fetches a signed download URL and file bytes for an email attachment (inbound or outbound).
     func downloadAttachment(emailID: String, attachmentID: String, filename: String? = nil, inbound: Bool) async throws -> (data: Data, filename: String?) {
         struct AttachmentDetail: Decodable, Sendable {

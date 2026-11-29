@@ -23,6 +23,22 @@ nonisolated final class DiagnosticsLog: NSObject, MXMetricManagerSubscriber, @un
     }
 
     static let shared = DiagnosticsLog()
+    static let enabledKey = "diagnosticLoggingEnabled"
+
+    /// Off by default so nothing is logged to disk unless the user turns on debugging in Settings.
+    static var isEnabled: Bool {
+        UserDefaults.standard.bool(forKey: enabledKey)
+    }
+
+    static func setEnabled(_ enabled: Bool) {
+        UserDefaults.standard.set(enabled, forKey: enabledKey)
+        if enabled {
+            shared.startIfNeeded()
+            record(.info, category: "Diagnostics", "Diagnostic logging enabled (\(environmentHeader()))")
+        } else {
+            shared.stopIfNeeded()
+        }
+    }
 
     private static let logger = Logger(
         subsystem: Bundle.main.bundleIdentifier ?? "com.aaronrich.Stacks",
@@ -33,6 +49,7 @@ nonisolated final class DiagnosticsLog: NSObject, MXMetricManagerSubscriber, @un
 
     private let queue = DispatchQueue(label: "stacks.diagnostics.log", qos: .utility)
     private var started = false
+    private var exceptionHandlerInstalled = false
 
     private nonisolated(unsafe) static var previousExceptionHandler: (@convention(c) (NSException) -> Void)?
 
@@ -40,8 +57,10 @@ nonisolated final class DiagnosticsLog: NSObject, MXMetricManagerSubscriber, @un
         super.init()
     }
 
-    /// Starts MetricKit subscription and uncaught exception logging. Safe to call more than once.
+    /// Starts MetricKit subscription and uncaught exception logging when the user has enabled
+    /// diagnostic logging in Settings. Safe to call more than once.
     static func start() {
+        guard isEnabled else { return }
         shared.startIfNeeded()
     }
 
@@ -54,11 +73,22 @@ nonisolated final class DiagnosticsLog: NSObject, MXMetricManagerSubscriber, @un
         guard shouldStart else { return }
 
         MXMetricManager.shared.add(self)
-        installExceptionHandler()
+        installExceptionHandlerIfNeeded()
         Self.record(.info, category: "Lifecycle", "App started (\(Self.environmentHeader()))")
     }
 
+    private func stopIfNeeded() {
+        let wasStarted: Bool = queue.sync {
+            guard started else { return false }
+            started = false
+            return true
+        }
+        guard wasStarted else { return }
+        MXMetricManager.shared.remove(self)
+    }
+
     static func record(_ level: Level, category: String, _ message: String) {
+        guard isEnabled else { return }
         let cleaned = message
             .replacingOccurrences(of: "\r\n", with: " ")
             .replacingOccurrences(of: "\n", with: " ")
@@ -80,6 +110,7 @@ nonisolated final class DiagnosticsLog: NSObject, MXMetricManagerSubscriber, @un
 
     /// Synchronous write used inside the uncaught-exception handler right before the process exits.
     private static func recordSynchronously(_ level: Level, category: String, _ message: String) {
+        guard isEnabled else { return }
         let timestamp = ISO8601DateFormatter().string(from: Date())
         let line = "\(timestamp) [\(level.rawValue)] [\(category)] \(message)\n"
         shared.queue.sync {
@@ -89,7 +120,13 @@ nonisolated final class DiagnosticsLog: NSObject, MXMetricManagerSubscriber, @un
 
     // MARK: - Uncaught Objective-C exceptions
 
-    private func installExceptionHandler() {
+    private func installExceptionHandlerIfNeeded() {
+        let shouldInstall: Bool = queue.sync {
+            guard !exceptionHandlerInstalled else { return false }
+            exceptionHandlerInstalled = true
+            return true
+        }
+        guard shouldInstall else { return }
         Self.previousExceptionHandler = NSGetUncaughtExceptionHandler()
         NSSetUncaughtExceptionHandler { exception in
             let stack = exception.callStackSymbols.joined(separator: "\n  ")
@@ -102,7 +139,7 @@ nonisolated final class DiagnosticsLog: NSObject, MXMetricManagerSubscriber, @un
     // MARK: - MetricKit
 
     func didReceive(_ payloads: [MXDiagnosticPayload]) {
-        guard !payloads.isEmpty else { return }
+        guard Self.isEnabled, !payloads.isEmpty else { return }
         queue.async {
             let fm = FileManager.default
             let dir = Self.logsDirectory

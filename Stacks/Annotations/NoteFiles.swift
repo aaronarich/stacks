@@ -16,19 +16,28 @@ nonisolated enum NoteFiles {
     /// emptied at launch: the undo history doesn't outlive the app, so nothing can need them then.
     private static let stashRoot = AnnotationStore.root.appending(path: "files-deleted")
 
+    static var isUsingCloud: Bool { cloudRoot.withLock { $0 != nil } }
+
     /// Looks for the iCloud container (off the main thread; the lookup can block) and moves any
     /// device-only files into it. Call once at launch.
     static func start() {
         Task.detached(priority: .utility) {
             try? FileManager.default.removeItem(at: stashRoot)
-            guard let container = FileManager.default.url(forUbiquityContainerIdentifier: nil) else { return }
+            guard let container = FileManager.default.url(forUbiquityContainerIdentifier: nil) else {
+                DiagnosticsLog.record(.info, category: "iCloud", "iCloud Drive container unavailable; keeping note files local")
+                return
+            }
             let root = container.appending(path: "Documents/NoteFiles")
             try? FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
             cloudRoot.withLock { $0 = root }
+            DiagnosticsLog.record(.info, category: "iCloud", "iCloud Drive container ready for note attachments")
 
             let stranded = (try? FileManager.default.contentsOfDirectory(at: localRoot, includingPropertiesForKeys: nil)) ?? []
             for file in stranded {
                 try? FileManager.default.setUbiquitous(true, itemAt: file, destinationURL: root.appending(path: file.lastPathComponent))
+            }
+            if !stranded.isEmpty {
+                DiagnosticsLog.record(.info, category: "iCloud", "Migrated \(stranded.count) local note attachment(s) to iCloud Drive")
             }
         }
     }

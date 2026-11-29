@@ -5,6 +5,9 @@ struct RootView: View {
     @Environment(AppModel.self) private var model
     @Environment(ActionsModel.self) private var actions
     @Environment(\.scenePhase) private var scenePhase
+    #if os(macOS)
+    @Environment(\.openWindow) private var openWindow
+    #endif
     @AppStorage("refreshInterval") private var interval: RefreshInterval = .fifteenMinutes
     @State private var wasInBackground = false
     @State private var backgroundedAt: Date?
@@ -53,8 +56,29 @@ struct RootView: View {
         }
         .appAppearance()
         .task(id: PollSchedule(interval: interval, isActive: scenePhase == .active)) { await poll() }
-        .onReceive(NotificationCenter.default.publisher(for: CloudStore.didChange)) { _ in
+        .onReceive(NotificationCenter.default.publisher(for: CloudStore.didChange)) { notification in
+            CloudStore.handleExternalChange(notification)
             model.mergeFromCloud()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: PushManager.didReceiveMailPush)) { _ in
+            Task { await model.refresh() }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: OTPNotifier.didTapThreadNotification)) { notification in
+            guard let inboxID = notification.userInfo?["inboxID"] as? String,
+                  let threadID = notification.userInfo?["threadID"] as? String else { return }
+            let ref = ThreadRef(inboxID: inboxID, threadID: threadID)
+            #if os(macOS)
+            openWindow(value: ref)
+            #else
+            actions.requestedThread = ref
+            #endif
+            Task { await model.refresh() }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: OTPNotifier.didTriggerMailAction)) { notification in
+            guard let inboxID = notification.userInfo?["inboxID"] as? String,
+                  let threadID = notification.userInfo?["threadID"] as? String,
+                  let action = notification.userInfo?["action"] as? String else { return }
+            Task { await model.handleNotificationAction(inboxID: inboxID, threadID: threadID, action: action) }
         }
     }
 

@@ -4,6 +4,10 @@ import UserNotifications
 struct SettingsView: View {
     @Environment(AppModel.self) private var model
     @Environment(ArchiveModel.self) private var archive
+    @Environment(\.dismiss) private var dismiss
+    #if os(macOS)
+    @Environment(AppUpdater.self) private var updater
+    #endif
     @AppStorage(ArchiveModel.appleIDKey) private var archiveAppleID = ""
     @AppStorage(ArchiveModel.includeAttachmentsKey) private var archiveAttachments = true
     @State private var appPassword = ""
@@ -19,6 +23,9 @@ struct SettingsView: View {
     @AppStorage(AppAppearance.key) private var appearance: AppAppearance = .system
     @AppStorage("autoLoadImages") private var autoLoadImages = true
     @AppStorage(OTPNotifier.enabledKey) private var otpNotifications = false
+    @AppStorage(PushManager.enabledKey) private var pushNotifications = false
+    @AppStorage(PushManager.relayURLKey) private var pushRelayURL = ""
+    @State private var showAdvancedPush = false
     @State private var notificationDenied = false
     @State private var proxyMode = PrivacyProxy.mode
     @AppStorage(PrivacyProxy.nativeURLKey) private var nativeProxyURL = ""
@@ -35,7 +42,11 @@ struct SettingsView: View {
     @State private var anthropicKey = ""
     @State private var hasAnthropicKey = Keychain.read(.anthropicAPIKey) != nil
     @State private var isSavingResend = false
+    @AppStorage(DiagnosticsLog.enabledKey) private var diagnosticLogging = false
     @State private var logSummary = DiagnosticsLog.summary()
+    @State private var cloudSyncStatus: String?
+    @State private var confirmingLogOut = false
+    @State private var isLoggingOut = false
 
     var body: some View {
         Form {
@@ -144,7 +155,7 @@ struct SettingsView: View {
                 case .off:
                     EmptyView()
                 case .native:
-                    TextField("Proxy address", text: $nativeProxyURL, prompt: Text("socks5://127.0.0.1:1080"))
+                    TextField("Proxy address", text: $nativeProxyURL, prompt: Text(verbatim: "socks5://127.0.0.1:1080"))
                         .autocorrectionDisabled()
                         #if os(iOS)
                         .textInputAutocapitalization(.never)
@@ -188,7 +199,7 @@ struct SettingsView: View {
                         }
                     }
                 case .worker:
-                    TextField("Proxy address", text: $proxyURL, prompt: Text("https://stacks-proxy.aarich.dev"))
+                    TextField("Proxy address", text: $proxyURL, prompt: Text(verbatim: "https://stacks-proxy.aarich.dev"))
                         .autocorrectionDisabled()
                         #if os(iOS)
                         .textInputAutocapitalization(.never)
@@ -275,7 +286,7 @@ struct SettingsView: View {
 
             if FeatureFlags.icloudArchive {
                 Section {
-                    TextField("iCloud Mail address", text: $archiveAppleID, prompt: Text("you@icloud.com"))
+                    TextField("iCloud Mail address", text: $archiveAppleID, prompt: Text(verbatim: "you@icloud.com"))
                         .autocorrectionDisabled()
                         #if os(iOS)
                         .textInputAutocapitalization(.never)
@@ -392,6 +403,48 @@ struct SettingsView: View {
             }
 
             Section {
+                Toggle(isOn: Binding(
+                    get: { pushNotifications },
+                    set: { enabled in
+                        Task {
+                            if enabled {
+                                let ok = await model.enablePushNotifications()
+                                pushNotifications = ok
+                                let status = await OTPNotifier.shared.authorizationStatus()
+                                notificationDenied = (status == .denied)
+                            } else {
+                                pushNotifications = false
+                                await model.disablePushNotifications()
+                            }
+                        }
+                    }
+                )) {
+                    HStack(spacing: 8) {
+                        Text("Push notifications for new mail")
+                        if PushManager.shared.isBusy {
+                            ProgressView().controlSize(.small)
+                        }
+                    }
+                }
+                .disabled(!model.hasResendKey || PushManager.shared.isBusy)
+
+                if let status = PushManager.shared.statusMessage {
+                    HStack(spacing: 6) {
+                        if PushManager.shared.isRegistered && !PushManager.shared.isBusy {
+                            Image(systemName: "checkmark.circle.fill")
+                                .foregroundStyle(.green)
+                        }
+                        Text(status)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                if let error = PushManager.shared.errorMessage {
+                    Text(error)
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                }
+
                 Toggle("Verification code notifications", isOn: Binding(
                     get: { otpNotifications },
                     set: { enabled in
@@ -412,10 +465,20 @@ struct SettingsView: View {
                         .font(.caption)
                         .foregroundStyle(.orange)
                 }
+
+                DisclosureGroup("Push relay (advanced)", isExpanded: $showAdvancedPush) {
+                    TextField("Relay address", text: $pushRelayURL, prompt: Text(verbatim: PushManager.defaultRelayURL))
+                        .autocorrectionDisabled()
+                        #if os(iOS)
+                        .textInputAutocapitalization(.never)
+                        .keyboardType(.URL)
+                        #endif
+                        .disabled(pushNotifications || PushManager.shared.isBusy)
+                }
             } header: {
                 Text("Notifications")
             } footer: {
-                Text("Posts a local notification with a Copy Code button when a new verification code arrives while Stacks is running, so macOS and iOS AutoFill can suggest it.")
+                Text("Instant push registers a Resend webhook directly from your device. Your Resend API key never leaves your device, and no email content crosses the push relay—only opaque message IDs so Stacks can fetch the message locally. Verification code notifications also support AutoFill and one-tap Copy Code.")
             }
             .task {
                 let status = await OTPNotifier.shared.authorizationStatus()
@@ -424,45 +487,154 @@ struct SettingsView: View {
             }
 
             Section {
-                LabeledContent("Recorded logs") {
-                    Text(diagnosticsSummaryText)
-                        .foregroundStyle(.secondary)
-                        .monospacedDigit()
+                HStack(spacing: 8) {
+                    Image(systemName: CloudStore.isAvailable ? "checkmark.icloud.fill" : "icloud.slash")
+                        .foregroundStyle(CloudStore.isAvailable ? .green : .secondary)
+                    Text(CloudStore.isAvailable ? "iCloud Sync active" : "Sign in to iCloud in System Settings to sync")
+                        .foregroundStyle(CloudStore.isAvailable ? .primary : .secondary)
                 }
-                #if os(iOS)
-                ShareLink(
-                    item: DiagnosticsReport(),
-                    preview: SharePreview("Stacks Diagnostics")
-                ) {
-                    Label("Export Logs", systemImage: "square.and.arrow.up")
+                if CloudStore.isAvailable {
+                    LabeledContent("Note attachments") {
+                        Text(NoteFiles.isUsingCloud ? "iCloud Drive" : "This device only")
+                            .foregroundStyle(.secondary)
+                    }
+                    HStack {
+                        Button("Sync Now") {
+                            CloudStore.start()
+                            model.mergeFromCloud()
+                            cloudSyncStatus = "Synced at \(Date.now.formatted(date: .omitted, time: .shortened))"
+                        }
+                        if let cloudSyncStatus {
+                            Spacer()
+                            Text(cloudSyncStatus)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
                 }
-                Button("Clear Logs", role: .destructive) {
-                    DiagnosticsLog.clear()
-                    logSummary = DiagnosticsLog.summary()
-                }
-                .disabled(logSummary.totalBytes == 0)
-                #else
+            } header: {
+                Text("iCloud Sync")
+            } footer: {
+                Text("Syncs your lane settings, sorting memory, notes, merged threads, note attachments, and saved API keys across your Mac and iPhone.")
+            }
+
+            #if os(macOS)
+            Section {
+                Toggle("Check for updates automatically", isOn: Binding(
+                    get: { updater.automaticallyChecksForUpdates },
+                    set: { updater.automaticallyChecksForUpdates = $0 }
+                ))
+                Toggle("Download updates automatically", isOn: Binding(
+                    get: { updater.automaticallyDownloadsUpdates },
+                    set: { updater.automaticallyDownloadsUpdates = $0 }
+                ))
+                .disabled(!updater.automaticallyChecksForUpdates)
                 HStack {
+                    Button("Check for Updates…") { updater.checkForUpdates() }
+                        .disabled(!updater.canCheckForUpdates)
+                    Spacer()
+                    Text(appVersionText)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            } header: {
+                Text("Updates")
+            } footer: {
+                Text("Downloads signed updates from GitHub Releases and installs them when you relaunch.")
+            }
+            #endif
+
+            Section {
+                Toggle("Diagnostic logging", isOn: Binding(
+                    get: { diagnosticLogging },
+                    set: { enabled in
+                        diagnosticLogging = enabled
+                        DiagnosticsLog.setEnabled(enabled)
+                        logSummary = DiagnosticsLog.summary()
+                    }
+                ))
+                if diagnosticLogging || logSummary.totalBytes > 0 {
+                    LabeledContent("Recorded logs") {
+                        Text(diagnosticsSummaryText)
+                            .foregroundStyle(.secondary)
+                            .monospacedDigit()
+                    }
+                    #if os(iOS)
                     ShareLink(
                         item: DiagnosticsReport(),
                         preview: SharePreview("Stacks Diagnostics")
                     ) {
                         Label("Export Logs", systemImage: "square.and.arrow.up")
                     }
-                    Spacer()
                     Button("Clear Logs", role: .destructive) {
                         DiagnosticsLog.clear()
                         logSummary = DiagnosticsLog.summary()
                     }
                     .disabled(logSummary.totalBytes == 0)
+                    #else
+                    HStack {
+                        ShareLink(
+                            item: DiagnosticsReport(),
+                            preview: SharePreview("Stacks Diagnostics")
+                        ) {
+                            Label("Export Logs", systemImage: "square.and.arrow.up")
+                        }
+                        Spacer()
+                        Button("Clear Logs", role: .destructive) {
+                            DiagnosticsLog.clear()
+                            logSummary = DiagnosticsLog.summary()
+                        }
+                        .disabled(logSummary.totalBytes == 0)
+                    }
+                    #endif
                 }
-                #endif
             } header: {
                 Text("Diagnostics")
             } footer: {
-                Text("Keeps recent errors, app lifecycle events, and Apple crash reports on this device so you can share them when troubleshooting. Nothing is sent automatically.")
+                Text("Off by default. Turn on when troubleshooting an issue to record recent errors, app events, and crash reports on this device. Nothing is sent automatically.")
             }
             .onAppear { logSummary = DiagnosticsLog.summary() }
+
+            if model.hasResendKey {
+                Section {
+                    Button(role: .destructive) {
+                        confirmingLogOut = true
+                    } label: {
+                        HStack {
+                            Text(isLoggingOut ? "Logging out…" : "Log Out")
+                            if isLoggingOut {
+                                Spacer()
+                                ProgressView().controlSize(.small)
+                            }
+                        }
+                    }
+                    .disabled(isLoggingOut)
+                    .confirmationDialog("Log out of Stacks?", isPresented: $confirmingLogOut) {
+                        Button("Log Out", role: .destructive) {
+                            isLoggingOut = true
+                            Task {
+                                await model.logOut()
+                                resendKey = ""
+                                anthropicKey = ""
+                                hasAnthropicKey = false
+                                nativeProxyPassword = ""
+                                hasNativeProxyPassword = false
+                                proxyMode = .off
+                                accessSession = nil
+                                proxyStatus = nil
+                                cloudSyncStatus = nil
+                                logSummary = DiagnosticsLog.summary()
+                                isLoggingOut = false
+                                dismiss()
+                            }
+                        }
+                    } message: {
+                        Text("Removes your saved API keys, privacy proxy settings, push registration, local cache, and preferences from this device. Your emails in Resend aren't affected.")
+                    }
+                } footer: {
+                    Text("Clears all settings and credentials on this device and returns to the welcome screen.")
+                }
+            }
         }
         .formStyle(.grouped)
         .navigationTitle("Settings")
@@ -521,6 +693,15 @@ struct SettingsView: View {
         let crashes = logSummary.crashReportCount == 1 ? "1 crash report" : "\(logSummary.crashReportCount) crash reports"
         return "\(size) · \(crashes)"
     }
+
+    #if os(macOS)
+    private var appVersionText: String {
+        let info = Bundle.main.infoDictionary
+        let version = info?["CFBundleShortVersionString"] as? String ?? "0.1"
+        let build = info?["CFBundleVersion"] as? String ?? "1"
+        return "Version \(version) (\(build))"
+    }
+    #endif
 }
 
 private struct TextScaleSlider: View {

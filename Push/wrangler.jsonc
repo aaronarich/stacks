@@ -1,0 +1,44 @@
+{
+  "name": "stacks-push",
+  "main": "worker.js",
+  "compatibility_date": "2026-11-01",
+  // Disable workers.dev and preview URLs so every request goes through the custom domain
+  // (where Cloudflare WAF & Edge Rate Limiting rules protect your Worker limits).
+  "workers_dev": false,
+  "preview_urls": false,
+  "routes": [{ "pattern": "stacks-push.aarich.dev", "custom_domain": true }],
+  // Privacy: keep invocation logs disabled so Cloudflare never retains request metadata.
+  "observability": {
+    "logs": {
+      "enabled": false
+    }
+  },
+  // Create the namespace once with:
+  //   wrangler kv namespace create PUSH_STORE
+  // and paste the returned `id` below before running `wrangler deploy`.
+  "kv_namespaces": [
+    {
+      "binding": "PUSH_STORE",
+      "id": "f7ea92a8d82e4579bba320dfaae9b65e"
+    }
+  ],
+  // Native Cloudflare Workers rate limiters (zero KV writes).
+  "ratelimits": [
+    {
+      "name": "REGISTER_LIMITER",
+      "namespace_id": "1001",
+      "simple": {
+        "limit": 10,
+        "period": 60
+      }
+    },
+    {
+      "name": "HOOK_LIMITER",
+      "namespace_id": "1002",
+      "simple": {
+        "limit": 30,
+        "period": 60
+      }
+    }
+  ]
+}

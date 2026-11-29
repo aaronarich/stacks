@@ -68,6 +68,27 @@ final class StacksAppDelegate: NSObject, UIApplicationDelegate {
         configuration.delegateClass = StacksSceneDelegate.self
         return configuration
     }
+
+    func application(
+        _ application: UIApplication,
+        didRegisterForRemoteNotificationsWithDeviceToken deviceToken: Data
+    ) {
+        PushManager.shared.didRegister(deviceToken: deviceToken)
+    }
+
+    func application(
+        _ application: UIApplication,
+        didFailToRegisterForRemoteNotificationsWithError error: any Error
+    ) {
+        PushManager.shared.didFailToRegister(error: error)
+    }
+
+    func application(
+        _ application: UIApplication,
+        didReceiveRemoteNotification userInfo: [AnyHashable: Any]
+    ) async -> UIBackgroundFetchResult {
+        PushManager.shared.handleRemoteNotification(userInfo: userInfo) ? .newData : .noData
+    }
 }
 
 final class StacksSceneDelegate: NSObject, UIWindowSceneDelegate {
