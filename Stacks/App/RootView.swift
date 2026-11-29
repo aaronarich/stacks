@@ -63,16 +63,18 @@ struct RootView: View {
         .onReceive(NotificationCenter.default.publisher(for: PushManager.didReceiveMailPush)) { _ in
             Task { await model.refresh() }
         }
+        .onAppear {
+            if let pending = OTPNotifier.shared.consumePendingThreadTap() {
+                openThreadFromNotification(pending)
+            }
+        }
         .onReceive(NotificationCenter.default.publisher(for: OTPNotifier.didTapThreadNotification)) { notification in
-            guard let inboxID = notification.userInfo?["inboxID"] as? String,
-                  let threadID = notification.userInfo?["threadID"] as? String else { return }
-            let ref = ThreadRef(inboxID: inboxID, threadID: threadID)
-            #if os(macOS)
-            openWindow(value: ref)
-            #else
-            actions.requestedThread = ref
-            #endif
-            Task { await model.refresh() }
+            if let pending = OTPNotifier.shared.consumePendingThreadTap() {
+                openThreadFromNotification(pending)
+            } else if let inboxID = notification.userInfo?["inboxID"] as? String,
+                      let threadID = notification.userInfo?["threadID"] as? String {
+                openThreadFromNotification(ThreadRef(inboxID: inboxID, threadID: threadID))
+            }
         }
         .onReceive(NotificationCenter.default.publisher(for: OTPNotifier.didTriggerMailAction)) { notification in
             guard let inboxID = notification.userInfo?["inboxID"] as? String,
@@ -80,6 +82,15 @@ struct RootView: View {
                   let action = notification.userInfo?["action"] as? String else { return }
             Task { await model.handleNotificationAction(inboxID: inboxID, threadID: threadID, action: action) }
         }
+    }
+
+    private func openThreadFromNotification(_ ref: ThreadRef) {
+        #if os(macOS)
+        openWindow(value: ref)
+        #else
+        actions.requestedThread = ref
+        #endif
+        Task { await model.refresh() }
     }
 
     private func poll() async {

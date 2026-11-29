@@ -20,10 +20,17 @@ final class OTPNotifier: NSObject, UNUserNotificationCenterDelegate {
 
     private var notifiedIDs: [String]
     private var configured = false
+    /// Held if a notification tap arrives during cold launch before `RootView` is mounted.
+    private(set) var pendingThreadTap: ThreadRef?
 
     private override init() {
         self.notifiedIDs = UserDefaults.standard.stringArray(forKey: Self.notifiedKey) ?? []
         super.init()
+    }
+
+    func consumePendingThreadTap() -> ThreadRef? {
+        defer { pendingThreadTap = nil }
+        return pendingThreadTap
     }
 
     static var isEnabled: Bool {
@@ -133,48 +140,67 @@ final class OTPNotifier: NSObject, UNUserNotificationCenterDelegate {
 
     // MARK: - UNUserNotificationCenterDelegate
 
+    // Use the synchronous completion-handler ObjC delegate methods instead of the Swift `async`
+    // overloads: under Swift 6 (`MainActor` default isolation), the ObjC-to-async bridge thunk
+    // for `UNUserNotificationCenterDelegate` can crash on executor isolation checks when tapping
+    // a notification.
     nonisolated func userNotificationCenter(
         _ center: UNUserNotificationCenter,
-        willPresent notification: UNNotification
-    ) async -> UNNotificationPresentationOptions {
-        [.banner, .list, .sound]
+        willPresent notification: UNNotification,
+        withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void
+    ) {
+        completionHandler([.banner, .list, .sound])
     }
 
     nonisolated func userNotificationCenter(
         _ center: UNUserNotificationCenter,
-        didReceive response: UNNotificationResponse
-    ) async {
+        didReceive response: UNNotificationResponse,
+        withCompletionHandler completionHandler: @escaping () -> Void
+    ) {
         let userInfo = response.notification.request.content.userInfo
+        let actionIdentifier = response.actionIdentifier
         let inboxID = (userInfo["inboxID"] as? String) ?? (userInfo["inbox_id"] as? String)
         let threadID = (userInfo["threadID"] as? String) ?? (userInfo["thread_id"] as? String)
+        let otpCode = userInfo["otpCode"] as? String
 
-        switch response.actionIdentifier {
+        Task { @MainActor in
+            OTPNotifier.shared.handleNotificationResponse(
+                actionIdentifier: actionIdentifier,
+                inboxID: inboxID,
+                threadID: threadID,
+                otpCode: otpCode
+            )
+        }
+        completionHandler()
+    }
+
+    private func handleNotificationResponse(
+        actionIdentifier: String,
+        inboxID: String?,
+        threadID: String?,
+        otpCode: String?
+    ) {
+        switch actionIdentifier {
         case Self.copyActionID:
-            if let code = userInfo["otpCode"] as? String {
-                await MainActor.run {
-                    OTPClipboard.copy(code)
-                }
+            if let otpCode {
+                OTPClipboard.copy(otpCode)
             }
         case Self.markReadActionID, Self.archiveActionID:
             if let inboxID, let threadID {
-                let action = response.actionIdentifier
-                await MainActor.run {
-                    NotificationCenter.default.post(
-                        name: Self.didTriggerMailAction,
-                        object: nil,
-                        userInfo: ["inboxID": inboxID, "threadID": threadID, "action": action]
-                    )
-                }
+                NotificationCenter.default.post(
+                    name: Self.didTriggerMailAction,
+                    object: nil,
+                    userInfo: ["inboxID": inboxID, "threadID": threadID, "action": actionIdentifier]
+                )
             }
         case UNNotificationDefaultActionIdentifier:
             if let inboxID, let threadID {
-                await MainActor.run {
-                    NotificationCenter.default.post(
-                        name: Self.didTapThreadNotification,
-                        object: nil,
-                        userInfo: ["inboxID": inboxID, "threadID": threadID]
-                    )
-                }
+                pendingThreadTap = ThreadRef(inboxID: inboxID, threadID: threadID)
+                NotificationCenter.default.post(
+                    name: Self.didTapThreadNotification,
+                    object: nil,
+                    userInfo: ["inboxID": inboxID, "threadID": threadID]
+                )
             }
         default:
             break
