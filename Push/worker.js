@@ -372,7 +372,11 @@ async function handleWebhook(request, env, hookId) {
     return json({ ok: true, ignored: true }, 200);
   }
   const data = event?.data;
-  if (!data || (data.source && data.source !== "inbound")) {
+  if (!data) {
+    return json({ ok: true, ignored: true }, 200);
+  }
+  // Resend sends `data.source = "system"` on inbox.email.received; direction lives on `data.email.direction`.
+  if (data.email?.direction && data.email.direction !== "inbound") {
     return json({ ok: true, ignored: true }, 200);
   }
 

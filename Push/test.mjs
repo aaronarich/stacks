@@ -186,12 +186,15 @@ async function runTests() {
     const rawBody = JSON.stringify({
       type: "inbox.email.received",
       data: {
-        source: "inbound",
+        source: "system",
         inbox_id: "inb_abc",
         thread_id: "thr_xyz",
         email_id: "msg_123",
-        from: "secret-sender@example.com",
-        subject: "Top Secret Subject",
+        email: {
+          direction: "inbound",
+          from: "secret-sender@example.com",
+          subject: "Top Secret Subject",
+        },
         text: "Private body text",
       },
     });
