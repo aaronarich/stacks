@@ -1,5 +1,8 @@
 import SwiftUI
 import UniformTypeIdentifiers
+#if os(iOS)
+import PhotosUI
+#endif
 
 /// Floating Compose sheet for brand-new emails (⌘N), resumed Resend drafts, popped-out replies
 /// from `InlineReplyCard`, and iPhone replies/forwards.
@@ -31,6 +34,10 @@ struct ComposeSheet: View {
     @State private var didFinish = false
     @State private var errorMessage: String?
     @State private var pickingFiles = false
+    #if os(iOS)
+    @State private var pickingPhotos = false
+    @State private var selectedPhotoItems: [PhotosPickerItem] = []
+    #endif
     @State private var autoSaveTask: Task<Void, Never>?
     @FocusState private var focusedField: Field?
 
@@ -199,6 +206,18 @@ struct ComposeSheet: View {
         ) { result in
             handleFileSelection(result)
         }
+        #if os(iOS)
+        .photosPicker(
+            isPresented: $pickingPhotos,
+            selection: $selectedPhotoItems,
+            matching: .any(of: [.images, .videos])
+        )
+        .onChange(of: selectedPhotoItems) { _, items in
+            guard !items.isEmpty else { return }
+            selectedPhotoItems = []
+            Task { await addPhotos(items) }
+        }
+        #endif
         .dropDestination(for: URL.self) { urls, _ in
             addFiles(urls)
             return !urls.isEmpty
@@ -634,30 +653,28 @@ struct ComposeSheet: View {
         #endif
 
         return HStack(spacing: isCompactIOS ? 8 : 10) {
-            Button {
-                pickingFiles = true
-            } label: {
-                if isCompactIOS {
-                    Image(systemName: "paperclip")
-                        .font(.system(size: 16, weight: .medium))
-                        .foregroundStyle(.primary.opacity(0.88))
-                        .frame(width: btnHeight, height: btnHeight)
-                        .background(.primary.opacity(colorScheme == .dark ? 0.09 : 0.06), in: Circle())
-                        .contentShape(Circle())
-                        .accessibilityLabel("Attach")
-                } else {
-                    Label("Attach", systemImage: "paperclip")
-                        .font(btnFont)
-                        .lineLimit(1)
-                        .fixedSize()
-                        .foregroundStyle(.primary.opacity(0.88))
-                        .padding(.horizontal, 10)
-                        .frame(height: btnHeight)
-                        .background(.primary.opacity(colorScheme == .dark ? 0.09 : 0.06), in: Capsule())
+            #if os(iOS)
+            Menu {
+                Button("Photo Library", systemImage: "photo.on.rectangle") {
+                    pickingPhotos = true
                 }
+                Button("Choose Files", systemImage: "folder") {
+                    pickingFiles = true
+                }
+            } label: {
+                attachButtonLabel(btnHeight: btnHeight, btnFont: btnFont)
             }
             .buttonStyle(.plain)
             .disabled(isSending)
+            #else
+            Button {
+                pickingFiles = true
+            } label: {
+                attachButtonLabel(btnHeight: btnHeight, btnFont: btnFont)
+            }
+            .buttonStyle(.plain)
+            .disabled(isSending)
+            #endif
 
             if !(isThreadReply && replyKind == .forward) {
                 Button {
@@ -859,6 +876,28 @@ struct ComposeSheet: View {
         }
     }
 
+    @ViewBuilder
+    private func attachButtonLabel(btnHeight: CGFloat, btnFont: Font) -> some View {
+        if isCompactIOS {
+            Image(systemName: "paperclip")
+                .font(.system(size: 16, weight: .medium))
+                .foregroundStyle(.primary.opacity(0.88))
+                .frame(width: btnHeight, height: btnHeight)
+                .background(.primary.opacity(colorScheme == .dark ? 0.09 : 0.06), in: Circle())
+                .contentShape(Circle())
+                .accessibilityLabel("Attach")
+        } else {
+            Label("Attach", systemImage: "paperclip")
+                .font(btnFont)
+                .lineLimit(1)
+                .fixedSize()
+                .foregroundStyle(.primary.opacity(0.88))
+                .padding(.horizontal, 10)
+                .frame(height: btnHeight)
+                .background(.primary.opacity(colorScheme == .dark ? 0.09 : 0.06), in: Capsule())
+        }
+    }
+
     private func handleFileSelection(_ result: Result<[URL], Error>) {
         guard case .success(let urls) = result else { return }
         addFiles(urls)
@@ -881,4 +920,39 @@ struct ComposeSheet: View {
             }
         }
     }
+
+    #if os(iOS)
+    private func addPhotos(_ items: [PhotosPickerItem]) async {
+        errorMessage = nil
+        var runningSize = totalAttachmentBytes
+        var nextIndex = attachments.count + 1
+
+        for item in items {
+            do {
+                guard let data = try await item.loadTransferable(type: Data.self) else {
+                    errorMessage = "Couldn't load one of the selected photos."
+                    continue
+                }
+                if runningSize + data.count > OutgoingAttachment.maxTotalBytes {
+                    errorMessage = "Attachments can total at most 25 MB."
+                    break
+                }
+                let type = item.supportedContentTypes.first(where: { $0.preferredFilenameExtension != nil }) ?? .jpeg
+                let ext = type.preferredFilenameExtension ?? "jpg"
+                let mime = type.preferredMIMEType ?? "image/jpeg"
+                let prefix = type.conforms(to: .movie) ? "video" : "photo"
+                let attachment = OutgoingAttachment(
+                    filename: "\(prefix)-\(nextIndex).\(ext)",
+                    contentType: mime,
+                    data: data
+                )
+                runningSize += attachment.size
+                nextIndex += 1
+                attachments.append(attachment)
+            } catch {
+                errorMessage = "Couldn't load one of the selected photos."
+            }
+        }
+    }
+    #endif
 }
