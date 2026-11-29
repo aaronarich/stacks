@@ -1037,8 +1037,12 @@ struct MessageView: View {
             if let html = email.html, !html.isEmpty, let facts {
                 if imageLoad == nil, facts.hasRemoteContent {
                     imageBanner(html)
-                } else if imageLoad?.proxyAuthRequired == true {
-                    proxyAuthBanner(html)
+                } else {
+                    #if os(macOS)
+                    if imageLoad?.proxyAuthRequired == true {
+                        proxyAuthBanner(html)
+                    }
+                    #endif
                 }
 
                 let paper = facts.appearance == .paper

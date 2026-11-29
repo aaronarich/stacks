@@ -244,7 +244,19 @@ nonisolated enum PrivateImageLoader {
 
     @concurrent
     static func load(_ html: String) async -> Outcome {
-        let proxy = PrivacyProxy.active
+        let rawProxy = PrivacyProxy.active
+        #if os(iOS)
+        // On mobile, if the Cloudflare proxy isn't signed in or set up, load images directly
+        // as normal instead of blocking the email view with a proxy warning.
+        let proxy: PrivacyProxy.Active?
+        if case .worker(let config) = rawProxy, !config.isAuthorized {
+            proxy = nil
+        } else {
+            proxy = rawProxy
+        }
+        #else
+        let proxy = rawProxy
+        #endif
         var outcome = Outcome(html: html, viaProxy: proxy != nil)
         var toFetch: [String] = []
         var queued = Set<String>()
@@ -333,11 +345,26 @@ nonisolated enum PrivateImageLoader {
             let response: URLResponse
             switch proxy {
             case .worker(let config):
+                #if os(iOS)
+                if config.isAuthorized {
+                    let (workerData, workerResponse) = try await PrivacyProxy.proxySession.data(
+                        for: PrivacyProxy.request("image", target: url, config: config)
+                    )
+                    if PrivacyProxy.isAuthChallenge(workerResponse) {
+                        (data, response) = try await session.data(for: URLRequest(url: url))
+                    } else {
+                        (data, response) = (workerData, workerResponse)
+                    }
+                } else {
+                    (data, response) = try await session.data(for: URLRequest(url: url))
+                }
+                #else
                 guard config.isAuthorized else { return .authRequired }
                 (data, response) = try await PrivacyProxy.proxySession.data(
                     for: PrivacyProxy.request("image", target: url, config: config)
                 )
                 if PrivacyProxy.isAuthChallenge(response) { return .authRequired }
+                #endif
             case .native(let native):
                 guard let proxySession = PrivacyProxy.imageSession(for: native, headers: imageHeaders) else { return .failed }
                 (data, response) = try await proxySession.data(for: URLRequest(url: url))
