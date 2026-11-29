@@ -1002,7 +1002,7 @@ struct BoardView: View {
     /// The 5 workspace tabs shown in the center capsule. Sent, Drafts, Archive, Spam, and Trash
     /// have their own strip on the right (`folderTabs`).
     private var workspaceTabs: [TopTab<Place>] {
-        let primary: [Place] = [.board, .new, .notes, .todos, .analytics]
+        let primary: [Place] = [.new, .board, .notes, .todos, .analytics]
         return primary.map { place in
             var tab = TopTab(id: place, title: place.title, systemImage: place.systemImage)
             if place == .new { tab.badge = model.unreadCards.count }
@@ -1516,6 +1516,30 @@ struct CompactBoard: View {
             .overlay { Capsule().strokeBorder(info.color.opacity(isCurrent ? 0.6 : 0), lineWidth: 1) }
         }
         .buttonStyle(.plain)
+        .contextMenu {
+            if case .lane(let id) = column, let lane = model.lane(id),
+               let index = model.lanes.firstIndex(where: { $0.id == lane.id }) {
+                Button("Move Left", systemImage: "arrow.left") {
+                    withAnimation(reduceMotion ? nil : .snappy(duration: 0.28)) {
+                        model.moveLane(lane, by: -1)
+                    }
+                }
+                .disabled(index == 0)
+
+                Button("Move Right", systemImage: "arrow.right") {
+                    withAnimation(reduceMotion ? nil : .snappy(duration: 0.28)) {
+                        model.moveLane(lane, by: 1)
+                    }
+                }
+                .disabled(index == model.lanes.count - 1)
+
+                Divider()
+
+                Button("Edit Lane…", systemImage: "pencil") {
+                    laneEditor = .edit(lane)
+                }
+            }
+        }
     }
 
     private func list(for column: Column, threads: [ThreadSummary]) -> some View {

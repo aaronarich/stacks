@@ -291,6 +291,20 @@ final class AppModel {
         guard hasResendKey else { return }
 
         if isUnified {
+            // Sync the unified board's own lane order and settings (keyed by `allInboxesID`).
+            if let remote = CloudStore.laneSettings(inboxID: Self.allInboxesID) {
+                let merged = laneSettings.merged(with: remote)
+                if merged != laneSettings {
+                    laneSettings = merged
+                    LaneSettingsStore.save(merged, inboxID: Self.allInboxesID)
+                }
+                if merged != remote { CloudStore.setLaneSettings(merged, inboxID: Self.allInboxesID) }
+            } else if laneSettings != LaneSettings() {
+                if laneSettings.modifiedAt == nil { laneSettings.modifiedAt = .now }
+                LaneSettingsStore.save(laneSettings, inboxID: Self.allInboxesID)
+                CloudStore.setLaneSettings(laneSettings, inboxID: Self.allInboxesID)
+            }
+
             var combinedAnnotations = Annotations()
             for inbox in inboxes {
                 let localSettings = LaneSettingsStore.load(inboxID: inbox.id)

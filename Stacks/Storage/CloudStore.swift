@@ -72,5 +72,6 @@ enum CloudStore {
         encoder.outputFormatting = .sortedKeys
         guard let data = try? encoder.encode(value), data != store.data(forKey: key) else { return }
         store.set(data, forKey: key)
+        store.synchronize()
     }
 }
