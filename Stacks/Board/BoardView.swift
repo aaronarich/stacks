@@ -129,7 +129,10 @@ struct BoardView: View {
                         #else
                         let launchedByQuickAction = false
                         #endif
-                        if alwaysOpenToNew, !launchedByQuickAction, !showingSettings, model.composeRequest == nil, actions.requestedThread == nil {
+                        let openedFromNotification = OTPNotifier.shared.pendingThreadTap != nil || OTPNotifier.shared.handledTapRecently
+                        if alwaysOpenToNew, !launchedByQuickAction, !openedFromNotification, !showingSettings,
+                           model.composeRequest == nil, actions.requestedThread == nil,
+                           selectedThreadID == nil, selectedArchiveID == nil {
                             place = .new
                         }
                     }
@@ -150,7 +153,9 @@ struct BoardView: View {
                 }
                 #endif
                 .onChange(of: model.selectedInboxID) {
-                    selectedThreadID = nil
+                    if !OTPNotifier.shared.handledTapRecently {
+                        selectedThreadID = nil
+                    }
                     selection = []
                 }
                 .onChange(of: selectedThreadID) { _, id in
@@ -311,14 +316,16 @@ struct BoardView: View {
             actions.pruneStaleSuggestions(app: model)
             Task { await actions.applyAutomatic(app: model) }
         }
-        .onChange(of: actions.requestedThread) { _, ref in
+        .onChange(of: actions.requestedThread, initial: true) { _, ref in
             guard let ref else { return }
             actions.requestedThread = nil
             Task {
                 if !model.isUnified, ref.inboxID != model.selectedInboxID {
                     await model.switchInbox(to: ref.inboxID)
-                } else if model.isUnified, model.thread(ref.threadID) == nil {
-                    await model.switchInbox(to: ref.inboxID)
+                    // Let SwiftUI flush the inbox change before opening the requested thread.
+                    await Task.yield()
+                } else if model.thread(ref.threadID) == nil {
+                    await model.refresh()
                 }
                 selectedThreadID = ref.threadID
             }

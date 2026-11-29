@@ -22,6 +22,13 @@ final class OTPNotifier: NSObject, UNUserNotificationCenterDelegate {
     private var configured = false
     /// Held if a notification tap arrives during cold launch before `RootView` is mounted.
     private(set) var pendingThreadTap: ThreadRef?
+    /// Timestamp of the last notification tap so "Always open to New" doesn't override it when
+    /// the scene finishes becoming active right after tapping a notification.
+    private(set) var lastTapAt: Date = .distantPast
+
+    var handledTapRecently: Bool {
+        Date.now.timeIntervalSince(lastTapAt) < 2.0
+    }
 
     private override init() {
         self.notifiedIDs = UserDefaults.standard.stringArray(forKey: Self.notifiedKey) ?? []
@@ -195,6 +202,7 @@ final class OTPNotifier: NSObject, UNUserNotificationCenterDelegate {
             }
         case UNNotificationDefaultActionIdentifier:
             if let inboxID, let threadID {
+                lastTapAt = .now
                 pendingThreadTap = ThreadRef(inboxID: inboxID, threadID: threadID)
                 NotificationCenter.default.post(
                     name: Self.didTapThreadNotification,
