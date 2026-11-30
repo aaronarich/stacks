@@ -7,7 +7,8 @@ import UserNotifications
 ///
 /// The push relay only forwards `{ inbox_id, thread_id, email_id }`; this extension reads the
 /// user's Resend API key from the shared Keychain access group, fetches the message locally,
-/// and populates the notification banner without any email content crossing the relay or APNs.
+/// and fills in the banner (sender's name, their address, the subject) without any email content
+/// crossing the relay or APNs.
 final class NotificationService: UNNotificationServiceExtension, @unchecked Sendable {
     private struct DeliveryBox: @unchecked Sendable {
         let handler: (UNNotificationContent) -> Void
@@ -87,13 +88,16 @@ final class NotificationService: UNNotificationServiceExtension, @unchecked Send
     }
 
     private static func apply(email: FetchedMail, to content: UNMutableNotificationContent) {
-        let sender = formatSender(email.from)
-        let subject = (email.subject ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let sender = Sender(parsing: email.from)
+        let subject = (email.subject ?? "")
+            .components(separatedBy: .whitespacesAndNewlines)
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
         let plainBody = cleanPlainText(text: email.text, html: email.html)
 
         // Detect verification codes (OTP-Token header first, then heuristic) for AutoFill + Copy Code.
         if let otp = extractOTP(headers: email.headers, subject: subject, body: plainBody) {
-            content.title = sender
+            content.title = sender.title
             content.subtitle = ""
             if let host = otp.originHost {
                 content.body = "\(otp.code) is your verification code for \(host)."
@@ -105,34 +109,56 @@ final class NotificationService: UNNotificationServiceExtension, @unchecked Send
             return
         }
 
-        content.title = sender
-        if !subject.isEmpty && !plainBody.isEmpty {
-            content.subtitle = subject
-            content.body = String(plainBody.prefix(240))
-        } else if !subject.isEmpty {
-            content.subtitle = ""
-            content.body = subject
-        } else {
-            content.subtitle = ""
-            content.body = plainBody.isEmpty ? "New email" : String(plainBody.prefix(240))
-        }
+        // Who it's from and what it's about, nothing else. The body stays out of the banner: the
+        // start of most mail is preheader filler, link addresses or leftover markup, and it read
+        // as raw data on the lock screen.
+        content.title = sender.title
+        content.subtitle = sender.subtitle
+        content.body = subject.isEmpty ? "No subject" : subject
         content.categoryIdentifier = "stacks.mail"
     }
 
-    private static func formatSender(_ raw: String?) -> String {
-        guard let raw = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
-            return "New Mail"
+    /// The two sender lines of a banner: the name, and under it the address.
+    private struct Sender {
+        let title: String
+        let subtitle: String
+
+        /// Longer addresses are cut in the middle so the domain, the part worth reading, stays.
+        private static let addressLimit = 36
+
+        init(parsing raw: String?) {
+            let trimmed = (raw ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            var name = ""
+            var address = trimmed
+            if let open = trimmed.lastIndex(of: "<"), let close = trimmed.lastIndex(of: ">"), open < close {
+                address = trimmed[trimmed.index(after: open)..<close].trimmingCharacters(in: .whitespaces)
+                name = trimmed[..<open]
+                    .trimmingCharacters(in: .whitespaces)
+                    .trimmingCharacters(in: CharacterSet(charactersIn: "\"'"))
+                    .trimmingCharacters(in: .whitespaces)
+            }
+            let shortAddress = Self.shortened(address)
+            if !name.isEmpty, name.caseInsensitiveCompare(address) != .orderedSame {
+                title = name
+                subtitle = shortAddress
+            } else {
+                // No name to show, so the address is the headline and isn't repeated under it.
+                title = shortAddress.isEmpty ? "New Mail" : shortAddress
+                subtitle = ""
+            }
         }
-        if let angle = raw.firstIndex(of: "<") {
-            let name = raw[..<angle]
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-                .trimmingCharacters(in: CharacterSet(charactersIn: "\"'"))
-            if !name.isEmpty { return name }
-            let addr = raw[raw.index(after: angle)...]
-                .trimmingCharacters(in: CharacterSet(charactersIn: "> "))
-            if !addr.isEmpty { return addr }
+
+        private static func shortened(_ address: String) -> String {
+            guard address.count > addressLimit else { return address }
+            guard let at = address.lastIndex(of: "@") else {
+                return String(address.prefix(addressLimit - 1)) + "…"
+            }
+            let domain = address[at...]
+            let room = addressLimit - domain.count - 1
+            // A domain that fills the line by itself leaves nothing to keep but the front.
+            guard room >= 3 else { return String(address.prefix(addressLimit - 1)) + "…" }
+            return String(address[..<at].prefix(room)) + "…" + domain
         }
-        return raw
     }
 
     private static func cleanPlainText(text: String?, html: String?) -> String {
