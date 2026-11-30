@@ -5,7 +5,7 @@ A minimal Cloudflare Worker that turns Resend `inbox.email.received` webhooks in
 ## Privacy & Security Guarantees
 
 - **Zero user credentials stored:** Users' Resend API keys never leave their devices.
-- **Zero email content stored or forwarded:** The Worker only extracts `{ inbox_id, thread_id, email_id }`, immediately discards any other webhook fields, disables Cloudflare invocation logs (`observability.logs.enabled = false`), and sends only opaque IDs to APNs.
+- **Zero email content stored or forwarded:** The Worker only extracts `{ inbox_id, thread_id, email_id }`, immediately discards any other webhook fields, never writes its own logs, and sends only opaque IDs to APNs. Cloudflare Workers Logs is on (`observability` in `wrangler.jsonc`): it keeps one invocation log per request (method, URL with the hook ID, status, client IP) for 3 days, visible only in the Cloudflare account.
 - **Encrypted at rest + auto-expiring:** Every KV routing entry (`whsec_...` + up to 6 APNs tokens) is encrypted with AES-256-GCM (`ENCRYPTION_KEY`) and automatically expires after 90 days of inactivity.
 - **Proof-of-APNs-Token anti-abuse:** Before performing any KV write on registration, the Worker sends a silent `apns-expiration: 0` probe to Apple APNs. Forged or foreign-app tokens fail with `403` and perform zero KV writes.
 - **Zero KV writes on normal email delivery:** Each incoming email uses 1 KV read and 0 KV writes. Per-hook and per-IP rate limits use Cloudflare's native `ratelimits` binding (0 KV writes). Dead tokens (`410 Unregistered`) are auto-pruned.

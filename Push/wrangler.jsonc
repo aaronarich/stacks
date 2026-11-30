@@ -7,10 +7,17 @@
   "workers_dev": false,
   "preview_urls": false,
   "routes": [{ "pattern": "stacks-push.aarich.dev", "custom_domain": true }],
-  // Privacy: keep invocation logs disabled so Cloudflare never retains request metadata.
+  // Workers Logs: one invocation log per request (method, URL, status, timing), kept by
+  // Cloudflare for 3 days on the free plan and visible only in this account. It's there so
+  // rejected, throttled and failed requests can be seen. The Worker itself logs nothing, so no
+  // email content or device tokens reach the logs, but request URLs (which hold hook IDs) and
+  // client IPs do. Set "enabled" to false to go back to keeping no request metadata.
   "observability": {
+    "enabled": true,
     "logs": {
-      "enabled": false
+      "enabled": true,
+      "invocation_logs": true,
+      "head_sampling_rate": 1
     }
   },
   // Create the namespace once with:

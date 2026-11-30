@@ -11,7 +11,8 @@
 //   - Encrypts the stored routing blob (`webhookSecret` + APNs device tokens) at rest with
 //     AES-256-GCM using `env.ENCRYPTION_KEY`.
 //   - Auto-expires every KV record after 90 days of inactivity (`TTL_SECONDS`).
-//   - Zero payload/identifier logging (`observability.logs.enabled = false` in wrangler.jsonc).
+//   - Zero payload/identifier logging: the Worker never calls console.*. Cloudflare's own
+//     invocation logs (method, URL, status) are on in wrangler.jsonc for 3-day debugging.
 //
 // Anti-abuse & Cloudflare limit protections:
 //   - Proof-of-APNs-Token: before writing to KV on registration/device-add, sends a silent
