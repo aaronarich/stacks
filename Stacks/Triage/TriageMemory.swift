@@ -1,12 +1,14 @@
 import Foundation
 
 /// One time you filed a thread by hand (drag, menu, or ⌘K). `laneID` is `nil` when you put it
-/// back in Inbox.
+/// back in Inbox. When the move undid an automatic sort, `correctedFromLaneID` records which lane
+/// the sorter had wrongly picked so future prompts and lane descriptions learn the boundary.
 nonisolated struct FilingExample: Codable, Hashable, Sendable {
     let sender: String
     let subject: String
     let laneID: String?
     let date: Date
+    var correctedFromLaneID: String? = nil
 }
 
 /// What Stacks remembers about sorting one inbox. Saved on this device and mirrored through iCloud.
@@ -76,8 +78,19 @@ nonisolated struct TriageMemory: Codable, Hashable, Sendable {
     }
 
     @discardableResult
-    mutating func record(sender: String, subject: String, laneID: String?) -> FilingExample {
-        let example = FilingExample(sender: sender.lowercased(), subject: String(subject.prefix(120)), laneID: laneID, date: .now)
+    mutating func record(
+        sender: String,
+        subject: String,
+        laneID: String?,
+        correctedFromLaneID: String? = nil
+    ) -> FilingExample {
+        let example = FilingExample(
+            sender: sender.lowercased(),
+            subject: String(subject.prefix(120)),
+            laneID: laneID,
+            date: .now,
+            correctedFromLaneID: correctedFromLaneID
+        )
         examples.append(example)
         if examples.count > Self.maxExamples { examples.removeFirst(examples.count - Self.maxExamples) }
         return example
@@ -101,14 +114,16 @@ nonisolated struct TriageMemory: Codable, Hashable, Sendable {
         return laneID
     }
 
-    /// Past filing to show the models: this sender first, then their domain, then the most recent.
+    /// Past filing to show the models: this sender first, then their domain, then AI corrections,
+    /// then the most recent. Used directly as a fallback when sentence embeddings aren't available.
     func examples(relevantTo sender: String, validLanes: Set<String>, limit: Int) -> [FilingExample] {
         let sender = sender.lowercased()
         let domain = sender.split(separator: "@").last.map { "@" + $0 }
         func rank(_ example: FilingExample) -> Int {
-            if example.sender == sender { return 0 }
-            if let domain, example.sender.hasSuffix(domain) { return 1 }
-            return 2
+            if example.sender == sender { return example.correctedFromLaneID != nil ? 0 : 1 }
+            if let domain, example.sender.hasSuffix(domain) { return example.correctedFromLaneID != nil ? 2 : 3 }
+            if example.correctedFromLaneID != nil { return 4 }
+            return 5
         }
         return examples
             .filter { $0.laneID == nil || validLanes.contains($0.laneID!) }

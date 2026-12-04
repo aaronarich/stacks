@@ -1046,7 +1046,10 @@ struct MessageView: View {
                                     attachment: attachment,
                                     isLoading: loadingAttachmentID == attachment.id,
                                     onPreview: { preview(attachment) },
-                                    onSaveCopy: { saveCopy(attachment) }
+                                    onSaveCopy: { saveCopy(attachment) },
+                                    onCopyText: VisionTextExtractor.supportsOCR(filename: attachment.filename)
+                                        ? { copyAttachmentText(attachment) }
+                                        : nil
                                 )
                             }
                         }
@@ -1142,6 +1145,8 @@ struct MessageView: View {
         .task(id: isActive ? "\(email.id) \(autoLoadImages)" : nil) {
             if isActive, autoLoadImages, imageLoad == nil, let html = email.html, facts?.hasRemoteContent == true {
                 await loadImages(html)
+            } else if isActive, let html = imageLoad?.html ?? email.html, html.contains("data:image/") {
+                await model.extractImageOTP(for: email, threadID: threadID, html: html)
             }
         }
         .onChange(of: email.id) {
@@ -1163,6 +1168,20 @@ struct MessageView: View {
                 previewURL = try await model.attachmentPreviewURL(email: email, attachment: attachment)
             } catch {
                 attachmentError = "Couldn't preview \(attachment.filename ?? "attachment"). \(error.localizedDescription)"
+            }
+        }
+    }
+
+    private func copyAttachmentText(_ attachment: ThreadEmail.Attachment) {
+        guard loadingAttachmentID == nil else { return }
+        attachmentError = nil
+        loadingAttachmentID = attachment.id
+        Task {
+            defer { loadingAttachmentID = nil }
+            do {
+                _ = try await model.copyAttachmentText(email: email, attachment: attachment)
+            } catch {
+                attachmentError = "Couldn't read text from \(attachment.filename ?? "attachment"). \(error.localizedDescription)"
             }
         }
     }
@@ -1212,6 +1231,7 @@ struct MessageView: View {
         guard !Task.isCancelled else { return }
         isLoadingImages = false
         imageLoadFor = (id, outcome)
+        await model.extractImageOTP(for: email, threadID: threadID, html: outcome.html)
     }
 
     private func otpBanner(_ otp: OTPCode) -> some View {
@@ -1306,6 +1326,7 @@ private struct AttachmentChipButton: View {
     let isLoading: Bool
     let onPreview: () -> Void
     let onSaveCopy: () -> Void
+    var onCopyText: (() -> Void)? = nil
     @Environment(\.colorScheme) private var colorScheme
     @State private var hovering = false
 
@@ -1360,6 +1381,9 @@ private struct AttachmentChipButton: View {
         .help("Click to preview \(name) in Quick Look")
         .contextMenu {
             Button("Quick Look", systemImage: "eye", action: onPreview)
+            if let onCopyText {
+                Button("Copy Text (OCR)", systemImage: "text.viewfinder", action: onCopyText)
+            }
             #if os(macOS)
             Button("Save Copy…", systemImage: "square.and.arrow.down", action: onSaveCopy)
             #endif

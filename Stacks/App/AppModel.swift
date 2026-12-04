@@ -1620,6 +1620,7 @@ final class AppModel {
     private func moveOne(threadID: String, to column: Column, byUser: Bool) async -> (moved: Bool, example: FilingExample?) {
         guard let client, let inboxID = inboxID(for: threadID), let original = thread(threadID) else { return (false, nil) }
 
+        let previousColumn = self.column(of: original)
         let map = labelToLaneID
         var newLabels = original.labels.filter { map[$0.id] == nil }
         if case .lane(let targetLaneID) = column {
@@ -1655,8 +1656,22 @@ final class AppModel {
             if byUser, inboxID == selectedInboxID || isUnified {
                 var laneID: String?
                 if case .lane(let id) = column { laneID = id }
+                var correctedFromLaneID: String?
+                if case .lane(let previousLaneID) = previousColumn, previousLaneID != laneID {
+                    let wasSortedIntoPrevious =
+                        (stats.sorts[threadID]?.outcome == .lane && stats.sorts[threadID]?.laneID == previousLaneID)
+                        || (decisions[threadID]?.shouldMove == true && decisions[threadID]?.laneID == previousLaneID)
+                    if wasSortedIntoPrevious {
+                        correctedFromLaneID = previousLaneID
+                    }
+                }
                 if let sender = original.sender?.address, !sender.isEmpty {
-                    example = triageMemory.record(sender: sender, subject: original.subject ?? "", laneID: laneID)
+                    example = triageMemory.record(
+                        sender: sender,
+                        subject: original.subject ?? "",
+                        laneID: laneID,
+                        correctedFromLaneID: correctedFromLaneID
+                    )
                 }
                 triageMemory.handled?.insert(threadID)
                 saveTriageMemory()
@@ -1892,6 +1907,41 @@ final class AppModel {
             otpCodes[latest.id] = extracted
             threadOTPCodes[threadID] = extracted
         }
+    }
+
+    /// Runs on-device Vision OCR over already-embedded or privately loaded email images to catch
+    /// verification codes rendered inside images (never makes remote network requests).
+    func extractImageOTP(for email: ThreadEmail, threadID: String?, html: String) async {
+        guard email.direction == "inbound", otpCode(for: email) == nil else { return }
+        guard html.contains("data:image/") else { return }
+        let ocrText = await VisionTextExtractor.extractText(fromHTML: html, cacheKey: email.id)
+        guard !Task.isCancelled, !ocrText.isEmpty else { return }
+        if let extracted = OTPCode.extract(subject: email.subject, body: ocrText) {
+            otpCodes[email.id] = extracted
+            if let threadID {
+                threadOTPCodes[threadID] = extracted
+            }
+        }
+    }
+
+    /// Extracts text from an image or PDF attachment using PDFKit + Vision OCR and copies it.
+    func copyAttachmentText(email: ThreadEmail, attachment: ThreadEmail.Attachment) async throws -> Bool {
+        let url = try await attachmentPreviewURL(email: email, attachment: attachment)
+        let extracted = await VisionTextExtractor.extractText(fromFile: url)
+        let name = attachment.filename?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let label = (name?.isEmpty == false ? name! : "attachment")
+        guard !extracted.isEmpty else {
+            showToast("No text found in \(label)")
+            return false
+        }
+        #if os(macOS)
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(extracted, forType: .string)
+        #else
+        UIPasteboard.general.string = extracted
+        #endif
+        showToast("Copied text from \(label)")
+        return true
     }
 
     /// Inspects newly arrived unread threads for `OTP-Token` headers or body codes and posts a
@@ -2611,19 +2661,40 @@ final class AppModel {
                     guard !Task.isCancelled else { break }
                     guard let email = emails.last(where: { $0.direction == "inbound" }) ?? emails.last else { continue }
                     let sender = EmailAddress(parsing: email.from).address
-                    let precedents = triageMemory.examples(relevantTo: sender, validLanes: laneIDs, limit: 12).map { example in
+                    let subjectText = email.subject ?? thread.subject ?? ""
+                    var plainBody = await Task.detached(priority: .utility) {
+                        EmailText.plain(email)
+                    }.value
+                    // Image-only mail (flyers, graphic receipts, visual newsletters): read text
+                    // from any already-embedded or privately cached images via Vision OCR.
+                    if plainBody.count < 240,
+                       let htmlForOCR = PrivateImageLoader.remembered(key: email.id)?.html ?? email.html,
+                       htmlForOCR.contains("data:image/") {
+                        let imageText = await VisionTextExtractor.extractText(fromHTML: htmlForOCR, cacheKey: email.id)
+                        if !imageText.isEmpty {
+                            plainBody = plainBody.isEmpty ? imageText : "\(plainBody)\n\n[Text in images]\n\(imageText)"
+                        }
+                    }
+                    guard !Task.isCancelled else { break }
+                    let rankedExamples = await SemanticPrecedentRanker.shared.rank(
+                        examples: triageMemory.examples,
+                        forSender: sender,
+                        subject: subjectText,
+                        bodyExcerpt: plainBody,
+                        validLanes: laneIDs,
+                        limit: 12
+                    )
+                    guard !Task.isCancelled else { break }
+                    let precedents = rankedExamples.map { example in
                         TriagePrecedent(
                             sender: example.sender,
                             subject: example.subject,
-                            laneName: example.laneID.flatMap { id in currentLanes.first { $0.id == id }?.name }
+                            laneName: example.laneID.flatMap { id in currentLanes.first { $0.id == id }?.name },
+                            correctedFromLaneName: example.correctedFromLaneID.flatMap { id in currentLanes.first { $0.id == id }?.name }
                         )
                     }
-                    let plainBody = await Task.detached(priority: .utility) {
-                        EmailText.plain(email)
-                    }.value
-                    guard !Task.isCancelled else { break }
                     decision = try await engine.classify(
-                        TriageCandidate(sender: email.from, subject: email.subject ?? thread.subject ?? "", body: plainBody),
+                        TriageCandidate(sender: email.from, subject: subjectText, body: plainBody),
                         precedents: precedents
                     )
                 }
@@ -3087,8 +3158,19 @@ final class AppModel {
                 subjects: threads(in: .lane(other.id)).prefix(4).compactMap(\.subject)
             )
         }
+        var corrections: [LaneDescriber.Correction] = []
+        for example in triageMemory.examples.reversed() where corrections.count < 10 {
+            guard let fromID = example.correctedFromLaneID else { continue }
+            if example.laneID == lane.id, fromID != lane.id {
+                let fromName = lanes.first { $0.id == fromID }?.name ?? "another lane"
+                corrections.append(.init(sender: example.sender, subject: example.subject, otherLaneName: fromName, movedIntoThisLane: true))
+            } else if fromID == lane.id, example.laneID != lane.id {
+                let toName = example.laneID.flatMap { id in lanes.first { $0.id == id }?.name } ?? "Inbox"
+                corrections.append(.init(sender: example.sender, subject: example.subject, otherLaneName: toName, movedIntoThisLane: false))
+            }
+        }
         return try await LaneDescriber(claudeAPIKey: Keychain.read(.anthropicAPIKey))
-            .describe(laneName: lane.name, current: lane.description, samples: samples, others: others)
+            .describe(laneName: lane.name, current: lane.description, samples: samples, others: others, corrections: corrections)
     }
 
     // MARK: Lane clean-up

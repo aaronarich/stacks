@@ -40,7 +40,15 @@ nonisolated struct ActionExtractor: Sendable {
 
     @concurrent
     func extractResult(_ input: Input) async throws -> ExtractionResult {
-        let body = EmailText.plain(text: input.text, html: input.html)
+        var body = EmailText.plain(text: input.text, html: input.html)
+        // Image-only flyers or invites with inline data-URI images: pull text via Vision OCR
+        // before checking for dates so event/payment details printed in graphics aren't missed.
+        if body.count < 240, let html = input.html, html.contains("data:image/") {
+            let imageText = await VisionTextExtractor.extractText(fromHTML: html)
+            if !imageText.isEmpty {
+                body = body.isEmpty ? imageText : "\(body)\n\n\(imageText)"
+            }
+        }
         let prepared = PreparedInput(sender: input.sender, subject: input.subject, body: body, receivedAt: input.receivedAt)
 
         let onDeviceAvailable: Bool
