@@ -336,6 +336,127 @@ nonisolated struct OutgoingAttachment: Identifiable, Hashable, Sendable {
     }
 }
 
+/// Full original email inspection data: Resend metadata, authentication verdicts, parsed headers,
+/// and the raw RFC 5322 `.eml` file when available.
+nonisolated struct OriginalEmailData: Sendable {
+    struct HeaderEntry: Identifiable, Hashable, Sendable {
+        let id: Int
+        let name: String
+        let value: String
+    }
+
+    struct Authentication: Hashable, Sendable {
+        let spf: String?
+        let dkim: String?
+        let dmarc: String?
+
+        var isEmpty: Bool { spf == nil && dkim == nil && dmarc == nil }
+    }
+
+    let emailID: String
+    let direction: String
+    let messageID: String?
+    let subject: String?
+    let from: String?
+    let to: [String]
+    let cc: [String]
+    let replyTo: [String]
+    let createdAt: Date?
+    let authentication: Authentication?
+    /// Parsed header entries in wire order when a raw `.eml` file was fetched, or sorted from Resend's header map.
+    let headers: [HeaderEntry]
+    /// Verbatim RFC 5322 header block (or formatted `Name: Value` lines when no raw `.eml` exists).
+    let rawHeadersBlock: String
+    /// Raw RFC 5322 `.eml` file bytes when Resend provides `raw.download_url`.
+    let rawData: Data?
+    /// Decoded raw `.eml` file text.
+    let rawText: String?
+    /// Plain explanation when the raw `.eml` file is unavailable (e.g., outbound email or fetch failure).
+    let rawUnavailableReason: String?
+    /// Last delivery event for outbound emails from `GET /emails/{id}`.
+    let lastEvent: String?
+}
+
+/// Splits a raw RFC 5322 `.eml` file into unfolded headers (keeping wire order and original casing)
+/// and full text off the main thread so large attachments never stall scrolling or UI updates.
+nonisolated enum RawEmailParser {
+    struct Parsed: Sendable {
+        let rawText: String
+        let rawHeadersBlock: String
+        let headers: [OriginalEmailData.HeaderEntry]
+    }
+
+    @concurrent
+    static func parse(_ data: Data) async -> Parsed {
+        let crlf = data.range(of: Data("\r\n\r\n".utf8))
+        let lf = data.range(of: Data("\n\n".utf8))
+        let separator: Range<Data.Index>? = switch (crlf, lf) {
+        case let (a?, b?): a.lowerBound <= b.lowerBound ? a : b
+        case let (a?, nil): a
+        case let (nil, b?): b
+        default: nil
+        }
+
+        let headerData = separator.map { Data(data[data.startIndex..<$0.lowerBound]) } ?? data
+        let rawHeadersBlock = decodeText(headerData)
+        let rawText = decodeText(data)
+
+        var entries: [(name: String, value: String)] = []
+        for rawLine in rawHeadersBlock.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline) {
+            let line = String(rawLine)
+            if line.isEmpty { continue }
+            if (line.first == " " || line.first == "\t"), !entries.isEmpty {
+                let continuation = line.trimmingCharacters(in: .whitespaces)
+                if !continuation.isEmpty {
+                    entries[entries.count - 1].value += " " + continuation
+                }
+            } else if let colon = line.firstIndex(of: ":") {
+                let name = String(line[..<colon]).trimmingCharacters(in: .whitespaces)
+                let value = String(line[line.index(after: colon)...]).trimmingCharacters(in: .whitespaces)
+                if !name.isEmpty {
+                    entries.append((name, value))
+                }
+            }
+        }
+
+        let headers = entries.enumerated().map { index, pair in
+            OriginalEmailData.HeaderEntry(id: index, name: pair.name, value: pair.value)
+        }
+        return Parsed(rawText: rawText, rawHeadersBlock: rawHeadersBlock, headers: headers)
+    }
+
+    /// Extracts SPF/DKIM/DMARC verdicts from `Authentication-Results` headers when Resend doesn't
+    /// populate a structured `authentication` block.
+    static func parseAuthentication(from headers: [OriginalEmailData.HeaderEntry]) -> OriginalEmailData.Authentication? {
+        let authValues = headers
+            .filter { $0.name.caseInsensitiveCompare("Authentication-Results") == .orderedSame }
+            .map(\.value)
+        guard !authValues.isEmpty else { return nil }
+        let combined = authValues.joined(separator: "; ")
+
+        func extract(_ mechanism: String) -> String? {
+            guard let regex = try? Regex("(?i)\\b\(mechanism)=([a-z0-9_-]+)"),
+                  let match = combined.firstMatch(of: regex),
+                  match.output.count > 1,
+                  let range = match.output[1].range else { return nil }
+            return String(combined[range]).lowercased()
+        }
+
+        let auth = OriginalEmailData.Authentication(
+            spf: extract("spf"),
+            dkim: extract("dkim"),
+            dmarc: extract("dmarc")
+        )
+        return auth.isEmpty ? nil : auth
+    }
+
+    private static func decodeText(_ data: Data) -> String {
+        if let utf8 = String(data: data, encoding: .utf8) { return utf8 }
+        if let latin1 = String(data: data, encoding: .isoLatin1) { return latin1 }
+        return String(decoding: data, as: UTF8.self)
+    }
+}
+
 // MARK: - Decoding helpers
 
 nonisolated enum ResendDate {

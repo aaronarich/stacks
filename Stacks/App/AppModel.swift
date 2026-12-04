@@ -1,6 +1,11 @@
 import Foundation
 import Observation
 import Security
+#if os(macOS)
+import AppKit
+#else
+import UIKit
+#endif
 
 /// A board column: the default Inbox (threads with no lane label) or a lane backed by a Resend label.
 enum Column: Hashable, Identifiable {
@@ -27,6 +32,16 @@ struct Lane: Identifiable, Hashable {
 struct ThreadRef: Codable, Hashable {
     let inboxID: String
     let threadID: String
+}
+
+/// Identifies an email (or thread's latest email) for the macOS Original Headers pop-up window.
+struct OriginalEmailRef: Codable, Hashable {
+    let inboxID: String
+    let threadID: String
+    /// Specific Resend email ID when invoked from a message card, or nil to inspect the thread's latest email.
+    let emailID: String?
+    /// Subject hint for the window title while the message loads.
+    let subject: String?
 }
 
 enum RefreshInterval: Int, CaseIterable, Identifiable {
@@ -90,6 +105,9 @@ final class AppModel {
     private(set) var decisions: [String: TriageDecision] = [:]
     /// Result of the last sort, shown once.
     var sortSummary: String?
+    /// Transient confirmation pill shown briefly on desktop (e.g. "Copied email ID").
+    private(set) var statusToast: String?
+    @ObservationIgnored private var statusToastTask: Task<Void, Never>?
     /// Archive, Spam and Trash as last loaded, for browsing them. Not saved; loaded on demand.
     private(set) var folderThreads: [Folder: [ThreadSummary]] = [:]
     private(set) var loadingFolders: Set<Folder> = []
@@ -1014,22 +1032,48 @@ final class AppModel {
 
     /// If a refresh is requested while one is running (e.g. you switch inboxes mid-load),
     /// another pass runs right after so the latest selection always loads.
-    func refresh() async {
+    func refresh(autoSort: Bool = true) async {
         guard let client else { return }
         guard !isRefreshing else {
             refreshRequested = true
+            if !autoSort { suppressAutoSortOnCurrentRefresh = true }
             return
         }
         isRefreshing = true
-        defer { isRefreshing = false }
+        suppressAutoSortOnCurrentRefresh = !autoSort
+        defer {
+            isRefreshing = false
+            suppressAutoSortOnCurrentRefresh = false
+        }
 
         repeat {
             refreshRequested = false
-            await performRefresh(client)
+            await performRefresh(client, runAutoSort: !suppressAutoSortOnCurrentRefresh)
         } while refreshRequested
+
+        if sortAfterRefreshRequested {
+            sortAfterRefreshRequested = false
+            await sortUnsortedAfterRefresh()
+        }
+    }
+
+    /// Checks Resend for new mail and immediately sorts any Inbox messages that haven't been
+    /// sorted yet. Used by the Refresh button and ⌘R so one action both fetches and files new mail.
+    func refreshAndSort() async {
+        guard client != nil else { return }
+        if isRefreshing {
+            refreshRequested = true
+            suppressAutoSortOnCurrentRefresh = true
+            sortAfterRefreshRequested = true
+            return
+        }
+        await refresh(autoSort: false)
+        await sortUnsortedAfterRefresh()
     }
 
     @ObservationIgnored private var refreshRequested = false
+    @ObservationIgnored private var suppressAutoSortOnCurrentRefresh = false
+    @ObservationIgnored private var sortAfterRefreshRequested = false
     /// Inboxes, labels, and drafts change far less often than threads; skip re-fetching them on
     /// every routine refresh so multi-inbox and multi-device polling stays well under Resend's
     /// 10 req/s team rate limit.
@@ -1040,7 +1084,7 @@ final class AppModel {
     @ObservationIgnored private var lastLabelsFetchAt: [String: Date] = [:]
     @ObservationIgnored private var lastDraftsFetchAt: [String: Date] = [:]
 
-    private func performRefresh(_ client: ResendClient) async {
+    private func performRefresh(_ client: ResendClient, runAutoSort: Bool) async {
         do {
             let now = Date.now
             if inboxes.isEmpty || now.timeIntervalSince(lastInboxesFetchAt) > Self.inboxesRefreshInterval {
@@ -1055,7 +1099,7 @@ final class AppModel {
             guard let inboxID = selectedInboxID else { return }
 
             if isUnified {
-                await performUnifiedRefresh(client)
+                await performUnifiedRefresh(client, runAutoSort: runAutoSort)
                 return
             }
 
@@ -1096,7 +1140,7 @@ final class AppModel {
                 }
             }
             lastRefreshed = .now
-            didRefresh(inboxID: inboxID)
+            didRefresh(inboxID: inboxID, runAutoSort: runAutoSort)
         } catch is CancellationError {
             return
         } catch {
@@ -1104,7 +1148,7 @@ final class AppModel {
         }
     }
 
-    private func performUnifiedRefresh(_ client: ResendClient) async {
+    private func performUnifiedRefresh(_ client: ResendClient, runAutoSort: Bool) async {
         let targets = inboxes
         let now = Date.now
         struct InboxFetchPlan: Sendable {
@@ -1215,11 +1259,11 @@ final class AppModel {
         draftInboxID = newDraftInbox
         draftsError = allDrafts.isEmpty ? draftError : nil
         lastRefreshed = .now
-        didRefresh(inboxID: Self.allInboxesID)
+        didRefresh(inboxID: Self.allInboxesID, runAutoSort: runAutoSort)
     }
 
     /// Saves the fresh board, forgets threads that left it, and sorts whatever arrived.
-    private func didRefresh(inboxID: String) {
+    private func didRefresh(inboxID: String, runAutoSort: Bool) {
         saveBoard()
         LocalStore.saveInboxes(inboxes)
         if stats.noteArrivals(threads) { saveStats() }
@@ -1259,7 +1303,7 @@ final class AppModel {
                 LocalStore.pruneThreadEmails(inboxID: inboxID, keeping: loaded)
             }
         }
-        if autoSortEnabled {
+        if runAutoSort, autoSortEnabled {
             autoSortTask?.cancel()
             autoSortTask = Task { await sortNewMail() }
         }
@@ -1913,6 +1957,55 @@ final class AppModel {
         }
     }
 
+    /// Shows a brief floating confirmation message (for clipboard copies and similar quick actions).
+    func showToast(_ message: String) {
+        statusToast = message
+        statusToastTask?.cancel()
+        statusToastTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(1.8))
+            guard !Task.isCancelled, let self, self.statusToast == message else { return }
+            self.statusToast = nil
+        }
+    }
+
+    /// Copies a Resend `email_id` directly to the clipboard and confirms with a brief toast.
+    func copyEmailID(_ emailID: String) {
+        #if os(macOS)
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(emailID, forType: .string)
+        #else
+        UIPasteboard.general.string = emailID
+        #endif
+        showToast("Copied email ID")
+    }
+
+    /// Resolves a thread's latest message (from memory if already loaded, otherwise from Resend)
+    /// and copies its Resend `email_id` to the clipboard.
+    func copyEmailID(forThreadID threadID: String, inboxID: String? = nil) async {
+        if let ready = readyEmails(in: threadID, inboxID: inboxID), let latest = ready.last {
+            copyEmailID(latest.id)
+            return
+        }
+        do {
+            let loaded = try await emails(in: threadID, inboxID: inboxID)
+            if let latest = loaded.last {
+                copyEmailID(latest.id)
+            } else {
+                errorMessage = "Couldn't find an email ID for this thread."
+            }
+        } catch is CancellationError {
+            return
+        } catch {
+            errorMessage = "Couldn't copy email ID. \(error.localizedDescription)"
+        }
+    }
+
+    /// Fetches the original headers, authentication verdicts, and raw `.eml` file for an email.
+    func loadOriginalEmail(for email: ThreadEmail) async throws -> OriginalEmailData {
+        guard let client else { throw ResendError.invalidResponse }
+        return try await client.originalEmail(for: email, priority: .user)
+    }
+
     /// Marks a thread as spam. When you do it yourself, the sender is remembered: their later
     /// mail goes straight to Spam. The sorter's own verdicts (`byUser: false`) teach it nothing.
     func markSpam(threadID: String, byUser: Bool = true) async {
@@ -2408,29 +2501,54 @@ final class AppModel {
 
     // MARK: Sorting
 
-    /// Sorts everything in Inbox, including mail that was looked at before, and reports back.
-    func sortInbox() async {
-        await sort(threads(in: .inbox), announce: true)
+    private enum SortTrigger {
+        /// Passive auto-sort after a background/lifecycle refresh.
+        case automatic
+        /// Paired with the user clicking Refresh or pressing ⌘R (interactive, no summary dialog).
+        case refresh
+        /// Explicit "Sort Inbox" command (interactive, shows a summary dialog).
+        case manual
+
+        var isInteractive: Bool { self != .automatic }
+        var announcesSummary: Bool { self == .manual }
     }
 
-    /// Sorts Inbox threads that haven't been looked at yet. Runs quietly after each refresh.
+    /// Sorts everything in Inbox, including mail that was looked at before, and reports back.
+    func sortInbox() async {
+        await sort(threads(in: .inbox), trigger: .manual)
+    }
+
+    /// Sorts Inbox threads that haven't been looked at yet. Runs quietly after each passive refresh.
     private func sortNewMail() async {
         let handled = triageMemory.handled ?? []
         let fresh = threads(in: .inbox).filter { !handled.contains($0.id) }
         guard !fresh.isEmpty else { return }
-        await sort(fresh, announce: false)
+        await sort(fresh, trigger: .automatic)
+    }
+
+    /// Sorts Inbox threads that haven't been sorted yet right after an explicit Refresh / ⌘R.
+    private func sortUnsortedAfterRefresh() async {
+        if let running = autoSortTask {
+            running.cancel()
+            await running.value
+            autoSortTask = nil
+        }
+        let handled = triageMemory.handled ?? []
+        let unsorted = threads(in: .inbox).filter { !handled.contains($0.id) }
+        guard !unsorted.isEmpty else { return }
+        await sort(unsorted, trigger: .refresh)
     }
 
     /// For each thread: a sender you've filed before goes straight to that lane. Anything else
     /// is read by the models, which also see your past filing. Confident picks move; the rest stay.
-    private func sort(_ candidates: [ThreadSummary], announce: Bool) async {
+    private func sort(_ candidates: [ThreadSummary], trigger: SortTrigger) async {
         guard sortProgress == nil, client != nil, let inboxID = selectedInboxID else { return }
         guard !lanes.isEmpty else {
-            if announce { errorMessage = TriageError.noLanes.errorDescription }
+            if trigger.announcesSummary { errorMessage = TriageError.noLanes.errorDescription }
             return
         }
         guard !candidates.isEmpty else {
-            if announce { sortSummary = "Inbox is already empty." }
+            if trigger.announcesSummary { sortSummary = "Inbox is already empty." }
             return
         }
 
@@ -2480,7 +2598,7 @@ final class AppModel {
                 } else if modelProblem != nil {
                     needsModel += 1
                     continue
-                } else if !announce && PowerState.shared.isThermallyConstrained {
+                } else if !trigger.isInteractive && PowerState.shared.isThermallyConstrained {
                     // Wait until the device cools down before running automatic LLM triage;
                     // known senders above still sort instantly with zero model cost.
                     continue
@@ -2488,7 +2606,7 @@ final class AppModel {
                     let emails = try await emails(
                         in: thread.id,
                         inboxID: self.inboxID(for: thread.id),
-                        requestPriority: announce ? .user : .background
+                        requestPriority: trigger.isInteractive ? .user : .background
                     )
                     guard !Task.isCancelled else { break }
                     guard let email = emails.last(where: { $0.direction == "inbound" }) ?? emails.last else { continue }
@@ -2554,8 +2672,17 @@ final class AppModel {
             }
         }
 
-        guard announce else { return }
-        if inboxID == selectedInboxID { history.add(counted(together("Sort Inbox", undoSteps), records: movedRecords)) }
+        if trigger.isInteractive, inboxID == selectedInboxID {
+            history.add(counted(together("Sort Inbox", undoSteps), records: movedRecords))
+        }
+        if trigger == .refresh {
+            let movedCount = movedByLane.values.reduce(0, +) + movedToSpam
+            if movedCount > 0 {
+                showToast("Sorted \(movedCount) \(movedCount == 1 ? "message" : "messages")")
+            }
+            return
+        }
+        guard trigger.announcesSummary else { return }
         var lines: [String] = []
         if !movedByLane.isEmpty {
             lines.append(movedByLane.sorted { $0.key < $1.key }.map { "\($0.value) → \($0.key)" }.joined(separator: ", "))

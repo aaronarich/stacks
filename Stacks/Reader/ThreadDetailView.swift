@@ -378,7 +378,7 @@ struct ThreadDetailView: View {
     private func metadataChips(for thread: ThreadSummary) -> some View {
         if let info = laneInfo {
             Menu {
-                ThreadMenu(thread: thread)
+                ThreadMenu(thread: thread, inboxID: resolvedInboxID)
             } label: {
                 HStack(spacing: 6) {
                     GlowDot(color: info.color, size: 7)
@@ -630,6 +630,8 @@ struct ThreadDetailView: View {
                         ForEach(Array(ordered.enumerated()), id: \.element.id) { index, email in
                             MessageView(
                                 email: email,
+                                threadID: threadID,
+                                inboxID: resolvedInboxID,
                                 stacked: true,
                                 showSubject: showSubjects,
                                 accentColor: laneColor,
@@ -680,6 +682,8 @@ struct ThreadDetailView: View {
             // quicker than building a new one. `MessageView` keys its own state by email.
             MessageView(
                 email: email,
+                threadID: threadID,
+                inboxID: resolvedInboxID,
                 showSubject: showSubjects,
                 accentColor: laneColor,
                 isLatest: true,
@@ -732,6 +736,9 @@ struct ThreadWindow: View {
 
     var body: some View {
         ThreadDetailView(threadID: ref.threadID, inboxID: ref.inboxID) { dismiss() }
+            .overlay(alignment: .bottom) {
+                StatusToastOverlay(message: model.statusToast)
+            }
             .navigationTitle(model.thread(ref.threadID)?.subject ?? "Email")
             .frame(minWidth: 480, minHeight: 360)
     }
@@ -857,6 +864,9 @@ private struct ReaderIconButton: View {
 struct MessageView: View {
     @Environment(AppModel.self) private var model
     let email: ThreadEmail
+    /// Present for Resend messages (omitted for local iCloud Archive messages).
+    var threadID: String? = nil
+    var inboxID: String? = nil
     /// One of several emails shown in full in a scrolling list: sized to its content, with its
     /// own subject shown (merged threads have different subjects).
     var stacked = false
@@ -869,6 +879,9 @@ struct MessageView: View {
     var carded = false
     /// False while peeking as a neighbor page in `ThreadPager`; defer network image fetches until active.
     var isActive = true
+    #if os(macOS)
+    @Environment(\.openWindow) private var openWindow
+    #endif
     @State private var webHeight: CGFloat = 120
     /// The loaded images, and which email they belong to (this view is reused across emails).
     @State private var imageLoadFor: (id: String, outcome: PrivateImageLoader.Outcome)?
@@ -977,6 +990,33 @@ struct MessageView: View {
                                 .buttonStyle(.borderless)
                                 .help(smartDark ? "Show this email's original colors" : "Recolor this email for Dark Mode")
                             }
+                            #if os(macOS)
+                            if let threadID, let inboxID {
+                                Menu {
+                                    Button("Copy Email ID", systemImage: "doc.on.doc") {
+                                        model.copyEmailID(email.id)
+                                    }
+                                    Button("View Original Headers…", systemImage: "doc.text.magnifyingglass") {
+                                        openWindow(value: OriginalEmailRef(
+                                            inboxID: inboxID,
+                                            threadID: threadID,
+                                            emailID: email.id,
+                                            subject: email.subject
+                                        ))
+                                    }
+                                } label: {
+                                    Image(systemName: "ellipsis")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                        .frame(width: 20, height: 18)
+                                        .contentShape(Rectangle())
+                                }
+                                .menuStyle(.borderlessButton)
+                                .menuIndicator(.hidden)
+                                .fixedSize()
+                                .help("Copy email ID or view original headers")
+                            }
+                            #endif
                         }
 
                         HStack(spacing: 8) {
@@ -1025,6 +1065,23 @@ struct MessageView: View {
             .textSelection(.enabled)
             .padding(.horizontal, 16)
             .padding(.vertical, 12)
+            #if os(macOS)
+            .contextMenu {
+                if let threadID, let inboxID {
+                    Button("Copy Email ID", systemImage: "doc.on.doc") {
+                        model.copyEmailID(email.id)
+                    }
+                    Button("View Original Headers…", systemImage: "doc.text.magnifyingglass") {
+                        openWindow(value: OriginalEmailRef(
+                            inboxID: inboxID,
+                            threadID: threadID,
+                            emailID: email.id,
+                            subject: email.subject
+                        ))
+                    }
+                }
+            }
+            #endif
 
             Rectangle()
                 .fill(.primary.opacity(colorScheme == .dark ? 0.055 : 0.06))

@@ -284,6 +284,8 @@ enum SelectionKeys {
 struct ThreadMenu: View {
     @Environment(AppModel.self) private var model
     let thread: ThreadSummary
+    /// Optional explicit inbox ID (used inside popped-out windows that outlive inbox switches).
+    var inboxID: String? = nil
     /// Present on board cards, where threads can be picked for bulk actions.
     var selection: Binding<Set<String>>? = nil
     /// Opens a thread in the reader. Present on board cards (the reader's own menu is already there).
@@ -291,6 +293,8 @@ struct ThreadMenu: View {
     #if os(macOS)
     @Environment(\.openWindow) private var openWindow
     #endif
+
+    private var resolvedInboxID: String? { inboxID ?? model.inboxID(for: thread.id) }
 
     var body: some View {
         if let selection, selection.wrappedValue.count > 1, selection.wrappedValue.contains(thread.id) {
@@ -309,9 +313,9 @@ struct ThreadMenu: View {
     private var single: some View {
         let current = model.column(of: thread)
         #if os(macOS)
-        if let inboxID = model.inboxID(for: thread.id) {
+        if let activeInbox = resolvedInboxID {
             Button("Open in New Window", systemImage: "macwindow.on.rectangle") {
-                openWindow(value: ThreadRef(inboxID: inboxID, threadID: thread.id))
+                openWindow(value: ThreadRef(inboxID: activeInbox, threadID: thread.id))
             }
             Divider()
         }
@@ -352,7 +356,28 @@ struct ThreadMenu: View {
             openThread?(thread.id)
         }
 
+        #if os(macOS)
         Divider()
+        Button("Copy Email ID", systemImage: "doc.on.doc") {
+            let activeInbox = resolvedInboxID
+            Task { await model.copyEmailID(forThreadID: thread.id, inboxID: activeInbox) }
+        }
+        if let activeInbox = resolvedInboxID {
+            Button("View Original Headers…", systemImage: "doc.text.magnifyingglass") {
+                let targetEmailID = model.readyEmails(in: thread.id, inboxID: activeInbox)?.last?.id
+                openWindow(value: OriginalEmailRef(
+                    inboxID: activeInbox,
+                    threadID: thread.id,
+                    emailID: targetEmailID,
+                    subject: thread.subject
+                ))
+            }
+        }
+        #endif
+
+        if selection != nil || model.mergeCount(for: thread.id) > 1 {
+            Divider()
+        }
         if let selection {
             let picked = selection.wrappedValue.contains(thread.id)
             Button(picked ? "Deselect" : "Select", systemImage: picked ? "circle" : "checkmark.circle") {

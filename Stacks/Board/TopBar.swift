@@ -441,8 +441,8 @@ struct TopRefreshButton: View {
         .fixedSize()
         .onHover { hovering = $0 }
         .animation(.smooth(duration: 0.2), value: hovering)
-        .help(isRefreshing ? "Refreshing…" : "Refresh Mail (⌘R)")
-        .accessibilityLabel("Refresh")
+        .help(isRefreshing ? "Refreshing…" : "Refresh & Sort New Mail (⌘R)")
+        .accessibilityLabel("Refresh and Sort")
     }
 }
 

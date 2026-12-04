@@ -57,9 +57,9 @@ struct StacksApp: App {
                     .keyboardShortcut("0")
             }
             CommandMenu("Inbox") {
-                Button("Refresh") {
+                Button("Refresh & Sort") {
                     Task {
-                        await model.refresh()
+                        await model.refreshAndSort()
                         await actions.syncReminders(force: true)
                     }
                 }
@@ -100,6 +100,16 @@ struct StacksApp: App {
             }
         }
         .defaultSize(width: 780, height: 860)
+        .handlesExternalEvents(matching: [])
+
+        WindowGroup("Original Headers", for: OriginalEmailRef.self) { $ref in
+            if let ref {
+                OriginalEmailWindow(ref: ref)
+                    .environment(model)
+                    .containerBackground(Color.canvasBackground, for: .window)
+            }
+        }
+        .defaultSize(width: 820, height: 680)
         .handlesExternalEvents(matching: [])
 
         Settings {

@@ -391,6 +391,146 @@ nonisolated struct ResendClient: Sendable {
         return headers
     }
 
+    /// Fetches the original headers, authentication results, and raw `.eml` file for an email.
+    /// Inbound messages come from `GET /emails/receiving/{id}` plus the signed `raw.download_url`;
+    /// outbound messages fall back to `GET /emails/{id}` since Resend only stores raw `.eml` files for received mail.
+    func originalEmail(for email: ThreadEmail, priority: ResendRequestPriority = .user) async throws -> OriginalEmailData {
+        if email.direction == "inbound" {
+            let detail: ReceivedEmailDetail = try await send("GET", ["emails", "receiving", email.id], priority: priority)
+
+            var rawData: Data?
+            var rawText: String?
+            var rawHeadersBlock: String?
+            var parsedHeaders: [OriginalEmailData.HeaderEntry]?
+            var rawUnavailableReason: String?
+
+            if let rawURLString = detail.raw?.downloadUrl, !rawURLString.isEmpty {
+                if let downloadURL = Self.parseDownloadURL(rawURLString) {
+                    do {
+                        let (data, response) = try await session.data(for: URLRequest(url: downloadURL))
+                        guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
+                            let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+                            throw ResendError.http(status: status, message: "Raw email download returned status \(status).")
+                        }
+                        let parsed = await RawEmailParser.parse(data)
+                        rawData = data
+                        rawText = parsed.rawText
+                        rawHeadersBlock = parsed.rawHeadersBlock
+                        if !parsed.headers.isEmpty {
+                            parsedHeaders = parsed.headers
+                        }
+                    } catch let error as URLError where error.code == .badURL {
+                        let host = downloadURL.host() ?? "the raw email host"
+                        rawUnavailableReason = "Couldn't reach \(host) — check if your DNS or ad blocker is blocking \(host)."
+                    } catch {
+                        rawUnavailableReason = "Couldn't download raw .eml file: \(error.localizedDescription)"
+                    }
+                } else {
+                    rawUnavailableReason = "Resend returned an unusable raw download URL."
+                }
+            } else {
+                rawUnavailableReason = "Resend didn't include a raw .eml download for this message."
+            }
+
+            let headers: [OriginalEmailData.HeaderEntry]
+            if let parsedHeaders {
+                headers = parsedHeaders
+            } else {
+                headers = Self.headerEntries(from: detail.headers)
+            }
+
+            let headerBlock = rawHeadersBlock ?? headers.map { "\($0.name): \($0.value)" }.joined(separator: "\n")
+            let apiAuth = detail.authentication.flatMap { payload -> OriginalEmailData.Authentication? in
+                let auth = OriginalEmailData.Authentication(spf: payload.spf, dkim: payload.dkim, dmarc: payload.dmarc)
+                return auth.isEmpty ? nil : auth
+            }
+            let auth = apiAuth ?? RawEmailParser.parseAuthentication(from: headers)
+
+            return OriginalEmailData(
+                emailID: detail.id ?? email.id,
+                direction: email.direction,
+                messageID: detail.messageId ?? email.messageId,
+                subject: detail.subject ?? email.subject,
+                from: detail.from ?? email.from,
+                to: detail.to ?? email.to,
+                cc: detail.cc ?? email.cc,
+                replyTo: detail.replyTo ?? email.replyTo,
+                createdAt: detail.createdAt ?? email.receivedAt,
+                authentication: auth,
+                headers: headers,
+                rawHeadersBlock: headerBlock,
+                rawData: rawData,
+                rawText: rawText,
+                rawUnavailableReason: rawUnavailableReason,
+                lastEvent: nil
+            )
+        } else {
+            let sent: SentEmailDetail? = try? await send("GET", ["emails", email.id], priority: priority)
+            let from = sent?.from ?? email.from
+            let to = sent?.to ?? email.to
+            let cc = sent?.cc ?? email.cc
+            let replyTo = sent?.replyTo ?? email.replyTo
+            let subject = sent?.subject ?? email.subject
+            let createdAt = sent?.createdAt ?? email.receivedAt
+
+            var pairs: [(String, String)] = []
+            if !from.isEmpty { pairs.append(("From", from)) }
+            if !to.isEmpty { pairs.append(("To", to.joined(separator: ", "))) }
+            if !cc.isEmpty { pairs.append(("Cc", cc.joined(separator: ", "))) }
+            if !replyTo.isEmpty { pairs.append(("Reply-To", replyTo.joined(separator: ", "))) }
+            if let subject, !subject.isEmpty { pairs.append(("Subject", subject)) }
+            pairs.append(("Date", createdAt.formatted(.iso8601)))
+            if let messageId = email.messageId, !messageId.isEmpty { pairs.append(("Message-ID", messageId)) }
+            pairs.append(("X-Resend-Email-ID", email.id))
+            if let lastEvent = sent?.lastEvent, !lastEvent.isEmpty {
+                pairs.append(("X-Resend-Last-Event", lastEvent))
+            }
+
+            let headers = pairs.enumerated().map { OriginalEmailData.HeaderEntry(id: $0.offset, name: $0.element.0, value: $0.element.1) }
+            let headerBlock = headers.map { "\($0.name): \($0.value)" }.joined(separator: "\n")
+
+            return OriginalEmailData(
+                emailID: sent?.id ?? email.id,
+                direction: email.direction,
+                messageID: email.messageId,
+                subject: subject,
+                from: from,
+                to: to,
+                cc: cc,
+                replyTo: replyTo,
+                createdAt: createdAt,
+                authentication: nil,
+                headers: headers,
+                rawHeadersBlock: headerBlock,
+                rawData: nil,
+                rawText: nil,
+                rawUnavailableReason: "Resend only stores raw .eml files for received (inbound) emails.",
+                lastEvent: sent?.lastEvent
+            )
+        }
+    }
+
+    private static func headerEntries(from raw: [String: HeaderValue]?) -> [OriginalEmailData.HeaderEntry] {
+        guard let raw, !raw.isEmpty else { return [] }
+        return raw
+            .sorted { $0.key.localizedCaseInsensitiveCompare($1.key) == .orderedAscending }
+            .flatMap { name, value in
+                let formatted = canonicalHeaderName(name)
+                return value.values.map { (formatted, $0) }
+            }
+            .enumerated()
+            .map { OriginalEmailData.HeaderEntry(id: $0.offset, name: $0.element.0, value: $0.element.1) }
+    }
+
+    private static func canonicalHeaderName(_ name: String) -> String {
+        let acronyms: Set<String> = ["id", "dkim", "spf", "dmarc", "arc", "mime", "otp", "tls", "ip", "ses", "aws"]
+        return name.split(separator: "-", omittingEmptySubsequences: false).map { part in
+            let lower = part.lowercased()
+            if acronyms.contains(lower) { return lower.uppercased() }
+            return lower.prefix(1).uppercased() + lower.dropFirst()
+        }.joined(separator: "-")
+    }
+
     // MARK: Webhooks
 
     struct CreatedWebhook: Decodable, Sendable {
@@ -534,6 +674,60 @@ nonisolated struct ResendClient: Sendable {
         let headers: [String: HeaderValue]?
     }
 
+    private struct ReceivedEmailDetail: Decodable, Sendable {
+        struct RawFile: Decodable, Sendable {
+            let downloadUrl: String?
+            let expiresAt: String?
+        }
+
+        struct AuthenticationPayload: Decodable, Sendable {
+            let spf: String?
+            let dkim: String?
+            let dmarc: String?
+
+            private enum CodingKeys: String, CodingKey { case spf, dkim, dmarc }
+
+            init(from decoder: Decoder) throws {
+                let c = try decoder.container(keyedBy: CodingKeys.self)
+                spf = Self.decodeStatus(from: c, forKey: .spf)
+                dkim = Self.decodeStatus(from: c, forKey: .dkim)
+                dmarc = Self.decodeStatus(from: c, forKey: .dmarc)
+            }
+
+            private static func decodeStatus(from c: KeyedDecodingContainer<CodingKeys>, forKey key: CodingKeys) -> String? {
+                if let text = try? c.decodeIfPresent(String.self, forKey: key) { return text }
+                struct Nested: Decodable { let status: String?; let result: String? }
+                if let nested = try? c.decodeIfPresent(Nested.self, forKey: key) {
+                    return nested.status ?? nested.result
+                }
+                return nil
+            }
+        }
+
+        let id: String?
+        let messageId: String?
+        let subject: String?
+        let from: String?
+        let to: [String]?
+        let cc: [String]?
+        let replyTo: [String]?
+        let createdAt: Date?
+        let headers: [String: HeaderValue]?
+        let authentication: AuthenticationPayload?
+        let raw: RawFile?
+    }
+
+    private struct SentEmailDetail: Decodable, Sendable {
+        let id: String?
+        let from: String?
+        let to: [String]?
+        let cc: [String]?
+        let replyTo: [String]?
+        let subject: String?
+        let createdAt: Date?
+        let lastEvent: String?
+    }
+
     /// A header is normally one string; a repeated header may come as a list.
     private enum HeaderValue: Decodable, Sendable {
         case one(String), many([String]), other
@@ -554,6 +748,14 @@ nonisolated struct ResendClient: Sendable {
             case .one(let string): string
             case .many(let list): list.joined(separator: ", ")
             case .other: ""
+            }
+        }
+
+        var values: [String] {
+            switch self {
+            case .one(let string): [string]
+            case .many(let list): list
+            case .other: []
             }
         }
     }

@@ -232,6 +232,11 @@ struct BoardView: View {
                 }
                 #endif
         }
+        #if os(macOS)
+        .overlay(alignment: .bottom) {
+            StatusToastOverlay(message: model.statusToast)
+        }
+        #endif
         .overlay {
             if showingPalette {
                 CommandPalette(
@@ -277,7 +282,7 @@ struct BoardView: View {
                     .keyboardShortcut("n")
                 Button("Command Palette") { showingPalette.toggle() }
                     .keyboardShortcut("k")
-                Button("Refresh") { Task { await model.refresh() } }
+                Button("Refresh") { Task { await model.refreshAndSort() } }
                     .keyboardShortcut("r")
                 Button("Sort Inbox") { Task { await model.sortInbox() } }
                     .keyboardShortcut("s", modifiers: [.command, .shift])
@@ -715,6 +720,18 @@ struct BoardView: View {
                     openWindow(value: ThreadRef(inboxID: inboxID, threadID: thread.id))
                     selectedThreadID = nil
                 })
+                items.append(PaletteItem(id: "copy-email-id", title: "Copy Email ID", subtitle: subject, systemImage: "doc.on.doc", keywords: "resend email id uuid copy") {
+                    Task { await model.copyEmailID(forThreadID: thread.id, inboxID: inboxID) }
+                })
+                items.append(PaletteItem(id: "view-original-headers", title: "View Original Headers…", subtitle: subject, systemImage: "doc.text.magnifyingglass", keywords: "raw eml source headers spf dkim dmarc original") {
+                    let targetEmailID = model.readyEmails(in: thread.id, inboxID: inboxID)?.last?.id
+                    openWindow(value: OriginalEmailRef(
+                        inboxID: inboxID,
+                        threadID: thread.id,
+                        emailID: targetEmailID,
+                        subject: thread.subject
+                    ))
+                })
             }
             #endif
             items.append(PaletteItem(id: "note", title: "Add Note", subtitle: subject, systemImage: "note.text.badge.plus", keywords: "comment annotate attach file") {
@@ -741,8 +758,11 @@ struct BoardView: View {
         items.append(PaletteItem(id: "sort", title: "Sort Inbox", systemImage: "wand.and.sparkles", keywords: "triage ai organize") {
             Task { await model.sortInbox() }
         })
-        items.append(PaletteItem(id: "refresh", title: "Refresh", systemImage: "arrow.clockwise", keywords: "reload check new mail") {
-            Task { await model.refresh() }
+        items.append(PaletteItem(id: "refresh", title: "Refresh & Sort", subtitle: "Check Resend for new mail and sort unsorted messages", systemImage: "arrow.clockwise", keywords: "reload check new mail sort triage ai refresh") {
+            Task {
+                await model.refreshAndSort()
+                await actions.syncReminders(force: true)
+            }
         })
         items.append(PaletteItem(id: "new-lane", title: "New Lane…", systemImage: "rectangle.stack.badge.plus", keywords: "create add column") {
             laneEditor = .create
@@ -991,7 +1011,7 @@ struct BoardView: View {
 
                 TopRefreshButton(isRefreshing: model.isRefreshing) {
                     Task {
-                        await model.refresh()
+                        await model.refreshAndSort()
                         await actions.syncReminders(force: true)
                     }
                 }
@@ -1130,7 +1150,7 @@ struct BoardView: View {
                     }
 
                     Button {
-                        Task { await model.refresh() }
+                        Task { await model.refreshAndSort() }
                     } label: {
                         Label(model.isRefreshing ? "Refreshing…" : "Refresh", systemImage: "arrow.clockwise")
                     }
@@ -1161,7 +1181,7 @@ struct BoardView: View {
                 }
 
                 Button {
-                    Task { await model.refresh() }
+                    Task { await model.refreshAndSort() }
                 } label: {
                     if model.isRefreshing {
                         ProgressView().controlSize(.small)
