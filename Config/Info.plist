@@ -20,7 +20,7 @@
 	<key>SUFeedURL</key>
 	<string>https://github.com/aaronarich/stacks/releases/latest/download/appcast.xml</string>
 	<key>SUPublicEDKey</key>
-	<string>gBj3L2CrI/cDM2OJxmNE6ygFqRQTDxfKmTHpEZL2k7A=</string>
+	<string>L4sAJSQA12zjBIkYPcgJFgSYfvvK7o9rMCJ6IRvVlfs=</string>
 	<key>UIBackgroundModes</key>
 	<array>
 		<string>remote-notification</string>

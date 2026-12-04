@@ -68,11 +68,9 @@ if [[ -z "$GENERATE_APPCAST" ]]; then
     exit 1
 fi
 
-# Verify Developer ID Application certificate is installed.
+# Note if no local Developer ID cert is installed; Xcode automatic cloud signing still handles export.
 if ! security find-identity -v -p codesigning | grep -q "Developer ID Application"; then
-    echo "Error: No 'Developer ID Application' signing certificate found in Keychain." >&2
-    echo "Open Xcode → Settings → Accounts → Manage Certificates… → '+' → Developer ID Application." >&2
-    exit 1
+    echo "Note: No local 'Developer ID Application' cert in Keychain; relying on Xcode cloud-managed signing."
 fi
 
 # Verify notarytool keychain profile exists.
@@ -94,12 +92,14 @@ TAG="v${VERSION}"
 DIST_DIR="$ROOT_DIR/build/release/$TAG"
 ARCHIVE_PATH="$DIST_DIR/Stacks.xcarchive"
 EXPORT_DIR="$DIST_DIR/export"
-DMG_STAGING="$DIST_DIR/dmg-staging"
+# Stage DMG outside iCloud-synced Desktop so fileprovider/FinderInfo xattrs don't enter the image.
+DMG_STAGING="$(mktemp -d /tmp/stacks-dmg-staging.XXXXXX)"
+trap 'rm -rf "$DMG_STAGING"' EXIT
 DMG_PATH="$DIST_DIR/Stacks-${VERSION}.dmg"
 APPCAST_DIR="$DIST_DIR/appcast"
 
 rm -rf "$DIST_DIR"
-mkdir -p "$EXPORT_DIR" "$DMG_STAGING" "$APPCAST_DIR"
+mkdir -p "$EXPORT_DIR" "$APPCAST_DIR"
 
 echo "==> Bumping version to $VERSION (build $BUILD_NUMBER)"
 sed -i '' -E "s/MARKETING_VERSION = [^;]+;/MARKETING_VERSION = ${VERSION};/g" "$PBXPROJ"
@@ -128,8 +128,9 @@ if [[ ! -d "$APP_PATH" ]]; then
 fi
 
 echo "==> Creating $DMG_PATH..."
-cp -R "$APP_PATH" "$DMG_STAGING/"
+ditto --norsrc "$APP_PATH" "$DMG_STAGING/Stacks.app"
 ln -s /Applications "$DMG_STAGING/Applications"
+codesign --verify --deep --strict "$DMG_STAGING/Stacks.app"
 hdiutil create \
     -volname "Stacks" \
     -srcfolder "$DMG_STAGING" \
