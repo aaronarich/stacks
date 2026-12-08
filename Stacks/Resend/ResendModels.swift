@@ -82,6 +82,30 @@ nonisolated struct ThreadSummary: Codable, Identifiable, Hashable, Sendable {
         case id, subject, from, to, labels, emailCount, hasAttachment, read, receivedAt, folder
     }
 
+    init(
+        id: String,
+        subject: String?,
+        from: String?,
+        to: [String],
+        labels: [ThreadLabel],
+        emailCount: Int,
+        hasAttachment: Bool,
+        read: Bool,
+        receivedAt: Date,
+        folder: Folder
+    ) {
+        self.id = id
+        self.subject = subject
+        self.from = from
+        self.to = to
+        self.labels = labels
+        self.emailCount = emailCount
+        self.hasAttachment = hasAttachment
+        self.read = read
+        self.receivedAt = receivedAt
+        self.folder = folder
+    }
+
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         id = try c.decode(String.self, forKey: .id)
@@ -93,6 +117,29 @@ nonisolated struct ThreadSummary: Codable, Identifiable, Hashable, Sendable {
         hasAttachment = try c.decodeIfPresent(Bool.self, forKey: .hasAttachment) ?? false
         read = try c.decodeIfPresent(Bool.self, forKey: .read) ?? true
         receivedAt = try c.decode(Date.self, forKey: .receivedAt)
+        folder = try c.decodeIfPresent(Folder.self, forKey: .folder) ?? .inbox
+    }
+}
+
+/// Response from `GET /inboxes/{id}/threads/{thread_id}` — gives a thread's current folder,
+/// labels, subject, and read state even after it has been moved off the Inbox board.
+nonisolated struct ThreadDetail: Decodable, Sendable {
+    let id: String
+    let subject: String?
+    let labels: [ThreadLabel]
+    let read: Bool
+    let folder: Folder
+
+    private enum CodingKeys: String, CodingKey {
+        case id, subject, labels, read, folder
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        subject = try c.decodeIfPresent(String.self, forKey: .subject)
+        labels = try c.decodeIfPresent([ThreadLabel].self, forKey: .labels) ?? []
+        read = try c.decodeIfPresent(Bool.self, forKey: .read) ?? true
         folder = try c.decodeIfPresent(Folder.self, forKey: .folder) ?? .inbox
     }
 }

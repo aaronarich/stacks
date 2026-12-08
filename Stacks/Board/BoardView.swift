@@ -57,6 +57,10 @@ struct BoardView: View {
     /// What the reader shows. Kept after the selection clears so the email stays visible while
     /// the reader slides shut, instead of blanking first.
     @State private var readerItem: ReaderItem?
+    #if os(iOS)
+    /// Bumped each time the iOS reader opens so `ThreadPager` always starts fresh on the tapped email.
+    @State private var readerSessionID = UUID()
+    #endif
 
     private enum ReaderItem: Hashable {
         case thread(String), archive(String)
@@ -72,6 +76,10 @@ struct BoardView: View {
     }
     /// Cards picked for bulk actions (⌘-click, ⇧-click for a range, or "Select" in a card's menu).
     @State private var selection: Set<String> = []
+    /// Live keyword filter on the Board view so related threads across stacks can be viewed and acted on together.
+    @State private var boardFilter = ""
+    @State private var hideEmptyFilteredColumns = true
+    @FocusState private var boardFilterFocused: Bool
     /// The New tab's list as it's showing, top to bottom, so J, K and a swipe can step through it.
     @State private var newMailOrder: [String] = []
     /// Where cards and lanes are on the board, for the comets that fly between them.
@@ -129,8 +137,10 @@ struct BoardView: View {
                         #else
                         let launchedByQuickAction = false
                         #endif
-                        let openedFromNotification = OTPNotifier.shared.pendingThreadTap != nil || OTPNotifier.shared.handledTapRecently
-                        if alwaysOpenToNew, !launchedByQuickAction, !openedFromNotification, !showingSettings,
+                        let openedFromExternal = OTPNotifier.shared.pendingThreadTap != nil
+                            || OTPNotifier.shared.handledTapRecently
+                            || actions.handledDeepLinkRecently
+                        if alwaysOpenToNew, !launchedByQuickAction, !openedFromExternal, !showingSettings,
                            model.composeRequest == nil, actions.requestedThread == nil,
                            selectedThreadID == nil, selectedArchiveID == nil {
                             place = .new
@@ -153,10 +163,11 @@ struct BoardView: View {
                 }
                 #endif
                 .onChange(of: model.selectedInboxID) {
-                    if !OTPNotifier.shared.handledTapRecently {
+                    if !OTPNotifier.shared.handledTapRecently && !actions.handledDeepLinkRecently {
                         selectedThreadID = nil
                     }
                     selection = []
+                    boardFilter = ""
                 }
                 .onChange(of: selectedThreadID) { _, id in
                     if id != nil { selectedArchiveID = nil }
@@ -170,6 +181,9 @@ struct BoardView: View {
                     #else
                     // Let UIKit's native 120Hz sheet/inspector transition drive the presentation
                     // without a competing SwiftUI spring animation.
+                    if item != nil, !readerOpen {
+                        readerSessionID = UUID()
+                    }
                     readerOpen = item != nil
                     #endif
                 }
@@ -177,7 +191,8 @@ struct BoardView: View {
                     await runStartupTasks()
                 }
                 .mailShortcuts(
-                    isEnabled: (selectedThreadID != nil || !selection.isEmpty) && !showingPalette && laneEditor == nil && model.composeRequest == nil,
+                    isEnabled: (selectedThreadID != nil || !selection.isEmpty || !boardFilterWords.isEmpty)
+                        && !boardFilterFocused && !showingPalette && laneEditor == nil && model.composeRequest == nil,
                     archive: archiveSelected,
                     trash: trashSelected,
                     spam: spamSelected,
@@ -188,7 +203,7 @@ struct BoardView: View {
                     forward: selectedThreadID.map { id in { model.replyRequest = ReplyRequest(threadID: id, kind: .forward) } },
                     refresh: {
                         Task {
-                            await model.refresh()
+                            await model.refreshAndSort()
                             await actions.syncReminders(force: true)
                         }
                     },
@@ -274,6 +289,14 @@ struct BoardView: View {
         #if os(macOS)
         .focusedSceneValue(\.showCommandPalette) { showingPalette.toggle() }
         .focusedSceneValue(\.laneEditor, $laneEditor)
+        .background {
+            Button("Filter Board") {
+                if place != .board { place = .board }
+                boardFilterFocused = true
+            }
+            .keyboardShortcut("f")
+            .hidden()
+        }
         #else
         // No menu bar on iPhone; iPad keyboards still get ⌘K and ⌘N.
         .background {
@@ -325,13 +348,7 @@ struct BoardView: View {
             guard let ref else { return }
             actions.requestedThread = nil
             Task {
-                if !model.isUnified, ref.inboxID != model.selectedInboxID {
-                    await model.switchInbox(to: ref.inboxID)
-                    // Let SwiftUI flush the inbox change before opening the requested thread.
-                    await Task.yield()
-                } else if model.thread(ref.threadID) == nil {
-                    await model.refresh()
-                }
+                await model.prepareThreadForViewing(inboxID: ref.inboxID, threadID: ref.threadID)
                 selectedThreadID = ref.threadID
             }
         }
@@ -402,50 +419,235 @@ struct BoardView: View {
         }
     }
 
-    private var columns: some View {
-        let visibleColumns = model.boardColumns
+    private var boardFilterWords: [String] {
+        boardFilter
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+            .split(whereSeparator: \.isWhitespace)
+            .map(String.init)
+    }
 
-        return ScrollViewReader { scroller in
-            ScrollView(.horizontal) {
-                HStack(alignment: .top, spacing: 14) {
-                    ForEach(visibleColumns) { column in
-                        LaneColumn(column: column, selectedThreadID: $selectedThreadID, laneEditor: $laneEditor, selection: $selection, flights: flights)
-                            .reportsLaneFrame(column)
-                            .id(column.id)
-                            .transition(reduceMotion ? .opacity : .scale(scale: 0.95).combined(with: .opacity))
-                    }
-                    Button {
-                        laneEditor = .create
-                    } label: {
-                        Label("New Lane", systemImage: "plus")
-                            .frame(width: 160, height: 44)
-                    }
-                    .buttonStyle(.bordered)
-                }
-                .animation(reduceMotion ? .easeOut(duration: 0.2) : .spring(duration: 0.45, bounce: 0.14), value: visibleColumns)
-                .padding(.horizontal, 16)
-                .padding(.top, 10)
-                .padding(.bottom, 16)
-                .coordinateSpace(.named("board"))
-                // Mail that's filed crosses the board as a point of light, over the lanes.
-                .overlay {
-                    ZStack {
-                        ForEach(comets) { CometView(comet: $0) }
-                    }
-                    .allowsHitTesting(false)
-                }
+    private func matchesBoardFilter(_ thread: ThreadSummary, columnTitle: String, words: [String]) -> Bool {
+        guard !words.isEmpty else { return true }
+        let cachedSnippet = model.readyEmails(in: thread.id)?
+            .map { "\($0.subject ?? "") \($0.snippet)" }
+            .joined(separator: " ") ?? ""
+        let haystack = "\(thread.subject ?? "") \(model.senderName(of: thread)) \(thread.from ?? "") \(thread.to.joined(separator: " ")) \(columnTitle) \(cachedSnippet)".lowercased()
+        return words.allSatisfy(haystack.contains)
+    }
+
+    private var columns: some View {
+        let allColumns = model.boardColumns
+        let words = boardFilterWords
+        let isFiltering = !words.isEmpty
+
+        let filteredByColumn: [Column: (shown: [ThreadSummary], total: Int)] = Dictionary(
+            uniqueKeysWithValues: allColumns.map { column in
+                let all = model.threads(in: column)
+                guard isFiltering else { return (column, (all, all.count)) }
+                let title = ColumnInfo(column: column, model: model).title
+                let matching = all.filter { matchesBoardFilter($0, columnTitle: title, words: words) }
+                return (column, (matching, all.count))
             }
-            // Lanes with unread mail that are scrolled out of view show as beacons on that edge.
-            .laneBeacons(beaconItems) { id in
-                withAnimation(.spring(duration: 0.5, bounce: 0.15)) { scroller.scrollTo(id, anchor: .center) }
+        )
+
+        let matchingColumns = allColumns.filter { !(filteredByColumn[$0]?.shown.isEmpty ?? true) }
+        let visibleColumns = (isFiltering && hideEmptyFilteredColumns) ? matchingColumns : allColumns
+        var seenMatches = Set<String>()
+        let allMatchingIDs = allColumns
+            .flatMap { filteredByColumn[$0]?.shown ?? [] }
+            .map(\.id)
+            .filter { seenMatches.insert($0).inserted }
+        let emptyColumnCount = allColumns.count - matchingColumns.count
+
+        return VStack(spacing: 0) {
+            boardFilterBar(
+                isFiltering: isFiltering,
+                matchCount: allMatchingIDs.count,
+                matchingStackCount: matchingColumns.count,
+                matchingIDs: allMatchingIDs,
+                emptyColumnCount: emptyColumnCount
+            )
+
+            if isFiltering && allMatchingIDs.isEmpty {
+                ContentUnavailableView {
+                    Label("No matching emails", systemImage: "line.3.horizontal.decrease.circle")
+                } description: {
+                    Text("Nothing on the board matches “\(boardFilter.trimmingCharacters(in: .whitespacesAndNewlines))”.")
+                } actions: {
+                    Button("Clear Filter") { boardFilter = "" }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                ScrollViewReader { scroller in
+                    ScrollView(.horizontal) {
+                        HStack(alignment: .top, spacing: 14) {
+                            ForEach(visibleColumns) { column in
+                                let entry = filteredByColumn[column]
+                                LaneColumn(
+                                    column: column,
+                                    selectedThreadID: $selectedThreadID,
+                                    laneEditor: $laneEditor,
+                                    selection: $selection,
+                                    flights: flights,
+                                    filteredThreads: isFiltering ? (entry?.shown ?? []) : nil,
+                                    totalThreadCount: isFiltering ? entry?.total : nil
+                                )
+                                .reportsLaneFrame(column)
+                                .id(column.id)
+                                .transition(reduceMotion ? .opacity : .scale(scale: 0.95).combined(with: .opacity))
+                            }
+                            if !isFiltering {
+                                Button {
+                                    laneEditor = .create
+                                } label: {
+                                    Label("New Lane", systemImage: "plus")
+                                        .frame(width: 160, height: 44)
+                                }
+                                .buttonStyle(.bordered)
+                            }
+                        }
+                        .animation(reduceMotion ? .easeOut(duration: 0.2) : .spring(duration: 0.45, bounce: 0.14), value: visibleColumns)
+                        .padding(.horizontal, 16)
+                        .padding(.top, 8)
+                        .padding(.bottom, 16)
+                        .coordinateSpace(.named("board"))
+                        // Mail that's filed crosses the board as a point of light, over the lanes.
+                        .overlay {
+                            ZStack {
+                                ForEach(comets) { CometView(comet: $0) }
+                            }
+                            .allowsHitTesting(false)
+                        }
+                    }
+                    // Lanes with unread mail that are scrolled out of view show as beacons on that edge.
+                    .laneBeacons(isFiltering ? [] : beaconItems) { id in
+                        withAnimation(.spring(duration: 0.5, bounce: 0.15)) { scroller.scrollTo(id, anchor: .center) }
+                    }
+                }
             }
         }
         .onChange(of: placements) { old, new in launchComets(from: old, to: new) }
         .background(Color.canvasBackground)
         // Clicking empty board space closes the open email. Cards and buttons handle their own clicks.
         .contentShape(Rectangle())
-        .onTapGesture { closeReader() }
+        .onTapGesture {
+            boardFilterFocused = false
+            closeReader()
+        }
         .refreshable { await model.refresh() }
+    }
+
+    private func boardFilterBar(
+        isFiltering: Bool,
+        matchCount: Int,
+        matchingStackCount: Int,
+        matchingIDs: [String],
+        emptyColumnCount: Int
+    ) -> some View {
+        let matchSet = Set(matchingIDs)
+        let allSelected = !matchSet.isEmpty && matchSet.isSubset(of: selection)
+
+        return HStack(spacing: 10) {
+            HStack(spacing: 6) {
+                Image(systemName: "line.3.horizontal.decrease")
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(isFiltering ? Color.accentColor : .secondary)
+                TextField("Filter board by keyword, sender, or subject…", text: $boardFilter)
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 12.5))
+                    .autocorrectionDisabled()
+                    .focused($boardFilterFocused)
+                    #if os(macOS)
+                    .onExitCommand {
+                        if !boardFilter.isEmpty { boardFilter = "" }
+                        boardFilterFocused = false
+                    }
+                    #endif
+                if !boardFilter.isEmpty {
+                    Button {
+                        boardFilter = ""
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.system(size: 12))
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                    .help("Clear filter (Esc)")
+                } else if !boardFilterFocused {
+                    #if os(macOS)
+                    Text("⌘F")
+                        .font(.system(size: 10.5, weight: .medium, design: .rounded))
+                        .foregroundStyle(.tertiary)
+                    #endif
+                }
+            }
+            .padding(.horizontal, 11)
+            .frame(height: 30)
+            .frame(maxWidth: 320)
+            .background(
+                .primary.opacity(isFiltering || boardFilterFocused
+                    ? (colorScheme == .dark ? 0.09 : 0.07)
+                    : (colorScheme == .dark ? 0.05 : 0.04)),
+                in: Capsule()
+            )
+            .overlay {
+                Capsule().strokeBorder(
+                    isFiltering || boardFilterFocused ? Color.accentColor.opacity(0.45) : .primary.opacity(0.08),
+                    lineWidth: 0.75
+                )
+            }
+
+            if isFiltering {
+                Text(matchCount == 0
+                     ? "No matches"
+                     : "\(matchCount) \(matchCount == 1 ? "match" : "matches") across \(matchingStackCount) \(matchingStackCount == 1 ? "stack" : "stacks")")
+                    .font(.system(size: 12, weight: .medium, design: .rounded))
+                    .monospacedDigit()
+                    .foregroundStyle(.secondary)
+                    .fixedSize()
+
+                if matchCount > 0 {
+                    Button {
+                        if allSelected {
+                            selection.subtract(matchSet)
+                        } else {
+                            selection.formUnion(matchSet)
+                        }
+                    } label: {
+                        Label(allSelected ? "Deselect Matches" : "Select All Matches", systemImage: allSelected ? "circle" : "checkmark.circle")
+                            .font(.system(size: 12, weight: .medium, design: .rounded))
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .fixedSize()
+                    .help("Select every matching card across stacks to merge, move, or archive them together")
+                }
+
+                if emptyColumnCount > 0 {
+                    Button {
+                        withAnimation(reduceMotion ? .easeOut(duration: 0.2) : .spring(duration: 0.35, bounce: 0.14)) {
+                            hideEmptyFilteredColumns.toggle()
+                        }
+                    } label: {
+                        Label(
+                            hideEmptyFilteredColumns ? "Show \(emptyColumnCount) Empty" : "Hide Empty",
+                            systemImage: hideEmptyFilteredColumns ? "eye" : "eye.slash"
+                        )
+                        .font(.system(size: 12, weight: .medium, design: .rounded))
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .fixedSize()
+                }
+            }
+
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 16)
+        .padding(.top, 8)
+        .padding(.bottom, 2)
+        .animation(.smooth(duration: 0.2), value: isFiltering)
     }
 
     /// Slides a bar up from the bottom edge and fades it, rather than popping it in.
@@ -603,6 +805,7 @@ struct BoardView: View {
             onSpam: spamSelected,
             onClose: { selectedThreadID = nil }
         )
+        .id(readerSessionID)
         #else
         ThreadDetailView(threadID: id, onArchive: archiveSelected) {
             self.selectedThreadID = nil
@@ -615,7 +818,8 @@ struct BoardView: View {
     /// is one card, which may be a different member than the thread that's open).
     private func pages(around id: String) -> (ids: [String], current: String) {
         guard let thread = model.thread(id) else { return ([id], id) }
-        let cards = stack(around: thread).map(\.id)
+        var seen = Set<String>()
+        let cards = stack(around: thread).map(\.id).filter { seen.insert($0).inserted }
         let group = model.members(of: id)
         guard let card = cards.first(where: group.contains) else { return ([id], id) }
         return (cards, card)
@@ -628,18 +832,33 @@ struct BoardView: View {
         return selectAllCards
     }
 
-    /// Esc clears picked cards first, or closes the open email on any tab.
+    /// Esc clears picked cards first, then closes the open email, then clears an active board filter.
     private var dismissAction: (() -> Void)? {
         guard !showingPalette, laneEditor == nil,
-              selectedThreadID != nil || selectedArchiveID != nil || !selection.isEmpty else { return nil }
+              selectedThreadID != nil || selectedArchiveID != nil || !selection.isEmpty || !boardFilterWords.isEmpty else { return nil }
         return {
-            if selection.isEmpty { closeReader() } else { selection = [] }
+            if !selection.isEmpty {
+                selection = []
+            } else if selectedThreadID != nil || selectedArchiveID != nil {
+                closeReader()
+            } else {
+                boardFilter = ""
+            }
         }
     }
 
-    /// ⌘A. Picks every card in the lane you're working in (the one holding a picked card or the
-    /// open email); pressed again, or with nothing to go by, every card on the board.
+    /// ⌘A. When filtering the board, picks all matching cards across stacks. Otherwise picks
+    /// every card in the lane you're working in; pressed again, every card on the board.
     private func selectAllCards() {
+        let words = boardFilterWords
+        if !words.isEmpty {
+            let matching = model.boardColumns.flatMap { column in
+                let title = ColumnInfo(column: column, model: model).title
+                return model.threads(in: column).filter { matchesBoardFilter($0, columnTitle: title, words: words) }
+            }
+            selection = Set(matching.map(\.id))
+            return
+        }
         if let thread = (selection.first ?? selectedThreadID).flatMap(model.thread), thread.folder == .inbox {
             let lane = Set(model.threads(in: model.column(of: thread)).map(\.id))
             if !lane.isSubset(of: selection) {
@@ -749,6 +968,10 @@ struct BoardView: View {
 
         items.append(PaletteItem(id: "new-message", title: "New Message", systemImage: "square.and.pencil", keywords: "compose write email send draft") {
             model.openNewCompose()
+        })
+        items.append(PaletteItem(id: "filter-board", title: "Filter Board…", subtitle: "Narrow cards across stacks by keyword", systemImage: "line.3.horizontal.decrease", keywords: "filter search narrow stacks find merge") {
+            place = .board
+            boardFilterFocused = true
         })
         for target in Place.all where target != place {
             items.append(PaletteItem(id: "show-\(target.title)", title: "Show \(target.title)", systemImage: target.systemImage, keywords: "view browse open folder mailbox junk tab reminders tasks events") {
@@ -1223,8 +1446,29 @@ struct ThreadPager: View {
     let onSpam: () -> Void
     let onClose: () -> Void
     @State private var position: String?
-    @State private var isSettled = true
+    /// True only while the user is actively dragging/flicking horizontally. Prevents initial
+    /// layout, sheet presentation animations, or `ids` updates from hijacking `selectedThreadID`.
+    @State private var userScrolled = false
     @State private var activeComposer: ReaderComposer?
+
+    init(
+        ids: [String],
+        current: String,
+        onSelect: @escaping (String) -> Void,
+        onArchive: @escaping () -> Void,
+        onTrash: @escaping () -> Void,
+        onSpam: @escaping () -> Void,
+        onClose: @escaping () -> Void
+    ) {
+        self.ids = ids
+        self.current = current
+        self.onSelect = onSelect
+        self.onArchive = onArchive
+        self.onTrash = onTrash
+        self.onSpam = onSpam
+        self.onClose = onClose
+        self._position = State(initialValue: current)
+    }
 
     var body: some View {
         let currentIndex = ids.firstIndex(of: current) ?? 0
@@ -1236,6 +1480,7 @@ struct ThreadPager: View {
                         if abs(index - currentIndex) <= 1 {
                             ThreadDetailView(
                                 threadID: id,
+                                inboxID: model.inboxID(for: id),
                                 isActive: id == current,
                                 actionsInIsland: true,
                                 externalComposer: id == current ? $activeComposer : nil,
@@ -1259,17 +1504,35 @@ struct ThreadPager: View {
         // as it was) ended up taller than it and were centred, pushing the top of the email,
         // where the note and reminder editors are, off the top of the screen.
         .ignoresSafeArea(.keyboard, edges: .bottom)
-        .onAppear { position = current }
-        .onScrollPhaseChange { _, phase in
-            isSettled = phase == .idle
-            if phase == .idle { commit() }
+        .onAppear {
+            if position != current { position = current }
         }
-        // Reached a page without a scroll phase to wait for (accessibility, a programmatic move).
-        .onChange(of: position) { if isSettled { commit() } }
+        .onScrollPhaseChange { _, phase in
+            switch phase {
+            case .interacting, .decelerating:
+                userScrolled = true
+            case .idle:
+                if userScrolled {
+                    userScrolled = false
+                    commit()
+                } else if position != current {
+                    // Layout or sheet presentation shifted the offset without a user swipe; re-lock.
+                    position = current
+                }
+            default:
+                break
+            }
+        }
         // The open email changed some other way (trashed, J/K, a search result): go to its page.
         .onChange(of: current) { _, id in
             activeComposer = nil
+            userScrolled = false
             if position != id { withAnimation(.smooth(duration: 0.3)) { position = id } }
+        }
+        .onChange(of: ids) {
+            if !userScrolled, position != current {
+                position = current
+            }
         }
         .overlay(alignment: .bottom) { island }
         .sensoryFeedback(.selection, trigger: current)

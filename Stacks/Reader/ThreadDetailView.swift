@@ -717,7 +717,11 @@ struct ThreadDetailView: View {
             let fetched = try await model.emails(in: threadID, inboxID: inboxID, forceRefresh: forceRefresh)
             loadedFor = (threadID, fetched)
             isLoading = false
-            if isActive { await model.setRead(true, threadID: threadID, byUser: false) }
+            if fetched.isEmpty {
+                loadError = "This message could not be found. It may have been deleted."
+            } else if isActive {
+                await model.setRead(true, threadID: threadID, byUser: false)
+            }
         } catch is CancellationError {
             return
         } catch {
@@ -738,6 +742,9 @@ struct ThreadWindow: View {
         ThreadDetailView(threadID: ref.threadID, inboxID: ref.inboxID) { dismiss() }
             .overlay(alignment: .bottom) {
                 StatusToastOverlay(message: model.statusToast)
+            }
+            .task(id: ref) {
+                await model.ensureThreadSummaryLoaded(inboxID: ref.inboxID, threadID: ref.threadID)
             }
             .navigationTitle(model.thread(ref.threadID)?.subject ?? "Email")
             .frame(minWidth: 480, minHeight: 360)

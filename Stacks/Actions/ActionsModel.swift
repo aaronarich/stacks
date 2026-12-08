@@ -21,8 +21,18 @@ final class ActionsModel {
     private(set) var working: Set<String> = []
     private(set) var autoLanes: Set<String>
     var errorMessage: String?
-    /// A thread a deep link asked to show (used where there's no pop-out window, i.e. iOS).
+    /// A thread a deep link or notification asked to show (used where there's no pop-out window, i.e. iOS).
     var requestedThread: ThreadRef?
+    @ObservationIgnored private var lastDeepLinkAt: Date = .distantPast
+
+    var handledDeepLinkRecently: Bool {
+        Date.now.timeIntervalSince(lastDeepLinkAt) < 3.0
+    }
+
+    func requestThread(_ ref: ThreadRef) {
+        lastDeepLinkAt = .now
+        requestedThread = ref
+    }
 
     @ObservationIgnored private let bridge = CalendarBridge()
     @ObservationIgnored private var isScanning = false

@@ -610,6 +610,48 @@ final class AppModel {
         return cachedLanesByID?[id]
     }
 
+    /// Ensures a thread referenced by a push/local notification or deep link can open cleanly even
+    /// if it was already archived, trashed, marked spam, or lives in another mailbox.
+    func prepareThreadForViewing(inboxID: String, threadID: String) async {
+        threadInboxID[threadID] = inboxID
+        if !isUnified, inboxID != selectedInboxID {
+            await switchInbox(to: inboxID)
+            await Task.yield()
+        } else if thread(threadID) == nil {
+            await refresh()
+        }
+        await ensureThreadSummaryLoaded(inboxID: inboxID, threadID: threadID)
+    }
+
+    /// Loads a thread's live folder/labels and messages into `offBoard` when it isn't on the
+    /// current board (e.g. a deep link or macOS pop-out window pointing at an archived thread).
+    func ensureThreadSummaryLoaded(inboxID: String, threadID: String) async {
+        threadInboxID[threadID] = inboxID
+        guard thread(threadID) == nil, let client else { return }
+
+        async let detail = try? client.getThread(inboxID: inboxID, threadID: threadID, priority: .user)
+        async let loadedEmails = try? emails(in: threadID, inboxID: inboxID, forceRefresh: true, requestPriority: .user)
+        let (fetchedDetail, fetchedEmails) = await (detail, loadedEmails)
+        let messages = fetchedEmails ?? []
+        guard fetchedDetail != nil || !messages.isEmpty else { return }
+
+        let latest = messages.last(where: { $0.direction == "inbound" }) ?? messages.last
+        let summary = ThreadSummary(
+            id: fetchedDetail?.id ?? threadID,
+            subject: fetchedDetail?.subject ?? latest?.subject,
+            from: latest?.from,
+            to: latest?.to ?? [],
+            labels: fetchedDetail?.labels ?? [],
+            emailCount: max(messages.count, 1),
+            hasAttachment: messages.contains { !$0.attachments.isEmpty },
+            read: fetchedDetail?.read ?? latest?.read ?? true,
+            receivedAt: latest?.receivedAt ?? .now,
+            folder: fetchedDetail?.folder ?? .archive
+        )
+        offBoard[threadID] = summary
+        threadInboxID[threadID] = inboxID
+    }
+
     /// A thread on the board, or one opened from search that isn't on it (archived mail).
     func thread(_ id: String) -> ThreadSummary? {
         _ = threads.isEmpty
@@ -3078,6 +3120,26 @@ final class AppModel {
         let to = from + offset
         guard order.indices.contains(to) else { return }
         order.swapAt(from, to)
+        history.add(setLaneOrder(order))
+    }
+
+    /// Moves a lane to sit at another lane's position (for drag-and-drop column reordering).
+    func moveLane(id sourceID: String, toTargetID targetID: String) {
+        guard sourceID != targetID else { return }
+        var order = lanes.map(\.id)
+        guard let from = order.firstIndex(of: sourceID),
+              let to = order.firstIndex(of: targetID) else { return }
+        let moved = order.remove(at: from)
+        order.insert(moved, at: to)
+        history.add(setLaneOrder(order))
+    }
+
+    /// Moves a lane to the very front of the board (e.g. dropped onto the Inbox column).
+    func moveLaneToFront(id sourceID: String) {
+        var order = lanes.map(\.id)
+        guard let from = order.firstIndex(of: sourceID), from > 0 else { return }
+        let moved = order.remove(at: from)
+        order.insert(moved, at: 0)
         history.add(setLaneOrder(order))
     }
 

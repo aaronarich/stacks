@@ -238,6 +238,12 @@ nonisolated struct ResendClient: Sendable {
         try await paginate(["inboxes", inboxID, "threads", threadID, "emails"], maxPages: 10, priority: priority)
     }
 
+    /// Current metadata (folder, labels, subject, read state) for a single thread, even if it has
+    /// already been moved to Archive, Spam, or Trash.
+    func getThread(inboxID: String, threadID: String, priority: ResendRequestPriority = .user) async throws -> ThreadDetail {
+        try await send("GET", ["inboxes", inboxID, "threads", threadID], priority: priority)
+    }
+
     // MARK: Sending, Replies & Drafts
 
     /// Replies to a specific email inside a thread. Resend handles `In-Reply-To` and `References`

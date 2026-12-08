@@ -1,5 +1,19 @@
 import SwiftUI
 
+/// Encodes a dragged lane column's ID as a string payload so column reordering shares
+/// `LaneColumn`'s string drop destination cleanly without colliding with email thread IDs.
+enum LaneColumnDrag {
+    private static let prefix = "__stacks_lane__:"
+
+    static func encode(_ laneID: String) -> String { prefix + laneID }
+
+    static func decode(_ payload: String) -> String? {
+        guard payload.hasPrefix(prefix) else { return nil }
+        let id = String(payload.dropFirst(prefix.count))
+        return id.isEmpty ? nil : id
+    }
+}
+
 struct LaneColumn: View {
     @Environment(AppModel.self) private var model
     let column: Column
@@ -8,11 +22,16 @@ struct LaneColumn: View {
     @Binding var selection: Set<String>
     /// Where cards and lanes are, for the comets that fly between them.
     let flights: BoardFlights
+    /// When the board filter is active, the matching subset of threads in this column.
+    var filteredThreads: [ThreadSummary]? = nil
+    /// Unfiltered count for this column while filtering, so the header can show `matching/total`.
+    var totalThreadCount: Int? = nil
 
     @Environment(\.boardTextScale) private var scale
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorScheme) private var colorScheme
     @State private var isDropTarget = false
+    @State private var headerHovering = false
     /// Cards that landed here a moment ago; they bloom.
     @State private var arrived: Set<String> = []
     /// Goes up each time mail lands here, which flares the light at the top of the lane.
@@ -53,10 +72,11 @@ struct LaneColumn: View {
 
     var body: some View {
         let info = ColumnInfo(column: column, model: model)
-        let threads = model.threads(in: column)
+        let threads = filteredThreads ?? model.threads(in: column)
+        let isFiltered = filteredThreads != nil
 
         VStack(alignment: .leading, spacing: 0) {
-            header(info: info, threads: threads)
+            draggableHeader(info: info, threads: threads, totalCount: totalThreadCount)
 
             ScrollView {
                 LazyVStack(spacing: 8) {
@@ -100,7 +120,7 @@ struct LaneColumn: View {
             #endif
             .overlay {
                 if threads.isEmpty {
-                    emptyState
+                    emptyState(isFiltered: isFiltered)
                         .allowsHitTesting(false)
                         .transition(.scale(scale: 0.9).combined(with: .opacity))
                 }
@@ -156,6 +176,17 @@ struct LaneColumn: View {
             }
         }
         .dropDestination(for: String.self) { payloads, _ in
+            if let draggedLaneID = payloads.compactMap(LaneColumnDrag.decode).first {
+                withAnimation(reduceMotion ? .easeOut(duration: 0.2) : .spring(duration: 0.42, bounce: 0.14)) {
+                    switch column {
+                    case .lane(let targetID):
+                        model.moveLane(id: draggedLaneID, toTargetID: targetID)
+                    case .inbox:
+                        model.moveLaneToFront(id: draggedLaneID)
+                    }
+                }
+                return true
+            }
             let ids = payloads.flatMap { $0.split(separator: "\n").map(String.init) }
             // Carried here by hand: no comet, and no waiting for one.
             flights.carried.formUnion(ids)
@@ -173,11 +204,40 @@ struct LaneColumn: View {
         }
     }
 
-    private func header(info: ColumnInfo, threads: [ThreadSummary]) -> some View {
+    @ViewBuilder
+    private func draggableHeader(info: ColumnInfo, threads: [ThreadSummary], totalCount: Int?) -> some View {
+        let base = header(info: info, threads: threads, totalCount: totalCount)
+        if let lane = info.lane {
+            base
+                .contentShape(Rectangle())
+                .onHover { headerHovering = $0 }
+                .draggable(LaneColumnDrag.encode(lane.id)) {
+                    HStack(spacing: 8) {
+                        GlowDot(color: info.color, size: 9)
+                        Text(info.title)
+                            .font(.system(.subheadline, design: .rounded, weight: .bold))
+                        Text("\(threads.count)")
+                            .font(.system(.caption, design: .rounded, weight: .medium))
+                            .monospacedDigit()
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 9)
+                    .background(Color.cardBackground, in: Capsule())
+                    .overlay {
+                        Capsule().strokeBorder(info.color.opacity(0.6), lineWidth: 1.25)
+                    }
+                }
+        } else {
+            base
+        }
+    }
+
+    private func header(info: ColumnInfo, threads: [ThreadSummary], totalCount: Int?) -> some View {
         HStack(spacing: 8) {
             GlowDot(color: info.color, size: 10)
             Text(info.title).font(.scaled(.title3, scale, weight: .bold, design: .rounded))
-            Text("\(threads.count)")
+            Text(totalCount.map { "\(threads.count)/\($0)" } ?? "\(threads.count)")
                 .font(.scaled(.subheadline, scale, weight: .medium, design: .rounded))
                 .monospacedDigit()
                 .foregroundStyle(.secondary)
@@ -195,6 +255,14 @@ struct LaneColumn: View {
                     .background(info.color.opacity(0.2), in: Capsule())
             }
             Spacer()
+            #if os(macOS)
+            if info.lane != nil, headerHovering {
+                Image(systemName: "line.3.horizontal")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(.tertiary)
+                    .transition(.opacity)
+            }
+            #endif
             if let lane = info.lane, let rule = model.expiry(forLane: lane.id) {
                 // A quiet mark that this lane clears itself out.
                 Image(systemName: "clock.arrow.circlepath")
@@ -219,16 +287,32 @@ struct LaneColumn: View {
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 12)
-        .help(info.lane?.description ?? "")
+        .animation(.smooth(duration: 0.16), value: headerHovering)
+        .help(headerHelp(for: info))
+    }
+
+    private func headerHelp(for info: ColumnInfo) -> String {
+        guard let lane = info.lane else { return "" }
+        let desc = lane.description.trimmingCharacters(in: .whitespacesAndNewlines)
+        #if os(macOS)
+        return desc.isEmpty ? "Drag header to reorder stack" : "\(desc)\n\nDrag header to reorder stack"
+        #else
+        return desc
+        #endif
     }
 }
 
 extension LaneColumn {
     /// An empty Inbox is the goal, so it gets the celebration; an empty lane is an invitation.
     @ViewBuilder
-    fileprivate var emptyState: some View {
+    fileprivate func emptyState(isFiltered: Bool) -> some View {
         VStack(spacing: 8) {
-            if column == .inbox {
+            if isFiltered {
+                Image(systemName: "line.3.horizontal.decrease.circle")
+                    .font(.system(size: 22))
+                Text("No matches")
+                    .font(.scaled(.callout, scale, design: .rounded))
+            } else if column == .inbox {
                 Image(systemName: "sparkles")
                     .font(.system(size: 30))
                     .foregroundStyle(.yellow)

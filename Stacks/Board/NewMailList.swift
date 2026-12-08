@@ -35,7 +35,8 @@ struct NewMailList: View {
     }
 
     var body: some View {
-        let cards = model.columns.flatMap { model.threads(in: $0) }
+        var seenCards = Set<String>()
+        let cards = model.columns.flatMap { model.threads(in: $0) }.filter { seenCards.insert($0.id).inserted }
         let unread = cards.filter { !$0.read }
         let listed = cards.filter { !$0.read || kept.contains($0.id) }.sorted { $0.receivedAt > $1.receivedAt }
         let shown = filter.map { lane in listed.filter { model.column(of: $0) == lane } } ?? listed

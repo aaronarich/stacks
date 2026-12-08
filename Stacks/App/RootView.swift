@@ -88,7 +88,7 @@ struct RootView: View {
         #if os(macOS)
         openWindow(value: ref)
         #else
-        actions.requestedThread = ref
+        actions.requestThread(ref)
         #endif
         Task { await model.refresh() }
     }
