@@ -55,6 +55,27 @@ enum RefreshInterval: Int, CaseIterable, Identifiable {
     var duration: Duration? { self == .off ? nil : .seconds(rawValue * 60) }
 }
 
+/// Tracks reachability to Resend across transient wake/network drops without modal alert pop-ups.
+enum ConnectivityStatus: Equatable {
+    case online
+    /// Quietly retrying with exponential backoff during the initial ~2 minute grace window.
+    case reconnecting(since: Date, attempts: Int)
+    /// Still unable to reach Resend after ~2 minutes of awake retries (or a manual retry while offline).
+    case offline(since: Date, lastError: String?)
+
+    var showsIndicator: Bool {
+        if case .offline = self { return true }
+        return false
+    }
+
+    var offlineSince: Date? {
+        switch self {
+        case .online: nil
+        case .reconnecting(let since, _), .offline(let since, _): since
+        }
+    }
+}
+
 @Observable
 final class AppModel {
     /// Labels whose names start with this are Stacks bookkeeping (e.g. "stacks/triaged"), not lanes.
@@ -91,6 +112,7 @@ final class AppModel {
     }
     private(set) var isRefreshing = false
     private(set) var lastRefreshed: Date?
+    private(set) var connectivityStatus: ConnectivityStatus = .online
     var errorMessage: String? {
         didSet {
             if let errorMessage, !errorMessage.isEmpty {
@@ -1020,6 +1042,13 @@ final class AppModel {
         prefetchTask = nil
         autoSortTask?.cancel()
         autoSortTask = nil
+        connectivityRetryTask?.cancel()
+        connectivityRetryTask = nil
+        wakeRefreshTask?.cancel()
+        wakeRefreshTask = nil
+        connectivityStatus = .online
+        connectivityRetryAttempts = 0
+        awakeOfflineSeconds = 0
         senderNamesSaveTask?.cancel()
         senderNamesSaveTask = nil
         pendingSenderNamesSave = nil
@@ -1069,28 +1098,97 @@ final class AppModel {
         prefetchTask = nil
         autoSortTask?.cancel()
         autoSortTask = nil
+        connectivityRetryTask?.cancel()
+        connectivityRetryTask = nil
+        wakeRefreshTask?.cancel()
+        wakeRefreshTask = nil
+        if case .reconnecting = connectivityStatus {
+            connectivityStatus = .online
+            connectivityRetryAttempts = 0
+            awakeOfflineSeconds = 0
+        }
         flushPendingSenderNames()
+    }
+
+    /// Pauses connectivity retries when the Mac goes to sleep so asleep time isn't counted
+    /// toward the awake offline threshold.
+    func handleSystemSleep() {
+        connectivityRetryTask?.cancel()
+        connectivityRetryTask = nil
+        wakeRefreshTask?.cancel()
+        wakeRefreshTask = nil
+        awakeOfflineSeconds = 0
+        connectivityRetryAttempts = 0
+        if case .reconnecting = connectivityStatus {
+            connectivityStatus = .online
+        }
+    }
+
+    /// Gives Wi-Fi a short breather after macOS wakes from sleep before checking Resend, so
+    /// routine lid-open reconnects never trigger offline errors.
+    func handleSystemWake() {
+        connectivityRetryTask?.cancel()
+        connectivityRetryTask = nil
+        wakeRefreshTask?.cancel()
+        wakeRefreshTask = nil
+        awakeOfflineSeconds = 0
+        connectivityRetryAttempts = 0
+        if case .reconnecting = connectivityStatus {
+            connectivityStatus = .online
+        }
+        wakeRefreshTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(2.5))
+            guard !Task.isCancelled, let self else { return }
+            await self.refreshIfStale(minimumAge: 10)
+        }
+    }
+
+    /// Immediately retries when `NWPathMonitor` reports that a network path is available again.
+    func handleNetworkRestored() async {
+        guard hasResendKey, connectivityStatus != .online else { return }
+        connectivityRetryTask?.cancel()
+        connectivityRetryTask = nil
+        await refresh(autoSort: true, userInitiated: false)
+    }
+
+    /// Triggered by clicking the subtle Offline indicator pill to check connectivity right away.
+    func retryConnection() async {
+        connectivityRetryTask?.cancel()
+        connectivityRetryTask = nil
+        await refresh(autoSort: true, userInitiated: true)
     }
 
     /// If a refresh is requested while one is running (e.g. you switch inboxes mid-load),
     /// another pass runs right after so the latest selection always loads.
-    func refresh(autoSort: Bool = true) async {
+    func refresh(autoSort: Bool = true, userInitiated: Bool = false, backoffDelay: TimeInterval = 0) async {
         guard let client else { return }
         guard !isRefreshing else {
             refreshRequested = true
             if !autoSort { suppressAutoSortOnCurrentRefresh = true }
+            if userInitiated { userInitiatedRefreshPending = true }
             return
         }
         isRefreshing = true
         suppressAutoSortOnCurrentRefresh = !autoSort
+        var currentUserInitiated = userInitiated
+        var currentBackoffDelay = backoffDelay
         defer {
             isRefreshing = false
             suppressAutoSortOnCurrentRefresh = false
+            userInitiatedRefreshPending = false
         }
 
         repeat {
             refreshRequested = false
-            await performRefresh(client, runAutoSort: !suppressAutoSortOnCurrentRefresh)
+            await performRefresh(
+                client,
+                runAutoSort: !suppressAutoSortOnCurrentRefresh,
+                userInitiated: currentUserInitiated,
+                backoffDelay: currentBackoffDelay
+            )
+            currentUserInitiated = userInitiatedRefreshPending
+            userInitiatedRefreshPending = false
+            currentBackoffDelay = 0
         } while refreshRequested
 
         if sortAfterRefreshRequested {
@@ -1107,15 +1205,68 @@ final class AppModel {
             refreshRequested = true
             suppressAutoSortOnCurrentRefresh = true
             sortAfterRefreshRequested = true
+            userInitiatedRefreshPending = true
             return
         }
-        await refresh(autoSort: false)
+        await refresh(autoSort: false, userInitiated: true)
         await sortUnsortedAfterRefresh()
     }
 
     @ObservationIgnored private var refreshRequested = false
     @ObservationIgnored private var suppressAutoSortOnCurrentRefresh = false
     @ObservationIgnored private var sortAfterRefreshRequested = false
+    @ObservationIgnored private var userInitiatedRefreshPending = false
+    @ObservationIgnored private var connectivityRetryTask: Task<Void, Never>?
+    @ObservationIgnored private var wakeRefreshTask: Task<Void, Never>?
+    @ObservationIgnored private var connectivityRetryAttempts = 0
+    @ObservationIgnored private var awakeOfflineSeconds: TimeInterval = 0
+    /// Wait ~2 minutes of awake exponential-backoff retries before surfacing the Offline indicator.
+    private static let offlineGraceDuration: TimeInterval = 120
+    /// Exponential backoff steps in seconds (5 + 10 + 20 + 40 + 60 = 135s before surfacing).
+    private static let retryBackoffSchedule: [TimeInterval] = [5, 10, 20, 40, 60]
+
+    private func markOnline() {
+        connectivityRetryTask?.cancel()
+        connectivityRetryTask = nil
+        connectivityRetryAttempts = 0
+        awakeOfflineSeconds = 0
+        if connectivityStatus != .online {
+            DiagnosticsLog.record(.info, category: "Network", "Connection to Resend restored")
+            connectivityStatus = .online
+        }
+    }
+
+    private func recordConnectivityFailure(_ error: Error, userInitiated: Bool, backoffDelay: TimeInterval = 0) {
+        let wasShowingIndicator = connectivityStatus.showsIndicator
+        let since = connectivityStatus.offlineSince ?? .now
+        connectivityRetryAttempts += 1
+        awakeOfflineSeconds += backoffDelay
+
+        let shouldSurface = userInitiated || awakeOfflineSeconds >= Self.offlineGraceDuration
+        if shouldSurface {
+            connectivityStatus = .offline(since: since, lastError: error.localizedDescription)
+            if userInitiated && wasShowingIndicator {
+                showToast("Still offline — retrying automatically")
+            }
+        } else {
+            connectivityStatus = .reconnecting(since: since, attempts: connectivityRetryAttempts)
+        }
+
+        let delayIndex = min(max(connectivityRetryAttempts - 1, 0), Self.retryBackoffSchedule.count - 1)
+        let nextDelay = Self.retryBackoffSchedule[delayIndex]
+        DiagnosticsLog.record(
+            .warning,
+            category: "Network",
+            "Connectivity error (attempt \(connectivityRetryAttempts), awakeOffline=\(Int(awakeOfflineSeconds))s, retrying in \(Int(nextDelay))s): \(error.localizedDescription)"
+        )
+
+        connectivityRetryTask?.cancel()
+        connectivityRetryTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(nextDelay))
+            guard !Task.isCancelled, let self else { return }
+            await self.refresh(autoSort: true, userInitiated: false, backoffDelay: nextDelay)
+        }
+    }
     /// Inboxes, labels, and drafts change far less often than threads; skip re-fetching them on
     /// every routine refresh so multi-inbox and multi-device polling stays well under Resend's
     /// 10 req/s team rate limit.
@@ -1126,7 +1277,12 @@ final class AppModel {
     @ObservationIgnored private var lastLabelsFetchAt: [String: Date] = [:]
     @ObservationIgnored private var lastDraftsFetchAt: [String: Date] = [:]
 
-    private func performRefresh(_ client: ResendClient, runAutoSort: Bool) async {
+    private func performRefresh(
+        _ client: ResendClient,
+        runAutoSort: Bool,
+        userInitiated: Bool,
+        backoffDelay: TimeInterval
+    ) async {
         do {
             let now = Date.now
             if inboxes.isEmpty || now.timeIntervalSince(lastInboxesFetchAt) > Self.inboxesRefreshInterval {
@@ -1141,7 +1297,12 @@ final class AppModel {
             guard let inboxID = selectedInboxID else { return }
 
             if isUnified {
-                await performUnifiedRefresh(client, runAutoSort: runAutoSort)
+                await performUnifiedRefresh(
+                    client,
+                    runAutoSort: runAutoSort,
+                    userInitiated: userInitiated,
+                    backoffDelay: backoffDelay
+                )
                 return
             }
 
@@ -1182,15 +1343,25 @@ final class AppModel {
                 }
             }
             lastRefreshed = .now
+            markOnline()
             didRefresh(inboxID: inboxID, runAutoSort: runAutoSort)
         } catch is CancellationError {
             return
         } catch {
-            errorMessage = error.localizedDescription
+            if NetworkMonitor.isConnectivityError(error) {
+                recordConnectivityFailure(error, userInitiated: userInitiated, backoffDelay: backoffDelay)
+            } else {
+                errorMessage = error.localizedDescription
+            }
         }
     }
 
-    private func performUnifiedRefresh(_ client: ResendClient, runAutoSort: Bool) async {
+    private func performUnifiedRefresh(
+        _ client: ResendClient,
+        runAutoSort: Bool,
+        userInitiated: Bool,
+        backoffDelay: TimeInterval
+    ) async {
         let targets = inboxes
         let now = Date.now
         struct InboxFetchPlan: Sendable {
@@ -1259,7 +1430,11 @@ final class AppModel {
 
         guard selectedInboxID == Self.allInboxesID else { return }
         if batches.isEmpty, let firstError {
-            errorMessage = firstError.localizedDescription
+            if NetworkMonitor.isConnectivityError(firstError) {
+                recordConnectivityFailure(firstError, userInitiated: userInitiated, backoffDelay: backoffDelay)
+            } else {
+                errorMessage = firstError.localizedDescription
+            }
             return
         }
 
@@ -1301,6 +1476,7 @@ final class AppModel {
         draftInboxID = newDraftInbox
         draftsError = allDrafts.isEmpty ? draftError : nil
         lastRefreshed = .now
+        markOnline()
         didRefresh(inboxID: Self.allInboxesID, runAutoSort: runAutoSort)
     }
 
@@ -2166,7 +2342,11 @@ final class AppModel {
             }
         } catch is CancellationError {
         } catch {
-            errorMessage = "Couldn't load \(folder.title). \(error.localizedDescription)"
+            if NetworkMonitor.isConnectivityError(error) {
+                recordConnectivityFailure(error, userInitiated: false)
+            } else {
+                errorMessage = "Couldn't load \(folder.title). \(error.localizedDescription)"
+            }
         }
     }
 
@@ -2218,7 +2398,11 @@ final class AppModel {
                     draftInboxID = ownership
                     draftsError = merged.isEmpty ? firstError?.localizedDescription : nil
                     if merged.isEmpty, let firstError, !quiet {
-                        errorMessage = "Couldn't load drafts. \(firstError.localizedDescription)"
+                        if NetworkMonitor.isConnectivityError(firstError) {
+                            recordConnectivityFailure(firstError, userInitiated: false)
+                        } else {
+                            errorMessage = "Couldn't load drafts. \(firstError.localizedDescription)"
+                        }
                     }
                 } else {
                     let fetched = try await client.listDrafts(inboxID: active)
@@ -2233,7 +2417,13 @@ final class AppModel {
             } catch {
                 guard active == selectedInboxID else { return }
                 draftsError = error.localizedDescription
-                if !quiet { errorMessage = "Couldn't load drafts. \(error.localizedDescription)" }
+                if !quiet {
+                    if NetworkMonitor.isConnectivityError(error) {
+                        recordConnectivityFailure(error, userInitiated: false)
+                    } else {
+                        errorMessage = "Couldn't load drafts. \(error.localizedDescription)"
+                    }
+                }
             }
         } while draftsRefreshRequested && active == selectedInboxID
     }

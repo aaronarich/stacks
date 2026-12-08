@@ -1,5 +1,8 @@
 import Foundation
 import SwiftUI
+#if os(macOS)
+import AppKit
+#endif
 
 struct RootView: View {
     @Environment(AppModel.self) private var model
@@ -56,6 +59,17 @@ struct RootView: View {
         }
         .appAppearance()
         .task(id: PollSchedule(interval: interval, isActive: scenePhase == .active)) { await poll() }
+        .onReceive(NotificationCenter.default.publisher(for: NetworkMonitor.didBecomeReachable)) { _ in
+            Task { await model.handleNetworkRestored() }
+        }
+        #if os(macOS)
+        .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.willSleepNotification)) { _ in
+            model.handleSystemSleep()
+        }
+        .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didWakeNotification)) { _ in
+            model.handleSystemWake()
+        }
+        #endif
         .onReceive(NotificationCenter.default.publisher(for: CloudStore.didChange)) { notification in
             CloudStore.handleExternalChange(notification)
             model.mergeFromCloud()

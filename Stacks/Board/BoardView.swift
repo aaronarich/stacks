@@ -213,6 +213,36 @@ struct BoardView: View {
                 .safeAreaInset(edge: .bottom) {
                     softlyAppearing(selectionBar, when: !selection.isEmpty)
                 }
+                #if os(iOS)
+                .safeAreaInset(edge: .top, spacing: 0) {
+                    if case .offline = model.connectivityStatus {
+                        Button {
+                            Task { await model.retryConnection() }
+                        } label: {
+                            HStack(spacing: 7) {
+                                if model.isRefreshing {
+                                    ProgressView().controlSize(.mini)
+                                } else {
+                                    Image(systemName: "wifi.slash")
+                                        .font(.caption.weight(.semibold))
+                                }
+                                Text(model.isRefreshing ? "Reconnecting…" : "Offline · Tap to retry")
+                                    .font(.system(.caption, design: .rounded, weight: .semibold))
+                            }
+                            .foregroundStyle(.orange)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 6)
+                            .background(Color.orange.opacity(0.14), in: Capsule())
+                            .overlay { Capsule().strokeBorder(Color.orange.opacity(0.32), lineWidth: 0.75) }
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(model.isRefreshing)
+                        .padding(.vertical, 6)
+                        .transition(.move(edge: .top).combined(with: .opacity))
+                    }
+                }
+                .animation(.smooth(duration: 0.25), value: model.connectivityStatus.showsIndicator)
+                #endif
                 #if os(macOS)
                 // Overlay drawer over the board and its edge beacons rather than `.inspector`, so
                 // opening an email covers off-screen beacons cleanly and keeps the top bar centered.
@@ -1202,6 +1232,13 @@ struct BoardView: View {
 
         ToolbarItem(placement: .primaryAction) {
             HStack(spacing: 8) {
+                if case .offline(let since, _) = model.connectivityStatus {
+                    TopOfflineButton(since: since, isRefreshing: model.isRefreshing) {
+                        Task { await model.retryConnection() }
+                    }
+                    .transition(.scale(scale: 0.92).combined(with: .opacity))
+                }
+
                 if let progress = model.sortProgress {
                     HStack(spacing: 8) {
                         Image(systemName: "sparkle")
@@ -1245,6 +1282,7 @@ struct BoardView: View {
             }
             .padding(.vertical, 6)
             .animation(.smooth(duration: 0.25), value: model.sortProgress != nil)
+            .animation(.smooth(duration: 0.25), value: model.connectivityStatus.showsIndicator)
         }
         .sharedBackgroundVisibility(.hidden)
     }

@@ -20,6 +20,7 @@ struct StacksApp: App {
 
     init() {
         DiagnosticsLog.start()
+        NetworkMonitor.shared.start()
         OTPNotifier.shared.configure()
         PushManager.shared.startIfEnabled()
     }

@@ -446,6 +446,54 @@ struct TopRefreshButton: View {
     }
 }
 
+/// Quiet status pill shown on the Mac top bar only after ~2 minutes of awake retries still can't
+/// reach Resend (or on a manual refresh while offline). Clicking retries immediately.
+struct TopOfflineButton: View {
+    let since: Date
+    let isRefreshing: Bool
+    let action: () -> Void
+    @Environment(\.colorScheme) private var colorScheme
+    @State private var hovering = false
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 6) {
+                if isRefreshing {
+                    ProgressView()
+                        .controlSize(.mini)
+                } else {
+                    Image(systemName: "wifi.slash")
+                        .font(.system(size: 11, weight: .semibold))
+                }
+                Text(isRefreshing ? "Retrying…" : "Offline")
+                    .font(.system(size: 11.5, weight: .semibold, design: .rounded))
+                    .fixedSize()
+            }
+            .foregroundStyle(Color.orange)
+            .padding(.horizontal, 10)
+            .frame(height: 32)
+            .background(
+                Color.orange.opacity(hovering ? (colorScheme == .dark ? 0.22 : 0.16) : (colorScheme == .dark ? 0.14 : 0.1)),
+                in: Capsule()
+            )
+            .overlay {
+                Capsule().strokeBorder(
+                    Color.orange.opacity(hovering ? 0.5 : 0.32),
+                    lineWidth: 0.75
+                )
+            }
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .disabled(isRefreshing)
+        .fixedSize()
+        .onHover { hovering = $0 }
+        .animation(.smooth(duration: 0.2), value: hovering)
+        .help("Can't reach Resend (offline since \(since.formatted(date: .omitted, time: .shortened))). Retrying automatically — click to retry now.")
+        .accessibilityLabel("Offline, click to retry")
+    }
+}
+
 /// Whisper-quiet ⌘K trigger on the right side of the Mac top bar.
 struct TopSearchButton: View {
     let action: () -> Void
