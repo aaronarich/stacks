@@ -168,6 +168,10 @@ final class AppModel {
     @ObservationIgnored private var draftsRefreshRequested = false
     /// Incremented after sending a reply/forward so any open reader reloads live messages.
     private(set) var threadReloadToken: [String: Int] = [:]
+    /// On-demand email summaries cached in memory per thread until new replies arrive or dismissed.
+    private(set) var threadSummaries: [String: ThreadSummaryResult] = [:]
+    private(set) var summarizingThreads: Set<String> = []
+    private(set) var summaryErrors: [String: String] = [:]
 
     /// New mail and what the sorter did with it, for the Analytics tab. This device only.
     private(set) var stats = MailStats()
@@ -1174,6 +1178,9 @@ final class AppModel {
         draftInboxID = [:]
         draftsError = nil
         decisions = [:]
+        threadSummaries = [:]
+        summarizingThreads = []
+        summaryErrors = [:]
         triageMemory = TriageMemory()
         annotations = Annotations()
         annotationsByInbox = [:]
@@ -4036,6 +4043,89 @@ final class AppModel {
                 await self.applyLaneEdit(laneID: laneID, name: name, colorHex: colorHex, description: description, expiry: expiry, notifies: notifies).step
             }
         })
+    }
+
+    // MARK: On-demand email summaries
+
+    var summaryStyle: SummaryStyle {
+        get {
+            UserDefaults.standard.string(forKey: ThreadSummarizer.styleKey)
+                .flatMap(SummaryStyle.init(rawValue:)) ?? .adaptive
+        }
+        set {
+            UserDefaults.standard.set(newValue.rawValue, forKey: ThreadSummarizer.styleKey)
+        }
+    }
+
+    /// Cached summary for `threadID` when it still matches the currently loaded messages.
+    func summary(for threadID: String, emails: [ThreadEmail]) -> ThreadSummaryResult? {
+        guard let cached = threadSummaries[threadID],
+              let latestID = emails.last?.id,
+              cached.messageCount == emails.count,
+              cached.latestEmailID == latestID else { return nil }
+        return cached
+    }
+
+    /// Summarizes an open email or thread strictly on demand using Apple's on-device model first,
+    /// falling back to Claude for long threads or when Apple Intelligence is unavailable.
+    func summarize(threadID: String, emails: [ThreadEmail], style: SummaryStyle? = nil, force: Bool = false) async {
+        guard !emails.isEmpty, let latestID = emails.last?.id else { return }
+        guard !summarizingThreads.contains(threadID) else { return }
+
+        let chosenStyle = style ?? summaryStyle
+        if !force,
+           let cached = summary(for: threadID, emails: emails),
+           cached.style == chosenStyle {
+            return
+        }
+
+        summarizingThreads.insert(threadID)
+        summaryErrors[threadID] = nil
+        defer { summarizingThreads.remove(threadID) }
+
+        let subjectText = thread(threadID)?.subject ?? emails.last?.subject ?? ""
+        var messages: [ThreadSummarizer.Message] = []
+        messages.reserveCapacity(emails.count)
+
+        for email in emails {
+            var plain = await Task.detached(priority: .userInitiated) {
+                EmailText.plain(email)
+            }.value
+            if plain.count < 240,
+               let htmlForOCR = PrivateImageLoader.remembered(key: email.id)?.html ?? email.html,
+               htmlForOCR.contains("data:image/") {
+                let imageText = await VisionTextExtractor.extractText(fromHTML: htmlForOCR, cacheKey: email.id)
+                if !imageText.isEmpty {
+                    plain = plain.isEmpty ? imageText : "\(plain)\n\n[Text in images]\n\(imageText)"
+                }
+            }
+            messages.append(ThreadSummarizer.Message(
+                sender: email.sender.displayName,
+                date: email.receivedAt,
+                direction: email.direction,
+                body: plain
+            ))
+        }
+
+        do {
+            let summarizer = ThreadSummarizer(claudeAPIKey: Keychain.read(.anthropicAPIKey))
+            let result = try await summarizer.summarize(
+                subject: subjectText,
+                messages: messages,
+                style: chosenStyle,
+                latestEmailID: latestID
+            )
+            threadSummaries[threadID] = result
+        } catch is CancellationError {
+            return
+        } catch {
+            summaryErrors[threadID] = error.localizedDescription
+        }
+    }
+
+    func dismissSummary(for threadID: String) {
+        threadSummaries[threadID] = nil
+        summaryErrors[threadID] = nil
     }
 
     // MARK: Lane descriptions

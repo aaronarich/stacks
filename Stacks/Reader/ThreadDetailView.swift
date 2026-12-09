@@ -147,16 +147,24 @@ struct ThreadDetailView: View {
             if isActive, let listEmail { await model.findUnsubscribe(for: listEmail, threadID: threadID) }
         }
         #if os(macOS)
-        // ⇧⌘O still pops the email out; the unlabeled toolbar button for it is gone.
+        // ⇧⌘O still pops the email out; ⇧⌘U triggers on-demand summarization.
         .background {
-            if inboxID == nil, let current = resolvedInboxID {
-                Button("Open in New Window") {
-                    openWindow(value: ThreadRef(inboxID: current, threadID: threadID))
-                    onClose()
+            Group {
+                if inboxID == nil, let current = resolvedInboxID {
+                    Button("Open in New Window") {
+                        openWindow(value: ThreadRef(inboxID: current, threadID: threadID))
+                        onClose()
+                    }
+                    .keyboardShortcut("o", modifiers: [.command, .shift])
                 }
-                .keyboardShortcut("o", modifiers: [.command, .shift])
-                .hidden()
+                if !emails.isEmpty {
+                    Button("Summarize Email") {
+                        toggleSummarize()
+                    }
+                    .keyboardShortcut("u", modifiers: [.command, .shift])
+                }
             }
+            .hidden()
         }
         #endif
         .onChange(of: threadID) {
@@ -203,6 +211,28 @@ struct ThreadDetailView: View {
                 .transition(.move(edge: .top).combined(with: .opacity))
         }
 
+        if isSummarizing || activeSummary != nil || summaryError != nil {
+            ThreadSummaryCard(
+                summary: activeSummary,
+                isLoading: isSummarizing,
+                error: summaryError,
+                onChangeStyle: { style in
+                    Task { await model.summarize(threadID: threadID, emails: emails, style: style, force: true) }
+                },
+                onRetry: {
+                    Task { await model.summarize(threadID: threadID, emails: emails, force: true) }
+                },
+                onDismiss: {
+                    withAnimation(.spring(duration: 0.25, bounce: 0.05)) {
+                        model.dismissSummary(for: threadID)
+                    }
+                }
+            )
+            .padding(.horizontal, Self.headerHorizontalPadding)
+            .padding(.top, 12)
+            .transition(.move(edge: .top).combined(with: .opacity))
+        }
+
         if emails.isEmpty && isLoading {
             ProgressView().frame(maxWidth: .infinity, minHeight: 240, maxHeight: .infinity)
         } else if emails.isEmpty, let loadError {
@@ -213,6 +243,31 @@ struct ThreadDetailView: View {
     }
 
     private var thread: ThreadSummary? { model.thread(threadID) }
+
+    private var activeSummary: ThreadSummaryResult? {
+        model.summary(for: threadID, emails: emails)
+    }
+
+    private var isSummarizing: Bool {
+        model.summarizingThreads.contains(threadID)
+    }
+
+    private var summaryError: String? {
+        model.summaryErrors[threadID]
+    }
+
+    private func toggleSummarize(style: SummaryStyle? = nil) {
+        guard !emails.isEmpty else { return }
+        if style == nil, activeSummary != nil, !isSummarizing {
+            withAnimation(.spring(duration: 0.25, bounce: 0.05)) {
+                model.dismissSummary(for: threadID)
+            }
+            return
+        }
+        withAnimation(.spring(duration: 0.28, bounce: 0.08)) {
+            Task { await model.summarize(threadID: threadID, emails: emails, style: style, force: style != nil) }
+        }
+    }
 
     /// After trashing or marking as spam from the reader's own buttons, there's nothing left to show.
     private func leave(_ work: @escaping () async -> Void) {
@@ -490,6 +545,25 @@ struct ThreadDetailView: View {
             .help("Forward (F)")
         }
 
+        if !emails.isEmpty {
+            ReaderPillButton(
+                isSummarizing ? "Summarizing…" : "Summarize",
+                systemImage: "sparkles",
+                emphasized: activeSummary != nil || isSummarizing
+            ) {
+                toggleSummarize()
+            }
+            .disabled(isSummarizing)
+            .help("Summarize this email on demand (⇧⌘U). Right-click to pick a format.")
+            .contextMenu {
+                ForEach(SummaryStyle.allCases) { style in
+                    Button(style.title, systemImage: style == model.summaryStyle ? "checkmark" : "sparkles") {
+                        toggleSummarize(style: style)
+                    }
+                }
+            }
+        }
+
         if !actionsInIsland {
             ReaderPillButton("Note", systemImage: "note.text.badge.plus", emphasized: activeComposer == .note) {
                 toggleComposer(.note)
@@ -532,6 +606,46 @@ struct ThreadDetailView: View {
                 }
         }
         #else
+        if !emails.isEmpty {
+            Button {
+                toggleSummarize()
+            } label: {
+                HStack(spacing: 5) {
+                    Image(systemName: "sparkles")
+                        .font(.system(size: 12, weight: .semibold))
+                    Text(isSummarizing ? "Summarizing…" : "Summarize")
+                        .font(.system(.subheadline, design: .rounded, weight: .semibold))
+                        .fixedSize()
+                }
+                .foregroundStyle(activeSummary != nil || isSummarizing ? Color.accentColor : .primary)
+                .padding(.horizontal, 11)
+                .frame(height: 30)
+                .background(
+                    (activeSummary != nil || isSummarizing ? Color.accentColor : Color.primary)
+                        .opacity(colorScheme == .dark ? 0.16 : 0.09),
+                    in: Capsule()
+                )
+                .overlay {
+                    Capsule().strokeBorder(
+                        (activeSummary != nil || isSummarizing ? Color.accentColor : Color.primary)
+                            .opacity(colorScheme == .dark ? 0.34 : 0.16),
+                        lineWidth: 0.75
+                    )
+                }
+            }
+            .buttonStyle(.plain)
+            .labelStyle(.titleAndIcon)
+            .disabled(isSummarizing)
+            .fixedSize()
+            .contextMenu {
+                ForEach(SummaryStyle.allCases) { style in
+                    Button(style.title, systemImage: style == model.summaryStyle ? "checkmark" : "sparkles") {
+                        toggleSummarize(style: style)
+                    }
+                }
+            }
+        }
+
         if !actionsInIsland, replyTargetEmail != nil, resolvedInboxID != nil {
             Menu {
                 Button("Reply", systemImage: "arrowshape.turn.up.left") { startReply(.reply) }
@@ -1394,6 +1508,170 @@ private struct AttachmentChipButton: View {
             #if os(macOS)
             Button("Save Copy…", systemImage: "square.and.arrow.down", action: onSaveCopy)
             #endif
+        }
+    }
+}
+
+/// Compact Apple Mail–style summary card shown at the top of an email only when requested.
+private struct ThreadSummaryCard: View {
+    let summary: ThreadSummaryResult?
+    let isLoading: Bool
+    let error: String?
+    let onChangeStyle: (SummaryStyle) -> Void
+    let onRetry: () -> Void
+    let onDismiss: () -> Void
+
+    @Environment(\.colorScheme) private var colorScheme
+    @State private var copied = false
+
+    private var accentTint: Color {
+        colorScheme == .dark ? Color.indigo : Color.accentColor
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                Label("Summary", systemImage: "sparkles")
+                    .font(.system(size: 12, weight: .semibold, design: .rounded))
+                    .foregroundStyle(accentTint)
+                    .shimmers(isLoading)
+
+                if let summary, !isLoading {
+                    Text(summary.source.rawValue)
+                        .font(.system(size: 10.5, weight: .medium, design: .rounded))
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(.primary.opacity(colorScheme == .dark ? 0.08 : 0.06), in: Capsule())
+                }
+
+                Spacer(minLength: 8)
+
+                if let summary, !isLoading {
+                    Menu {
+                        ForEach(SummaryStyle.allCases) { style in
+                            Button {
+                                onChangeStyle(style)
+                            } label: {
+                                if style == summary.style {
+                                    Label(style.title, systemImage: "checkmark")
+                                } else {
+                                    Text(style.title)
+                                }
+                            }
+                        }
+                    } label: {
+                        HStack(spacing: 3) {
+                            Text(summary.style.title)
+                                .font(.system(size: 11, weight: .medium, design: .rounded))
+                            Image(systemName: "chevron.down")
+                                .font(.system(size: 8.5, weight: .bold))
+                        }
+                        .foregroundStyle(.secondary)
+                    }
+                    #if os(macOS)
+                    .menuStyle(.borderlessButton)
+                    .menuIndicator(.hidden)
+                    #endif
+                    .fixedSize()
+                    .help("Change summary format for this email")
+
+                    Button {
+                        copySummary(summary.copyableText)
+                    } label: {
+                        Image(systemName: copied ? "checkmark" : "doc.on.doc")
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(copied ? .green : .secondary)
+                    }
+                    .buttonStyle(.plain)
+                    .help("Copy summary")
+                }
+
+                Button(action: onDismiss) {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+                .help("Hide summary")
+            }
+
+            if isLoading {
+                VStack(alignment: .leading, spacing: 6) {
+                    RoundedRectangle(cornerRadius: 4, style: .continuous)
+                        .fill(.primary.opacity(colorScheme == .dark ? 0.14 : 0.1))
+                        .frame(height: 11)
+                    RoundedRectangle(cornerRadius: 4, style: .continuous)
+                        .fill(.primary.opacity(colorScheme == .dark ? 0.11 : 0.08))
+                        .frame(maxWidth: 360, maxHeight: 11)
+                }
+                .shimmers(true)
+                .padding(.vertical, 2)
+            } else if let error {
+                HStack(spacing: 10) {
+                    Text(error)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Spacer(minLength: 8)
+                    Button("Try Again", action: onRetry)
+                        .font(.caption.weight(.medium))
+                }
+            } else if let summary {
+                if !summary.bullets.isEmpty {
+                    VStack(alignment: .leading, spacing: 5) {
+                        ForEach(Array(summary.bullets.enumerated()), id: \.offset) { _, point in
+                            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                                Circle()
+                                    .fill(accentTint.opacity(0.7))
+                                    .frame(width: 4.5, height: 4.5)
+                                Text(point)
+                                    .font(.callout)
+                                    .lineSpacing(2)
+                                    .textSelection(.enabled)
+                            }
+                        }
+                    }
+                } else if let paragraph = summary.paragraph {
+                    Text(paragraph)
+                        .font(.callout)
+                        .lineSpacing(3)
+                        .textSelection(.enabled)
+                }
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 11)
+        .background {
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .fill(accentTint.opacity(colorScheme == .dark ? 0.12 : 0.06))
+        }
+        .overlay {
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(
+                    LinearGradient(
+                        colors: [
+                            accentTint.opacity(colorScheme == .dark ? 0.42 : 0.28),
+                            Color.purple.opacity(colorScheme == .dark ? 0.28 : 0.18),
+                        ],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    ),
+                    lineWidth: 1
+                )
+        }
+    }
+
+    private func copySummary(_ text: String) {
+        #if os(macOS)
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(text, forType: .string)
+        #else
+        UIPasteboard.general.string = text
+        #endif
+        copied = true
+        Task {
+            try? await Task.sleep(for: .seconds(1.5))
+            copied = false
         }
     }
 }

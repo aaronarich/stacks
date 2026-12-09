@@ -20,6 +20,7 @@ struct SettingsView: View {
     @AppStorage(AppModel.autoSortKey) private var autoSort = true
     @AppStorage(AppModel.alwaysOpenToNewKey) private var alwaysOpenToNew = false
     @AppStorage("aiSpamFilter") private var aiSpamFilter = true
+    @AppStorage(ThreadSummarizer.styleKey) private var summaryStyle: SummaryStyle = .adaptive
     @AppStorage(AppAppearance.key) private var appearance: AppAppearance = .system
     @AppStorage("autoLoadImages") private var autoLoadImages = true
     @AppStorage(OTPNotifier.enabledKey) private var otpNotifications = false
@@ -134,6 +135,21 @@ struct SettingsView: View {
                 Text("Sorting")
             } footer: {
                 Text("New mail is sorted as it arrives. Senders you've filed before go straight to the same lane; everything else is read by the on-device model. Mail already in Inbox is only sorted when you choose Sort Inbox.\n\nWith spam catching on, the sorter also moves obvious junk to Spam, along with anything from a sender you've marked as spam. Mail it only suspects stays in Inbox with a “Spam?” mark. Choosing Not Spam on a message stops its sender being treated as spam again.")
+            }
+
+            Section {
+                Picker("Summary style", selection: $summaryStyle) {
+                    ForEach(SummaryStyle.allCases) { style in
+                        Text(style.title).tag(style)
+                    }
+                }
+                Text(summaryStyle.description)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            } header: {
+                Text("Summaries")
+            } footer: {
+                Text("Email summaries only run on demand when you choose Summarize in an email (⇧⌘U on Mac). Uses Apple Intelligence on-device first, falling back to Claude for long threads.")
             }
 
             Section {
