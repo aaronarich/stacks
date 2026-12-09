@@ -71,7 +71,11 @@ enum CloudStore {
         let encoder = JSONEncoder()
         encoder.outputFormatting = .sortedKeys
         guard let data = try? encoder.encode(value), data != store.data(forKey: key) else { return }
+        if data.count > 60_000 {
+            DiagnosticsLog.record(.warning, category: "iCloud", "Key \(key) is large (\(data.count) bytes); approaching iCloud KV store limits")
+        }
         store.set(data, forKey: key)
-        store.synchronize()
+        let ok = store.synchronize()
+        DiagnosticsLog.record(.info, category: "iCloud", "Wrote \(key) (\(data.count) bytes, sync: \(ok))")
     }
 }

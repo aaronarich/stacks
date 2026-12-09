@@ -48,6 +48,7 @@ struct LaneEditor: View {
     /// 0 means never.
     @State private var expiryDays = 0
     @State private var expiryUnreadOnly = false
+    @State private var notifies = false
 
     var body: some View {
         NavigationStack {
@@ -140,6 +141,14 @@ struct LaneEditor: View {
                 }
 
                 Section {
+                    Toggle("Notify for new mail in this stack", isOn: $notifies)
+                } header: {
+                    Text("Notifications")
+                } footer: {
+                    Text("Send a notification when incoming mail is sorted into this stack. Synced across your devices via iCloud.")
+                }
+
+                Section {
                     Toggle("Add due dates and events automatically", isOn: $automaticActions)
                 } footer: {
                     Text("When Stacks finds a due date or event in mail here, add it to Reminders or Calendar without asking. Otherwise you get a one-click button on the card.")
@@ -170,6 +179,7 @@ struct LaneEditor: View {
                 colorHex = lane.colorHex.uppercased()
                 description = lane.description
                 automaticActions = actions.isAutomatic(laneID: lane.id)
+                notifies = model.notifies(forLane: lane.id)
                 if let rule = model.expiry(forLane: lane.id) {
                     expiryDays = rule.days
                     expiryUnreadOnly = rule.unreadOnly
@@ -224,9 +234,10 @@ struct LaneEditor: View {
                 if ok, let created = model.lanes.first(where: { $0.name.caseInsensitiveCompare(trimmedName) == .orderedSame }) {
                     actions.setAutomatic(automaticActions, laneID: created.id)
                     await model.setExpiry(expiryRule, laneID: created.id)
+                    model.setNotifies(notifies, forLane: created.id)
                 }
             case .edit(let lane):
-                ok = await model.editLane(lane, name: trimmedName, colorHex: colorHex, description: trimmedDescription, expiry: expiryRule)
+                ok = await model.editLane(lane, name: trimmedName, colorHex: colorHex, description: trimmedDescription, expiry: expiryRule, notifies: notifies)
                 if ok { actions.setAutomatic(automaticActions, laneID: lane.id) }
             }
             if ok { await actions.applyAutomatic(app: model) }

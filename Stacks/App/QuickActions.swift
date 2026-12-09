@@ -87,7 +87,8 @@ final class StacksAppDelegate: NSObject, UIApplicationDelegate {
         _ application: UIApplication,
         didReceiveRemoteNotification userInfo: [AnyHashable: Any]
     ) async -> UIBackgroundFetchResult {
-        PushManager.shared.handleRemoteNotification(userInfo: userInfo) ? .newData : .noData
+        let handled = await PushManager.shared.handleRemoteNotification(userInfo: userInfo)
+        return handled ? .newData : .noData
     }
 }
 

@@ -466,6 +466,35 @@ struct SettingsView: View {
                         .foregroundStyle(.orange)
                 }
 
+                if model.hasResendKey {
+                    Toggle(isOn: Binding(
+                        get: { model.notifiesInbox },
+                        set: { model.setNotifiesInbox($0) }
+                    )) {
+                        Label("Inbox (unsorted mail)", systemImage: "tray")
+                    }
+
+                    ForEach(model.lanes) { lane in
+                        Toggle(isOn: Binding(
+                            get: { model.notifies(forLane: lane.id) },
+                            set: { model.setNotifies($0, forLane: lane.id) }
+                        )) {
+                            HStack(spacing: 8) {
+                                Circle()
+                                    .fill(Color(hex: lane.colorHex))
+                                    .frame(width: 9, height: 9)
+                                Text(lane.name)
+                            }
+                        }
+                    }
+
+                    if pushNotifications && !model.hasAnyStackNotificationEnabled {
+                        Text("No stacks selected — only verification codes will notify until you enable Inbox or at least one stack.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+
                 DisclosureGroup("Push relay (advanced)", isExpanded: $showAdvancedPush) {
                     TextField("Relay address", text: $pushRelayURL, prompt: Text(verbatim: PushManager.defaultRelayURL))
                         .autocorrectionDisabled()
@@ -478,7 +507,7 @@ struct SettingsView: View {
             } header: {
                 Text("Notifications")
             } footer: {
-                Text("Instant push registers a Resend webhook directly from your device. Your Resend API key never leaves your device, and no email content crosses the push relay—only opaque message IDs so Stacks can fetch the message locally. Verification code notifications also support AutoFill and one-tap Copy Code.")
+                Text("Incoming mail wakes Stacks silently in the background to fetch and sort the message on-device—your Resend API key and email content never leave your device. Notifications only appear for verification codes and the stacks you enable above.")
             }
             .task {
                 let status = await OTPNotifier.shared.authorizationStatus()
@@ -500,8 +529,7 @@ struct SettingsView: View {
                     }
                     HStack {
                         Button("Sync Now") {
-                            CloudStore.start()
-                            model.mergeFromCloud()
+                            model.syncFromCloud()
                             cloudSyncStatus = "Synced at \(Date.now.formatted(date: .omitted, time: .shortened))"
                         }
                         if let cloudSyncStatus {

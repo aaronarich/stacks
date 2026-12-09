@@ -30,6 +30,16 @@ final class PushManager {
 
     static let didReceiveMailPush = Notification.Name("StacksDidReceiveMailPush")
 
+    struct IncomingMailPush: Sendable {
+        let inboxID: String
+        let threadID: String
+        let emailID: String
+    }
+
+    /// Registered by `AppModel` at init so silent background pushes can await on-device fetch,
+    /// triage, and selective local notification delivery before iOS suspends the process.
+    var onMailPush: ((IncomingMailPush) async -> Bool)?
+
     private(set) var isBusy = false
     private(set) var isRegistered = false
     private(set) var statusMessage: String?
@@ -227,9 +237,19 @@ final class PushManager {
         }
     }
 
-    func handleRemoteNotification(userInfo: [AnyHashable: Any]) -> Bool {
+    func handleRemoteNotification(userInfo: [AnyHashable: Any]) async -> Bool {
         // Silent registration verification probe from our relay: acknowledge with no UI work.
         if (userInfo["stacks_verify"] as? Bool) == true {
+            return true
+        }
+        if let inboxID = userInfo["inbox_id"] as? String, !inboxID.isEmpty,
+           let threadID = userInfo["thread_id"] as? String, !threadID.isEmpty,
+           let emailID = userInfo["email_id"] as? String, !emailID.isEmpty {
+            DiagnosticsLog.record(.info, category: "Push", "Received silent mail wake-up (thread \(threadID))")
+            if let onMailPush {
+                return await onMailPush(IncomingMailPush(inboxID: inboxID, threadID: threadID, emailID: emailID))
+            }
+            NotificationCenter.default.post(name: Self.didReceiveMailPush, object: nil, userInfo: userInfo)
             return true
         }
         if userInfo["inbox_id"] != nil || userInfo["thread_id"] != nil {

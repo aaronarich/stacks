@@ -222,7 +222,11 @@ async function runTests() {
       assert.ok(!serialized.includes("secret-sender"), "Sender must NEVER cross APNs");
       assert.ok(!serialized.includes("Top Secret"), "Subject must NEVER cross APNs");
       assert.ok(!serialized.includes("Private body"), "Body must NEVER cross APNs");
-      assert.equal(call.body.aps["mutable-content"], 1);
+      assert.equal(call.headers["apns-push-type"], "background");
+      assert.equal(call.headers["apns-priority"], "5");
+      assert.equal(call.body.aps["content-available"], 1);
+      assert.equal(call.body.aps.alert, undefined);
+      assert.equal(call.body.aps["mutable-content"], undefined);
       assert.equal(call.body.inbox_id, "inb_abc");
       assert.equal(call.body.thread_id, "thr_xyz");
       assert.equal(call.body.email_id, "msg_123");

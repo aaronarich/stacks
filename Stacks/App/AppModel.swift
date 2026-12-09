@@ -236,6 +236,9 @@ final class AppModel {
     }
     /// Per-inbox annotations when in unified mode, so notes still save under the right inbox.
     private var annotationsByInbox: [String: Annotations] = [:]
+    /// Cross-inbox annotations (e.g. threads merged across two different inboxes) stored under `allInboxesID`.
+    private var unifiedAnnotations = Annotations()
+    @ObservationIgnored private var processingPushEmailIDs: Set<String> = []
 
     init() {
         let key = Keychain.read(.resendAPIKey)
@@ -251,6 +254,9 @@ final class AppModel {
             inboxes = LocalStore.loadInboxes()
             restoreLocal(inboxID: selectedInboxID)
         }
+        PushManager.shared.onMailPush = { [weak self] push in
+            await self?.handleIncomingMailPush(push) ?? false
+        }
     }
 
     private func restoreLocal(inboxID: String?) {
@@ -263,12 +269,14 @@ final class AppModel {
         draftInboxID = [:]
         labelsByInbox = [:]
         annotationsByInbox = [:]
+        unifiedAnnotations = Annotations()
 
         if inboxID == Self.allInboxesID, inboxes.count > 1 {
             var allLabels: [InboxLabel] = []
             var allThreads: [ThreadSummary] = []
             var mergedNames: [String: String] = [:]
-            var combinedAnnotations = Annotations()
+            unifiedAnnotations = AnnotationStore.load(inboxID: Self.allInboxesID)
+            var annotationBuckets: [Annotations] = [unifiedAnnotations]
             for inbox in inboxes {
                 if let snapshot = LocalStore.loadBoard(inboxID: inbox.id) {
                     labelsByInbox[inbox.id] = snapshot.labels
@@ -288,13 +296,12 @@ final class AppModel {
                         threadInboxID[note.threadID] = note.inboxID ?? inbox.id
                     }
                 }
-                combinedAnnotations.notes += inboxNotes.notes
-                combinedAnnotations.merges += inboxNotes.merges
+                annotationBuckets.append(inboxNotes)
             }
             labels = allLabels
             threads = allThreads.sorted { $0.receivedAt > $1.receivedAt }
             senderNames = mergedNames
-            annotations = combinedAnnotations
+            annotations = Annotations.combining(annotationBuckets)
             triageMemory = LocalStore.loadTriageMemory(inboxID: Self.allInboxesID)
             stats = LocalStore.loadStats(inboxID: Self.allInboxesID) ?? MailStats()
             mergeFromCloud()
@@ -325,8 +332,15 @@ final class AppModel {
         if let inboxID { prefetchEmails(inboxID: inboxID) }
     }
 
-    /// Folds in what the other device saved to iCloud. Runs when an inbox loads and whenever
-    /// iCloud delivers a change.
+    /// Prompts iCloud KVS to pull the latest changes from other devices and merges them in.
+    func syncFromCloud() {
+        guard hasResendKey else { return }
+        CloudStore.start()
+        mergeFromCloud()
+    }
+
+    /// Folds in what the other device saved to iCloud. Runs when an inbox loads, on refresh,
+    /// when returning to the foreground, and whenever iCloud delivers a change.
     func mergeFromCloud() {
         guard hasResendKey else { return }
 
@@ -345,7 +359,31 @@ final class AppModel {
                 CloudStore.setLaneSettings(laneSettings, inboxID: Self.allInboxesID)
             }
 
-            var combinedAnnotations = Annotations()
+            // Sync the unified board's triage memory (keyed by `allInboxesID`).
+            if let remote = CloudStore.triageMemory(inboxID: Self.allInboxesID) {
+                let merged = triageMemory.merged(with: remote)
+                if merged != triageMemory {
+                    triageMemory = merged
+                    LocalStore.saveTriageMemory(merged, inboxID: Self.allInboxesID)
+                }
+                if merged != remote { CloudStore.setTriageMemory(merged, inboxID: Self.allInboxesID) }
+            } else if triageMemory != TriageMemory() {
+                CloudStore.setTriageMemory(triageMemory, inboxID: Self.allInboxesID)
+            }
+
+            // Sync cross-inbox annotations (keyed by `allInboxesID`).
+            if let remote = CloudStore.annotations(inboxID: Self.allInboxesID) {
+                let merged = unifiedAnnotations.merged(with: remote)
+                if merged != unifiedAnnotations {
+                    unifiedAnnotations = merged
+                    AnnotationStore.save(merged, inboxID: Self.allInboxesID)
+                }
+                if merged != remote { CloudStore.setAnnotations(merged, inboxID: Self.allInboxesID) }
+            } else if unifiedAnnotations != Annotations() {
+                CloudStore.setAnnotations(unifiedAnnotations, inboxID: Self.allInboxesID)
+            }
+
+            var annotationBuckets: [Annotations] = [unifiedAnnotations]
             for inbox in inboxes {
                 let localSettings = LaneSettingsStore.load(inboxID: inbox.id)
                 if let remote = CloudStore.laneSettings(inboxID: inbox.id) {
@@ -380,16 +418,9 @@ final class AppModel {
                     CloudStore.setAnnotations(localAnnotations, inboxID: inbox.id)
                 }
                 annotationsByInbox[inbox.id] = localAnnotations
-                combinedAnnotations.notes += localAnnotations.notes
-                combinedAnnotations.merges += localAnnotations.merges
-                for (id, date) in localAnnotations.deletedNotes {
-                    if let existing = combinedAnnotations.deletedNotes[id] {
-                        combinedAnnotations.deletedNotes[id] = max(existing, date)
-                    } else {
-                        combinedAnnotations.deletedNotes[id] = date
-                    }
-                }
+                annotationBuckets.append(localAnnotations)
             }
+            let combinedAnnotations = Annotations.combining(annotationBuckets)
             if combinedAnnotations != annotations {
                 annotations = combinedAnnotations
             }
@@ -435,17 +466,84 @@ final class AppModel {
         }
     }
 
+    /// Resolves which single inbox owns a merge group in unified mode, or `nil` when the group
+    /// spans multiple inboxes (so it should be stored under `allInboxesID`).
+    private func ownerInboxID(for group: MergeGroup) -> String? {
+        if unifiedAnnotations.merges.contains(where: { $0.id == group.id }) {
+            return nil
+        }
+        for (inboxID, perInbox) in annotationsByInbox {
+            if perInbox.merges.contains(where: { $0.id == group.id }) {
+                return inboxID
+            }
+        }
+        let owners = Set(group.threadIDs.compactMap { inboxID(for: $0) })
+        if owners.count == 1, let only = owners.first {
+            return only
+        }
+        return nil
+    }
+
     private func saveAnnotations(for threadID: String? = nil) {
-        if isUnified, let threadID, let owner = inboxID(for: threadID) {
-            var perInbox = annotationsByInbox[owner] ?? AnnotationStore.load(inboxID: owner)
-            perInbox.notes = annotations.notes.filter { self.inboxID(for: $0.threadID) == owner }
-            perInbox.deletedNotes = annotations.deletedNotes
-            annotationsByInbox[owner] = perInbox
-            AnnotationStore.save(perInbox, inboxID: owner)
-            CloudStore.setAnnotations(perInbox, inboxID: owner)
+        if isUnified {
+            if let threadID {
+                if let owner = inboxID(for: threadID) {
+                    var perInbox = annotationsByInbox[owner] ?? AnnotationStore.load(inboxID: owner)
+                    perInbox.notes = annotations.notes.filter { self.inboxID(for: $0.threadID) == owner }
+                    perInbox.deletedNotes = annotations.deletedNotes
+                    annotationsByInbox[owner] = perInbox
+                    AnnotationStore.save(perInbox, inboxID: owner)
+                    CloudStore.setAnnotations(perInbox, inboxID: owner)
+                } else {
+                    unifiedAnnotations.notes = annotations.notes.filter { self.inboxID(for: $0.threadID) == nil }
+                    unifiedAnnotations.deletedNotes = annotations.deletedNotes
+                    AnnotationStore.save(unifiedAnnotations, inboxID: Self.allInboxesID)
+                    CloudStore.setAnnotations(unifiedAnnotations, inboxID: Self.allInboxesID)
+                }
+                return
+            }
+
+            // Partition merges: single-inbox groups live under their owning inbox so they stay
+            // visible when another device views that inbox alone; cross-inbox groups live under
+            // `allInboxesID`.
+            var mergesByInbox: [String: [MergeGroup]] = [:]
+            var crossInboxMerges: [MergeGroup] = []
+            for group in annotations.merges {
+                if let owner = ownerInboxID(for: group) {
+                    mergesByInbox[owner, default: []].append(group)
+                } else {
+                    crossInboxMerges.append(group)
+                }
+            }
+
+            for inbox in inboxes {
+                var perInbox = annotationsByInbox[inbox.id] ?? AnnotationStore.load(inboxID: inbox.id)
+                let targetMerges = mergesByInbox[inbox.id] ?? []
+                let affectedByTombstone = perInbox.merges.contains { annotations.deletedMerges[$0.id] != nil }
+                    || perInbox.deletedMerges.keys.contains { annotations.deletedMerges[$0] == nil }
+                if perInbox.merges != targetMerges || affectedByTombstone {
+                    perInbox.merges = targetMerges
+                    perInbox.mergesModifiedAt = annotations.mergesModifiedAt
+                    perInbox.deletedMerges = annotations.deletedMerges
+                    annotationsByInbox[inbox.id] = perInbox
+                    AnnotationStore.save(perInbox, inboxID: inbox.id)
+                    CloudStore.setAnnotations(perInbox, inboxID: inbox.id)
+                }
+            }
+
+            let unifiedAffected = unifiedAnnotations.merges != crossInboxMerges
+                || unifiedAnnotations.merges.contains { annotations.deletedMerges[$0.id] != nil }
+                || unifiedAnnotations.deletedMerges.keys.contains { annotations.deletedMerges[$0] == nil }
+            if unifiedAffected {
+                unifiedAnnotations.merges = crossInboxMerges
+                unifiedAnnotations.mergesModifiedAt = annotations.mergesModifiedAt
+                unifiedAnnotations.deletedMerges = annotations.deletedMerges
+                AnnotationStore.save(unifiedAnnotations, inboxID: Self.allInboxesID)
+                CloudStore.setAnnotations(unifiedAnnotations, inboxID: Self.allInboxesID)
+            }
             return
         }
-        guard let selectedInboxID, !isUnified else { return }
+        guard let selectedInboxID else { return }
         AnnotationStore.save(annotations, inboxID: selectedInboxID)
         CloudStore.setAnnotations(annotations, inboxID: selectedInboxID)
     }
@@ -785,7 +883,12 @@ final class AppModel {
         guard ids.count >= 2 else { return nil }
 
         let previous = annotations.merges
-        setMerges(previous.filter { !$0.threadIDs.contains(where: ids.contains) } + [MergeGroup(id: UUID().uuidString, threadIDs: ids)])
+        let previousDeleted = annotations.deletedMerges
+        let replaced = previous.filter { $0.threadIDs.contains(where: ids.contains) }
+        let kept = previous.filter { !$0.threadIDs.contains(where: ids.contains) }
+        let now = Date.now
+        let newGroup = MergeGroup(id: UUID().uuidString, threadIDs: ids, modifiedAt: now)
+        setMerges(kept + [newGroup], removedIDs: replaced.map(\.id), at: now)
 
         var moves: UndoStep?
         if let newest = threads.first(where: { ids.contains($0.id) }) {
@@ -794,7 +897,17 @@ final class AppModel {
         }
         return step("Merge") {
             _ = await moves?.reverse()
-            self.setMerges(previous)
+            let undoTime = Date.now
+            let replacedIDs = Set(replaced.map(\.id))
+            let restored = previous.map { group -> MergeGroup in
+                var updated = group
+                if replacedIDs.contains(group.id) { updated.modifiedAt = undoTime }
+                return updated
+            }
+            var nextDeleted = previousDeleted
+            nextDeleted[newGroup.id] = undoTime
+            for id in replacedIDs { nextDeleted[id] = nil }
+            self.restoreMerges(restored, deletedMerges: nextDeleted, at: undoTime)
             return self.step("Merge") { await self.applyMerge(ids) }
         }
     }
@@ -806,16 +919,37 @@ final class AppModel {
     private func applyUnmerge(_ threadID: String) -> UndoStep? {
         guard let group = annotations.group(containing: threadID) else { return nil }
         let previous = annotations.merges
-        setMerges(previous.filter { $0.id != group.id })
+        let previousDeleted = annotations.deletedMerges
+        let now = Date.now
+        setMerges(previous.filter { $0.id != group.id }, removedIDs: [group.id], at: now)
         return step("Unmerge") {
-            self.setMerges(previous)
+            let undoTime = Date.now
+            let restored = previous.map { existing -> MergeGroup in
+                guard existing.id == group.id else { return existing }
+                var updated = existing
+                updated.modifiedAt = undoTime
+                return updated
+            }
+            var nextDeleted = previousDeleted
+            nextDeleted[group.id] = nil
+            self.restoreMerges(restored, deletedMerges: nextDeleted, at: undoTime)
             return self.step("Unmerge") { self.applyUnmerge(threadID) }
         }
     }
 
-    private func setMerges(_ merges: [MergeGroup]) {
+    private func setMerges(_ merges: [MergeGroup], removedIDs: [String] = [], at date: Date = .now) {
         annotations.merges = merges
-        annotations.mergesModifiedAt = .now
+        annotations.mergesModifiedAt = date
+        for id in removedIDs {
+            annotations.deletedMerges[id] = date
+        }
+        saveAnnotations()
+    }
+
+    private func restoreMerges(_ merges: [MergeGroup], deletedMerges: [String: Date], at date: Date = .now) {
+        annotations.merges = merges
+        annotations.mergesModifiedAt = date
+        annotations.deletedMerges = deletedMerges
         saveAnnotations()
     }
 
@@ -1037,6 +1171,7 @@ final class AppModel {
         triageMemory = TriageMemory()
         annotations = Annotations()
         annotationsByInbox = [:]
+        unifiedAnnotations = Annotations()
         offBoard = [:]
         prefetchTask?.cancel()
         prefetchTask = nil
@@ -1484,6 +1619,7 @@ final class AppModel {
     private func didRefresh(inboxID: String, runAutoSort: Bool) {
         saveBoard()
         LocalStore.saveInboxes(inboxes)
+        syncFromCloud()
         if stats.noteArrivals(threads) { saveStats() }
 
         let loaded = Set(threads.map(\.id))
@@ -1957,6 +2093,343 @@ final class AppModel {
 
     func disablePushNotifications() async {
         await PushManager.shared.disable(using: client)
+    }
+
+    /// Whether mail that stays in Inbox after triage should fire a notification. Off by default.
+    var notifiesInbox: Bool { laneSettings.notifyInbox ?? false }
+
+    /// Whether new mail sorted into `laneID` should fire a notification. Off by default.
+    func notifies(forLane laneID: String) -> Bool {
+        if let set = laneSettings.notifyLanes {
+            return set.contains(laneID)
+        }
+        if isUnified {
+            for inbox in inboxes {
+                let perInbox = LaneSettingsStore.load(inboxID: inbox.id)
+                guard let set = perInbox.notifyLanes, !set.isEmpty else { continue }
+                let inboxLabels = labelsByInbox[inbox.id] ?? LocalStore.loadBoard(inboxID: inbox.id)?.labels ?? []
+                if inboxLabels.contains(where: { Self.unifiedLaneID(forName: $0.name) == laneID && set.contains($0.id) }) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    var hasAnyStackNotificationEnabled: Bool {
+        notifiesInbox || lanes.contains { notifies(forLane: $0.id) }
+    }
+
+    func setNotifiesInbox(_ enabled: Bool) {
+        laneSettings.notifyInbox = enabled
+        saveLaneSettings()
+        if isUnified {
+            for inbox in inboxes {
+                var perInbox = LaneSettingsStore.load(inboxID: inbox.id)
+                if perInbox.notifyInbox != enabled {
+                    perInbox.notifyInbox = enabled
+                    perInbox.modifiedAt = .now
+                    LaneSettingsStore.save(perInbox, inboxID: inbox.id)
+                    CloudStore.setLaneSettings(perInbox, inboxID: inbox.id)
+                }
+            }
+        } else if inboxes.count > 1 {
+            var unified = LaneSettingsStore.load(inboxID: Self.allInboxesID)
+            if unified.notifyInbox != enabled {
+                unified.notifyInbox = enabled
+                unified.modifiedAt = .now
+                LaneSettingsStore.save(unified, inboxID: Self.allInboxesID)
+                CloudStore.setLaneSettings(unified, inboxID: Self.allInboxesID)
+            }
+        }
+    }
+
+    func setNotifies(_ enabled: Bool, forLane laneID: String) {
+        var set = laneSettings.notifyLanes ?? []
+        if enabled {
+            set.insert(laneID)
+        } else {
+            set.remove(laneID)
+        }
+        laneSettings.notifyLanes = set
+        saveLaneSettings()
+
+        if isUnified {
+            for inbox in inboxes {
+                let inboxLabels = labelsByInbox[inbox.id] ?? LocalStore.loadBoard(inboxID: inbox.id)?.labels ?? []
+                let matching = inboxLabels.filter { Self.unifiedLaneID(forName: $0.name) == laneID }
+                guard !matching.isEmpty else { continue }
+                var perInbox = LaneSettingsStore.load(inboxID: inbox.id)
+                var perSet = perInbox.notifyLanes ?? []
+                let before = perSet
+                for label in matching {
+                    if enabled { perSet.insert(label.id) } else { perSet.remove(label.id) }
+                }
+                if perSet != before {
+                    perInbox.notifyLanes = perSet
+                    perInbox.modifiedAt = .now
+                    LaneSettingsStore.save(perInbox, inboxID: inbox.id)
+                    CloudStore.setLaneSettings(perInbox, inboxID: inbox.id)
+                }
+            }
+        } else if inboxes.count > 1, let laneName = lane(laneID)?.name {
+            let unifiedID = Self.unifiedLaneID(forName: laneName)
+            var unified = LaneSettingsStore.load(inboxID: Self.allInboxesID)
+            var uSet = unified.notifyLanes ?? []
+            let before = uSet
+            if enabled { uSet.insert(unifiedID) } else { uSet.remove(unifiedID) }
+            if uSet != before {
+                unified.notifyLanes = uSet
+                unified.modifiedAt = .now
+                LaneSettingsStore.save(unified, inboxID: Self.allInboxesID)
+                CloudStore.setLaneSettings(unified, inboxID: Self.allInboxesID)
+            }
+        }
+    }
+
+    private func shouldNotifyInbox(inboxID: String) -> Bool {
+        if isUnified || selectedInboxID == inboxID {
+            return laneSettings.notifyInbox ?? false
+        }
+        if let perInbox = LaneSettingsStore.load(inboxID: inboxID).notifyInbox {
+            return perInbox
+        }
+        return LaneSettingsStore.load(inboxID: Self.allInboxesID).notifyInbox ?? false
+    }
+
+    private func shouldNotify(labelID: String, laneName: String, inboxID: String) -> Bool {
+        let unifiedID = Self.unifiedLaneID(forName: laneName)
+        if isUnified || selectedInboxID == inboxID, let set = laneSettings.notifyLanes {
+            return set.contains(labelID) || set.contains(unifiedID)
+        }
+        if let set = LaneSettingsStore.load(inboxID: inboxID).notifyLanes, set.contains(labelID) {
+            return true
+        }
+        if let set = LaneSettingsStore.load(inboxID: Self.allInboxesID).notifyLanes, set.contains(unifiedID) {
+            return true
+        }
+        return false
+    }
+
+    /// Handles a silent background push (`content-available: 1`): pulls the email from Resend,
+    /// checks for verification codes, runs full triage into the right stack, and only fires a rich
+    /// local notification if it's an OTP or landed in a notification-enabled stack (or Inbox).
+    func handleIncomingMailPush(_ push: PushManager.IncomingMailPush) async -> Bool {
+        guard let client else { return false }
+        guard processingPushEmailIDs.insert(push.emailID).inserted else { return true }
+        defer { processingPushEmailIDs.remove(push.emailID) }
+
+        syncFromCloud()
+
+        do {
+            async let fetchedDetail = client.getThread(inboxID: push.inboxID, threadID: push.threadID, priority: .user)
+            async let fetchedEmails = client.threadEmails(inboxID: push.inboxID, threadID: push.threadID, priority: .user)
+            let threadDetail = try await fetchedDetail
+            let threadEmails = try await fetchedEmails
+
+            guard let email = threadEmails.first(where: { $0.id == push.emailID })
+                ?? threadEmails.last(where: { $0.direction == "inbound" }),
+                email.direction == "inbound" else {
+                return true
+            }
+            guard !threadDetail.read, threadDetail.folder == .inbox else {
+                DiagnosticsLog.record(.info, category: "Push", "Skipping notification for \(push.emailID): read=\(threadDetail.read), folder=\(threadDetail.folder.rawValue)")
+                return true
+            }
+
+            // 1. Check for OTP verification code first (headers + body).
+            let headers = (try? await client.receivedHeaders(emailID: email.id)) ?? [:]
+            let otp = OTPCode.parse(headers: headers) ?? OTPCode.extract(from: email)
+            var postedOTP = false
+            if let otp {
+                otpCodes[email.id] = otp
+                threadOTPCodes[push.threadID] = otp
+                postedOTP = OTPNotifier.shared.notifyIfNeeded(
+                    emailID: email.id,
+                    threadID: push.threadID,
+                    inboxID: push.inboxID,
+                    sender: email.sender.displayName,
+                    otp: otp,
+                    receivedAt: email.receivedAt
+                )
+            }
+
+            // 2. Load labels/lanes for this inbox (using cached labels first to stay fast in background).
+            var inboxLabels = labelsByInbox[push.inboxID] ?? LocalStore.loadBoard(inboxID: push.inboxID)?.labels ?? []
+            if inboxLabels.isEmpty {
+                inboxLabels = (try? await client.listLabels(inboxID: push.inboxID)) ?? []
+                if !inboxLabels.isEmpty { labelsByInbox[push.inboxID] = inboxLabels }
+            }
+            let userLabels = inboxLabels.filter { !$0.name.lowercased().hasPrefix(Self.reservedLabelPrefix) }
+            let perInboxSettings = LaneSettingsStore.load(inboxID: push.inboxID)
+            let unifiedSettings = LaneSettingsStore.load(inboxID: Self.allInboxesID)
+            let inboxLanes: [Lane] = userLabels.map { label in
+                let unifiedID = Self.unifiedLaneID(forName: label.name)
+                let desc = perInboxSettings.descriptions[label.id]
+                    ?? unifiedSettings.descriptions[unifiedID]
+                    ?? ""
+                return Lane(id: label.id, name: label.name, colorHex: label.color, description: desc)
+            }
+
+            enum PushDestination {
+                case inbox
+                case lane(id: String, name: String)
+                case spam
+            }
+
+            let destination: PushDestination
+            if let existingLabel = threadDetail.labels.first(where: { !$0.name.lowercased().hasPrefix(Self.reservedLabelPrefix) }) {
+                destination = .lane(id: existingLabel.id, name: existingLabel.name)
+            } else if !inboxLanes.isEmpty {
+                let memory: TriageMemory = (isUnified || selectedInboxID == push.inboxID)
+                    ? self.triageMemory
+                    : LocalStore.loadTriageMemory(inboxID: push.inboxID)
+                let senderAddress = email.sender.address.lowercased()
+                let catchesSpam = UserDefaults.standard.object(forKey: "aiSpamFilter") as? Bool ?? true
+                let laneByUnifiedID = Dictionary(
+                    inboxLanes.map { (Self.unifiedLaneID(forName: $0.name), $0) },
+                    uniquingKeysWith: { first, _ in first }
+                )
+                let validMemoryLaneIDs = Set(inboxLanes.map(\.id)).union(laneByUnifiedID.keys)
+
+                var decision: TriageDecision?
+                if catchesSpam, memory.isSpammer(senderAddress) {
+                    decision = .knownSpammer("You marked this sender's mail as spam before.")
+                } else if let matchedID = memory.lane(forSender: senderAddress, validLanes: validMemoryLaneIDs),
+                          let matchedLane = inboxLanes.first(where: { $0.id == matchedID }) ?? laneByUnifiedID[matchedID] {
+                    decision = TriageDecision(
+                        laneID: matchedLane.id,
+                        laneName: matchedLane.name,
+                        confidence: .high,
+                        reason: "You filed this sender's mail here before.",
+                        source: .history
+                    )
+                } else {
+                    let engine = TriageEngine(
+                        lanes: inboxLanes.map { TriageLane(id: $0.id, name: $0.name, description: $0.description) },
+                        claudeAPIKey: Keychain.read(.anthropicAPIKey),
+                        detectsSpam: catchesSpam
+                    )
+                    if engine.unavailableReason() == nil {
+                        let subjectText = email.subject ?? threadDetail.subject ?? ""
+                        let plainBody = await Task.detached(priority: .utility) {
+                            EmailText.plain(email)
+                        }.value
+                        let rankedExamples = await SemanticPrecedentRanker.shared.rank(
+                            examples: memory.examples,
+                            forSender: senderAddress,
+                            subject: subjectText,
+                            bodyExcerpt: plainBody,
+                            validLanes: validMemoryLaneIDs,
+                            limit: 12
+                        )
+                        let precedents = rankedExamples.map { example in
+                            let nameFor: (String) -> String? = { id in
+                                inboxLanes.first(where: { $0.id == id })?.name ?? laneByUnifiedID[id]?.name
+                            }
+                            return TriagePrecedent(
+                                sender: example.sender,
+                                subject: example.subject,
+                                laneName: example.laneID.flatMap(nameFor),
+                                correctedFromLaneName: example.correctedFromLaneID.flatMap(nameFor)
+                            )
+                        }
+                        decision = try? await engine.classify(
+                            TriageCandidate(sender: email.from, subject: subjectText, body: plainBody),
+                            precedents: precedents
+                        )
+                    }
+                }
+
+                if var resolved = decision {
+                    if resolved.isSpam, memory.isTrusted(senderAddress) {
+                        resolved = resolved.downgraded()
+                    }
+                    decisions[push.threadID] = resolved
+                    if autoSortEnabled {
+                        if resolved.shouldMarkSpam {
+                            try? await client.updateThread(inboxID: push.inboxID, threadID: push.threadID, folder: .spam, priority: .user)
+                            destination = .spam
+                        } else if resolved.shouldMove,
+                                  let chosenID = resolved.laneID,
+                                  let chosenLane = inboxLanes.first(where: { $0.id == chosenID }) {
+                            let reservedIDs = threadDetail.labels
+                                .filter { $0.name.lowercased().hasPrefix(Self.reservedLabelPrefix) }
+                                .map(\.id)
+                            _ = try? await client.setThreadLabels(
+                                inboxID: push.inboxID,
+                                threadID: push.threadID,
+                                labelIDs: reservedIDs + [chosenLane.id],
+                                priority: .user
+                            )
+                            destination = .lane(id: chosenLane.id, name: chosenLane.name)
+                        } else {
+                            destination = .inbox
+                        }
+                        if isUnified || selectedInboxID == push.inboxID {
+                            if triageMemory.handled == nil {
+                                triageMemory.handled = [push.threadID]
+                            } else {
+                                triageMemory.handled?.insert(push.threadID)
+                            }
+                            saveTriageMemory()
+                        }
+                    } else {
+                        destination = .inbox
+                    }
+                } else {
+                    destination = .inbox
+                }
+            } else {
+                destination = .inbox
+            }
+
+            // 3. Fire a rich local notification only if the destination stack (or Inbox) is enabled.
+            if PushManager.shared.isEnabled && !postedOTP {
+                let subjectText = email.subject ?? threadDetail.subject ?? ""
+                switch destination {
+                case .spam:
+                    DiagnosticsLog.record(.info, category: "Push", "Suppressed notification for spam email \(email.id)")
+                case .lane(let labelID, let laneName):
+                    if shouldNotify(labelID: labelID, laneName: laneName, inboxID: push.inboxID) {
+                        OTPNotifier.shared.notifyMailIfNeeded(
+                            emailID: email.id,
+                            threadID: push.threadID,
+                            inboxID: push.inboxID,
+                            senderName: email.sender.name,
+                            senderAddress: email.sender.address,
+                            subject: subjectText,
+                            stackName: laneName,
+                            receivedAt: email.receivedAt
+                        )
+                    } else {
+                        DiagnosticsLog.record(.info, category: "Push", "Suppressed notification for stack '\(laneName)' (notifications off)")
+                    }
+                case .inbox:
+                    if shouldNotifyInbox(inboxID: push.inboxID) {
+                        OTPNotifier.shared.notifyMailIfNeeded(
+                            emailID: email.id,
+                            threadID: push.threadID,
+                            inboxID: push.inboxID,
+                            senderName: email.sender.name,
+                            senderAddress: email.sender.address,
+                            subject: subjectText,
+                            stackName: "Inbox",
+                            receivedAt: email.receivedAt
+                        )
+                    } else {
+                        DiagnosticsLog.record(.info, category: "Push", "Suppressed notification for Inbox (Inbox notifications off)")
+                    }
+                }
+            }
+
+            // Refresh the board asynchronously so an open window updates without delaying background completion.
+            Task { await self.refresh(autoSort: false) }
+            return true
+        } catch {
+            DiagnosticsLog.record(.warning, category: "Push", "Background push handling failed for \(push.emailID): \(error.localizedDescription)")
+            return false
+        }
     }
 
     func handleNotificationAction(inboxID: String, threadID: String, action: String) async {
@@ -2967,6 +3440,48 @@ final class AppModel {
                     stats.sorts[thread.id] = record
                     if record.moved { movedRecords[thread.id] = record }
                 }
+
+                // Fallback local notification during passive auto-sort (e.g. if iOS throttled a silent push).
+                if trigger == .automatic,
+                   PushManager.shared.isEnabled,
+                   !current.read,
+                   Date.now.timeIntervalSince(current.receivedAt) <= 30 * 60,
+                   let owner = self.inboxID(for: thread.id) {
+                    let targetStackName: String? = switch outcome {
+                    case .lane:
+                        if let laneID = decision.laneID,
+                           let laneName = decision.laneName ?? currentLanes.first(where: { $0.id == laneID })?.name,
+                           shouldNotify(labelID: laneID, laneName: laneName, inboxID: owner) {
+                            laneName
+                        } else {
+                            nil
+                        }
+                    case .stayed:
+                        shouldNotifyInbox(inboxID: owner) ? "Inbox" : nil
+                    case .spam:
+                        nil
+                    }
+                    if let targetStackName {
+                        let loaded: [ThreadEmail]
+                        if let cached = readyEmails(in: thread.id) {
+                            loaded = cached
+                        } else {
+                            loaded = (try? await emailsOfOne(thread.id, inboxID: owner, diskPriority: .utility, requestPriority: .background)) ?? []
+                        }
+                        if let latest = loaded.last(where: { $0.direction == "inbound" }) {
+                            OTPNotifier.shared.notifyMailIfNeeded(
+                                emailID: latest.id,
+                                threadID: thread.id,
+                                inboxID: owner,
+                                senderName: latest.sender.name,
+                                senderAddress: latest.sender.address,
+                                subject: latest.subject ?? current.subject ?? "",
+                                stackName: targetStackName,
+                                receivedAt: latest.receivedAt
+                            )
+                        }
+                    }
+                }
             } catch is CancellationError {
                 break
             } catch {
@@ -3235,6 +3750,13 @@ final class AppModel {
                 if targetKey != newKey {
                     laneSettings.order = laneSettings.order.map { $0 == targetKey ? newKey : $0 }
                     laneSettings.descriptions[targetKey] = nil
+                    if let oldExpiry = laneSettings.expiry?[targetKey] {
+                        laneSettings.expiry?[targetKey] = nil
+                        laneSettings.expiry?[newKey] = oldExpiry
+                    }
+                    if laneSettings.notifyLanes?.remove(targetKey) != nil {
+                        laneSettings.notifyLanes?.insert(newKey)
+                    }
                 }
                 laneSettings.descriptions[newKey] = description
                 saveLaneSettings()
@@ -3282,6 +3804,7 @@ final class AppModel {
                 laneSettings.order.removeAll { $0 == lane.id }
                 laneSettings.descriptions[lane.id] = nil
                 laneSettings.expiry?[lane.id] = nil
+                laneSettings.notifyLanes?.remove(lane.id)
                 saveLaneSettings()
             } catch {
                 errorMessage = error.localizedDescription
@@ -3298,6 +3821,7 @@ final class AppModel {
             laneSettings.order.removeAll { $0 == lane.id }
             laneSettings.descriptions[lane.id] = nil
             laneSettings.expiry?[lane.id] = nil
+            laneSettings.notifyLanes?.remove(lane.id)
             saveLaneSettings()
         } catch {
             errorMessage = error.localizedDescription
@@ -3341,12 +3865,12 @@ final class AppModel {
         return step("Move Lane") { self.setLaneOrder(previous) }
     }
 
-    /// Saves the lane editor's changes as one step: Undo puts back the name, color, description
-    /// and clean-up rule, and returns any mail the new rule cleared out.
-    func editLane(_ lane: Lane, name: String, colorHex: String, description: String, expiry: LaneExpiry?) async -> Bool {
+    /// Saves the lane editor's changes as one step: Undo puts back the name, color, description,
+    /// notifications setting, and clean-up rule, and returns any mail the new rule cleared out.
+    func editLane(_ lane: Lane, name: String, colorHex: String, description: String, expiry: LaneExpiry?, notifies: Bool) async -> Bool {
         var ok = false
         await history.perform {
-            let result = await applyLaneEdit(laneID: lane.id, name: name, colorHex: colorHex, description: description, expiry: expiry)
+            let result = await applyLaneEdit(laneID: lane.id, name: name, colorHex: colorHex, description: description, expiry: expiry, notifies: notifies)
             ok = result.ok
             return result.step
         }
@@ -3354,25 +3878,33 @@ final class AppModel {
     }
 
     private func applyLaneEdit(
-        laneID: String, name: String, colorHex: String, description: String, expiry: LaneExpiry?
+        laneID: String, name: String, colorHex: String, description: String, expiry: LaneExpiry?, notifies: Bool
     ) async -> (ok: Bool, step: UndoStep?) {
         guard let old = lane(laneID) else { return (false, nil) }
         let oldExpiry = self.expiry(forLane: laneID)
+        let oldNotifies = self.notifies(forLane: laneID)
         guard await updateLane(old, name: name, colorHex: colorHex, description: description) else { return (false, nil) }
-        let cleared = await setExpiry(expiry, laneID: laneID)
+        let effectiveLaneID = isUnified ? Self.unifiedLaneID(forName: name) : laneID
+        let cleared = await setExpiry(expiry, laneID: effectiveLaneID)
+        if notifies != oldNotifies {
+            setNotifies(notifies, forLane: effectiveLaneID)
+        }
 
         let unchanged = name == old.name && colorHex.uppercased() == old.colorHex.uppercased()
-            && description == old.description && expiry == oldExpiry
+            && description == old.description && expiry == oldExpiry && notifies == oldNotifies
         guard !unchanged else { return (true, nil) }
         return (true, step("Edit Lane") {
             // The old rule first, so a refresh meanwhile can't clear the mail out again.
-            self.storeExpiry(oldExpiry, laneID: laneID)
+            self.storeExpiry(oldExpiry, laneID: effectiveLaneID)
+            if notifies != oldNotifies {
+                self.setNotifies(oldNotifies, forLane: effectiveLaneID)
+            }
             _ = await cleared?.reverse()
-            guard let current = self.lane(laneID),
+            guard let current = self.lane(effectiveLaneID),
                   await self.updateLane(current, name: old.name, colorHex: old.colorHex, description: old.description)
             else { return nil }
             return self.step("Edit Lane") {
-                await self.applyLaneEdit(laneID: laneID, name: name, colorHex: colorHex, description: description, expiry: expiry).step
+                await self.applyLaneEdit(laneID: laneID, name: name, colorHex: colorHex, description: description, expiry: expiry, notifies: notifies).step
             }
         })
     }

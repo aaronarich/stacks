@@ -145,7 +145,9 @@ private final class StacksMacAppDelegate: NSObject, NSApplicationDelegate {
         _ application: NSApplication,
         didReceiveRemoteNotification userInfo: [String: Any]
     ) {
-        _ = PushManager.shared.handleRemoteNotification(userInfo: userInfo)
+        Task {
+            _ = await PushManager.shared.handleRemoteNotification(userInfo: userInfo)
+        }
     }
 }
 

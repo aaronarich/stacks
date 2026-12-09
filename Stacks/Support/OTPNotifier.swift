@@ -14,11 +14,13 @@ final class OTPNotifier: NSObject, UNUserNotificationCenterDelegate {
     nonisolated static let markReadActionID = "stacks.mail.markRead"
     nonisolated static let archiveActionID = "stacks.mail.archive"
     private static let notifiedKey = "otpNotifiedEmailIDs"
+    private static let mailNotifiedKey = "mailNotifiedEmailIDs"
 
     nonisolated static let didTapThreadNotification = Notification.Name("StacksDidTapThreadNotification")
     nonisolated static let didTriggerMailAction = Notification.Name("StacksDidTriggerMailAction")
 
     private var notifiedIDs: [String]
+    private var notifiedMailIDs: [String]
     private var configured = false
     /// Held if a notification tap arrives during cold launch before `RootView` is mounted.
     private(set) var pendingThreadTap: ThreadRef?
@@ -32,6 +34,7 @@ final class OTPNotifier: NSObject, UNUserNotificationCenterDelegate {
 
     private override init() {
         self.notifiedIDs = UserDefaults.standard.stringArray(forKey: Self.notifiedKey) ?? []
+        self.notifiedMailIDs = UserDefaults.standard.stringArray(forKey: Self.mailNotifiedKey) ?? []
         super.init()
     }
 
@@ -58,7 +61,8 @@ final class OTPNotifier: NSObject, UNUserNotificationCenterDelegate {
             identifier: Self.categoryID,
             actions: [copyAction],
             intentIdentifiers: [],
-            options: []
+            hiddenPreviewsBodyPlaceholder: "Verification code",
+            options: [.hiddenPreviewsShowTitle]
         )
         let markReadAction = UNNotificationAction(
             identifier: Self.markReadActionID,
@@ -74,7 +78,8 @@ final class OTPNotifier: NSObject, UNUserNotificationCenterDelegate {
             identifier: Self.mailCategoryID,
             actions: [markReadAction, archiveAction],
             intentIdentifiers: [],
-            options: []
+            hiddenPreviewsBodyPlaceholder: "New email",
+            options: [.hiddenPreviewsShowTitle]
         )
         center.setNotificationCategories([otpCategory, mailCategory])
     }
@@ -95,6 +100,8 @@ final class OTPNotifier: NSObject, UNUserNotificationCenterDelegate {
     }
 
     /// Posts a local notification once per email ID for fresh OTP emails.
+    /// Returns `true` when an OTP notification was posted (or had already been posted for this email).
+    @discardableResult
     func notifyIfNeeded(
         emailID: String,
         threadID: String,
@@ -102,11 +109,11 @@ final class OTPNotifier: NSObject, UNUserNotificationCenterDelegate {
         sender: String,
         otp: OTPCode,
         receivedAt: Date
-    ) {
-        guard Self.isEnabled else { return }
+    ) -> Bool {
+        guard Self.isEnabled else { return false }
         // Only notify for genuinely fresh verification codes (within 10 minutes).
-        guard Date.now.timeIntervalSince(receivedAt) <= 10 * 60 else { return }
-        guard !notifiedIDs.contains(emailID) else { return }
+        guard Date.now.timeIntervalSince(receivedAt) <= 10 * 60 else { return false }
+        guard !notifiedIDs.contains(emailID) else { return true }
 
         configure()
         notifiedIDs.append(emailID)
@@ -114,6 +121,7 @@ final class OTPNotifier: NSObject, UNUserNotificationCenterDelegate {
             notifiedIDs.removeFirst(notifiedIDs.count - 100)
         }
         UserDefaults.standard.set(notifiedIDs, forKey: Self.notifiedKey)
+        rememberMailNotified(emailID)
 
         let content = UNMutableNotificationContent()
         content.title = sender
@@ -124,11 +132,13 @@ final class OTPNotifier: NSObject, UNUserNotificationCenterDelegate {
             content.body = "\(otp.code) is your verification code."
         }
         content.sound = .default
+        content.threadIdentifier = threadID
         content.categoryIdentifier = Self.categoryID
         content.userInfo = [
             "otpCode": otp.code,
             "threadID": threadID,
             "inboxID": inboxID,
+            "emailID": emailID,
         ]
 
         let request = UNNotificationRequest(
@@ -139,10 +149,97 @@ final class OTPNotifier: NSObject, UNUserNotificationCenterDelegate {
         Task {
             do {
                 try await UNUserNotificationCenter.current().add(request)
+                DiagnosticsLog.record(.info, category: "OTPNotifier", "Posted OTP notification for email \(emailID)")
             } catch {
                 DiagnosticsLog.record(.warning, category: "OTPNotifier", "Failed to deliver OTP notification: \(error.localizedDescription)")
             }
         }
+        return true
+    }
+
+    /// Posts a rich local notification once per email ID for newly arrived mail that landed in
+    /// a notification-enabled stack (or Inbox when Inbox notifications are enabled).
+    func notifyMailIfNeeded(
+        emailID: String,
+        threadID: String,
+        inboxID: String,
+        senderName: String?,
+        senderAddress: String,
+        subject: String,
+        stackName: String?,
+        receivedAt: Date
+    ) {
+        // Only notify for genuinely fresh mail (within 30 minutes) so sorting backlog never blasts alerts.
+        guard Date.now.timeIntervalSince(receivedAt) <= 30 * 60 else { return }
+        guard !notifiedMailIDs.contains(emailID), !notifiedIDs.contains(emailID) else { return }
+
+        configure()
+        rememberMailNotified(emailID)
+
+        let cleanName = (senderName ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanAddress = senderAddress.trimmingCharacters(in: .whitespacesAndNewlines)
+        let shortAddress = Self.shortenedAddress(cleanAddress)
+        let cleanSubject = subject
+            .components(separatedBy: .whitespacesAndNewlines)
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+
+        let content = UNMutableNotificationContent()
+        if !cleanName.isEmpty, cleanName.caseInsensitiveCompare(cleanAddress) != .orderedSame {
+            content.title = cleanName
+            if let stackName, !stackName.isEmpty {
+                content.subtitle = shortAddress.isEmpty ? stackName : "\(stackName) · \(shortAddress)"
+            } else {
+                content.subtitle = shortAddress
+            }
+        } else {
+            content.title = shortAddress.isEmpty ? "New Mail" : shortAddress
+            content.subtitle = stackName ?? ""
+        }
+        content.body = cleanSubject.isEmpty ? "No subject" : cleanSubject
+        content.sound = .default
+        content.threadIdentifier = threadID
+        content.categoryIdentifier = Self.mailCategoryID
+        content.userInfo = [
+            "threadID": threadID,
+            "inboxID": inboxID,
+            "emailID": emailID,
+        ]
+
+        let request = UNNotificationRequest(
+            identifier: "stacks.mail.\(emailID)",
+            content: content,
+            trigger: nil
+        )
+        Task {
+            do {
+                try await UNUserNotificationCenter.current().add(request)
+                DiagnosticsLog.record(.info, category: "Notifications", "Posted mail notification for \(stackName ?? "Inbox") (email \(emailID))")
+            } catch {
+                DiagnosticsLog.record(.warning, category: "Notifications", "Failed to deliver mail notification: \(error.localizedDescription)")
+            }
+        }
+    }
+
+    private func rememberMailNotified(_ emailID: String) {
+        guard !notifiedMailIDs.contains(emailID) else { return }
+        notifiedMailIDs.append(emailID)
+        if notifiedMailIDs.count > 200 {
+            notifiedMailIDs.removeFirst(notifiedMailIDs.count - 200)
+        }
+        UserDefaults.standard.set(notifiedMailIDs, forKey: Self.mailNotifiedKey)
+    }
+
+    private static func shortenedAddress(_ address: String) -> String {
+        let limit = 36
+        guard address.count > limit else { return address }
+        guard let at = address.lastIndex(of: "@") else {
+            return String(address.prefix(limit - 1)) + "…"
+        }
+        let domain = address[at...]
+        let room = limit - domain.count - 1
+        guard room >= 3 else { return String(address.prefix(limit - 1)) + "…" }
+        return String(address[..<at].prefix(room)) + "…" + domain
     }
 
     // MARK: - UNUserNotificationCenterDelegate

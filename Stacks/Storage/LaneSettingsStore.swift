@@ -16,6 +16,11 @@ nonisolated struct LaneSettings: Codable, Hashable, Sendable {
     var order: [String] = []
     /// Lanes that clean themselves up. Optional so settings saved before this existed still load.
     var expiry: [String: LaneExpiry]?
+    /// Lane IDs whose incoming mail should trigger a local notification. Optional for backwards
+    /// compatibility; defaults to empty (no stack notifies until explicitly enabled).
+    var notifyLanes: Set<String>?
+    /// Whether mail that stays in Inbox after triage should trigger a notification. Defaults to off.
+    var notifyInbox: Bool?
     /// When you last changed these. The newer copy wins between devices. `nil` for settings
     /// saved before syncing existed.
     var modifiedAt: Date?
@@ -33,6 +38,12 @@ nonisolated struct LaneSettings: Codable, Hashable, Sendable {
         }
         result.order += order.filter { !result.order.contains($0) }
         result.expiry = (expiry ?? [:]).merging(result.expiry ?? [:]) { _, theirs in theirs }
+        if result.notifyLanes == nil, let localNotify = notifyLanes {
+            result.notifyLanes = localNotify
+        }
+        if result.notifyInbox == nil, let localInboxNotify = notifyInbox {
+            result.notifyInbox = localInboxNotify
+        }
         if result != remote || remote.modifiedAt == nil { result.modifiedAt = .now }
         return result
     }

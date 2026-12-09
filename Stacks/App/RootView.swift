@@ -34,6 +34,7 @@ struct RootView: View {
             switch phase {
             case .active:
                 DiagnosticsLog.record(.info, category: "Lifecycle", "Scene became active")
+                model.syncFromCloud()
                 if wasInBackground {
                     let away = backgroundedAt.map { Date.now.timeIntervalSince($0) } ?? .infinity
                     wasInBackground = false

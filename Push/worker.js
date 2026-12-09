@@ -1,8 +1,9 @@
 // Stacks zero-knowledge push relay (Cloudflare Worker).
 //
-// Translates Resend `inbox.email.received` webhooks into opaque Apple Push Notifications
-// (`mutable-content: 1`) so Stacks' on-device Notification Service Extension can fetch the email
-// directly from Resend using the user's local Keychain API key.
+// Translates Resend `inbox.email.received` webhooks into silent, opaque Apple Push Notifications
+// (`content-available: 1`) so Stacks can wake in the background, fetch the email directly from
+// Resend using the user's local Keychain API key, run triage, and only fire a local notification
+// if the email is an OTP code or lands in a notification-enabled stack.
 //
 // Privacy guarantees:
 //   - NEVER receives, sees, or stores any user's Resend API key.
@@ -437,15 +438,12 @@ async function probeApnsToken(env, deviceToken, apnsEnv) {
 
 async function sendOpaqueMailPush(env, device, ids) {
   // Zero email content leaves this Worker or crosses Apple APNs.
-  // `mutable-content: 1` wakes StacksNotificationService on-device to fetch & render locally.
+  // Silent background push (`content-available: 1`) wakes Stacks on-device to fetch from Resend,
+  // triage into the right stack, and only post a local notification if the destination stack
+  // (or OTP detection) is enabled for notifications.
   const apnsPayload = {
     aps: {
-      alert: {
-        title: "New Mail",
-        body: "Open Stacks to read",
-      },
-      "mutable-content": 1,
-      sound: "default",
+      "content-available": 1,
     },
     inbox_id: ids.inboxId,
     thread_id: ids.threadId,
@@ -453,8 +451,8 @@ async function sendOpaqueMailPush(env, device, ids) {
   };
 
   return sendApnsRequest(env, device.token, device.env, {
-    pushType: "alert",
-    priority: "10",
+    pushType: "background",
+    priority: "5",
     expiration: String(Math.floor(Date.now() / 1000) + 24 * 60 * 60),
     collapseId: ids.emailId.slice(0, 64),
     payload: apnsPayload,
