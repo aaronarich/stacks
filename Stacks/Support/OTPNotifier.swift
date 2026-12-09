@@ -100,7 +100,9 @@ final class OTPNotifier: NSObject, UNUserNotificationCenterDelegate {
     }
 
     /// Posts a local notification once per email ID for fresh OTP emails.
-    /// Returns `true` when an OTP notification was posted (or had already been posted for this email).
+    /// Awaits `UNUserNotificationCenter.add` so iOS background push handlers don't suspend before
+    /// the notification is queued. Returns `true` when an OTP notification was posted (or had
+    /// already been posted for this email).
     @discardableResult
     func notifyIfNeeded(
         emailID: String,
@@ -109,7 +111,7 @@ final class OTPNotifier: NSObject, UNUserNotificationCenterDelegate {
         sender: String,
         otp: OTPCode,
         receivedAt: Date
-    ) -> Bool {
+    ) async -> Bool {
         guard Self.isEnabled else { return false }
         // Only notify for genuinely fresh verification codes (within 10 minutes).
         guard Date.now.timeIntervalSince(receivedAt) <= 10 * 60 else { return false }
@@ -146,19 +148,23 @@ final class OTPNotifier: NSObject, UNUserNotificationCenterDelegate {
             content: content,
             trigger: nil
         )
-        Task {
-            do {
-                try await UNUserNotificationCenter.current().add(request)
-                DiagnosticsLog.record(.info, category: "OTPNotifier", "Posted OTP notification for email \(emailID)")
-            } catch {
-                DiagnosticsLog.record(.warning, category: "OTPNotifier", "Failed to deliver OTP notification: \(error.localizedDescription)")
-            }
+        do {
+            try await UNUserNotificationCenter.current().add(request)
+            DiagnosticsLog.record(.info, category: "OTPNotifier", "Posted OTP notification for email \(emailID)")
+            return true
+        } catch {
+            notifiedIDs.removeAll { $0 == emailID }
+            UserDefaults.standard.set(notifiedIDs, forKey: Self.notifiedKey)
+            notifiedMailIDs.removeAll { $0 == emailID }
+            UserDefaults.standard.set(notifiedMailIDs, forKey: Self.mailNotifiedKey)
+            DiagnosticsLog.record(.warning, category: "OTPNotifier", "Failed to deliver OTP notification: \(error.localizedDescription)")
+            return false
         }
-        return true
     }
 
-    /// Posts a rich local notification once per email ID for newly arrived mail that landed in
-    /// a notification-enabled stack (or Inbox when Inbox notifications are enabled).
+    /// Posts a rich local notification once per email ID for newly arrived mail that qualifies
+    /// (VIP sender, enabled stack, or enabled Inbox). Awaits delivery so iOS background push
+    /// wake-ups don't suspend before the request is queued.
     func notifyMailIfNeeded(
         emailID: String,
         threadID: String,
@@ -168,7 +174,7 @@ final class OTPNotifier: NSObject, UNUserNotificationCenterDelegate {
         subject: String,
         stackName: String?,
         receivedAt: Date
-    ) {
+    ) async {
         // Only notify for genuinely fresh mail (within 30 minutes) so sorting backlog never blasts alerts.
         guard Date.now.timeIntervalSince(receivedAt) <= 30 * 60 else { return }
         guard !notifiedMailIDs.contains(emailID), !notifiedIDs.contains(emailID) else { return }
@@ -211,13 +217,13 @@ final class OTPNotifier: NSObject, UNUserNotificationCenterDelegate {
             content: content,
             trigger: nil
         )
-        Task {
-            do {
-                try await UNUserNotificationCenter.current().add(request)
-                DiagnosticsLog.record(.info, category: "Notifications", "Posted mail notification for \(stackName ?? "Inbox") (email \(emailID))")
-            } catch {
-                DiagnosticsLog.record(.warning, category: "Notifications", "Failed to deliver mail notification: \(error.localizedDescription)")
-            }
+        do {
+            try await UNUserNotificationCenter.current().add(request)
+            DiagnosticsLog.record(.info, category: "Notifications", "Posted mail notification for \(stackName ?? "Inbox") (email \(emailID))")
+        } catch {
+            notifiedMailIDs.removeAll { $0 == emailID }
+            UserDefaults.standard.set(notifiedMailIDs, forKey: Self.mailNotifiedKey)
+            DiagnosticsLog.record(.warning, category: "Notifications", "Failed to deliver mail notification: \(error.localizedDescription)")
         }
     }
 

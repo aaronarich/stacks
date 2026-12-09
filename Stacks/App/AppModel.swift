@@ -86,10 +86,16 @@ final class AppModel {
     private static let defaultInboxKey = "defaultInboxID"
     static let autoSortKey = "autoSortNewMail"
     static let alwaysOpenToNewKey = "alwaysOpenToNew"
+    static let backgroundAITriageKey = "backgroundAITriageEnabled"
 
     /// On unless turned off in Settings.
     private var autoSortEnabled: Bool {
         UserDefaults.standard.object(forKey: Self.autoSortKey) as? Bool ?? true
+    }
+
+    /// On unless turned off in Settings; automatically paused in Low Power Mode / thermal pressure.
+    private var backgroundAITriageEnabled: Bool {
+        UserDefaults.standard.object(forKey: Self.backgroundAITriageKey) as? Bool ?? true
     }
 
     /// The inbox Stacks opens to at launch. `nil` means whichever inbox was open last.
@@ -2117,7 +2123,107 @@ final class AppModel {
     }
 
     var hasAnyStackNotificationEnabled: Bool {
-        notifiesInbox || lanes.contains { notifies(forLane: $0.id) }
+        notifiesInbox || !vipSenders.isEmpty || lanes.contains { notifies(forLane: $0.id) }
+    }
+
+    var vipSenders: [String] { laneSettings.vipSenders ?? [] }
+    var mutedSenders: [String] { laneSettings.mutedSenders ?? [] }
+
+    @discardableResult
+    func addVIPSender(_ raw: String) -> Bool {
+        guard let rule = LaneSettings.normalizeSenderRule(raw) else { return false }
+        var vips = laneSettings.vipSenders ?? []
+        if !vips.contains(rule) {
+            vips.append(rule)
+            vips.sort()
+        }
+        var muted = laneSettings.mutedSenders ?? []
+        muted.removeAll { $0 == rule }
+        updateSenderNotificationLists(vip: vips, muted: muted)
+        return true
+    }
+
+    func removeVIPSender(_ rule: String) {
+        var vips = laneSettings.vipSenders ?? []
+        vips.removeAll { $0 == rule }
+        updateSenderNotificationLists(vip: vips, muted: laneSettings.mutedSenders ?? [])
+    }
+
+    @discardableResult
+    func addMutedSender(_ raw: String) -> Bool {
+        guard let rule = LaneSettings.normalizeSenderRule(raw) else { return false }
+        var muted = laneSettings.mutedSenders ?? []
+        if !muted.contains(rule) {
+            muted.append(rule)
+            muted.sort()
+        }
+        var vips = laneSettings.vipSenders ?? []
+        vips.removeAll { $0 == rule }
+        updateSenderNotificationLists(vip: vips, muted: muted)
+        return true
+    }
+
+    func removeMutedSender(_ rule: String) {
+        var muted = laneSettings.mutedSenders ?? []
+        muted.removeAll { $0 == rule }
+        updateSenderNotificationLists(vip: laneSettings.vipSenders ?? [], muted: muted)
+    }
+
+    private func updateSenderNotificationLists(vip: [String], muted: [String]) {
+        laneSettings.vipSenders = vip
+        laneSettings.mutedSenders = muted
+        saveLaneSettings()
+        if isUnified {
+            for inbox in inboxes {
+                var perInbox = LaneSettingsStore.load(inboxID: inbox.id)
+                if perInbox.vipSenders != vip || perInbox.mutedSenders != muted {
+                    perInbox.vipSenders = vip
+                    perInbox.mutedSenders = muted
+                    perInbox.modifiedAt = .now
+                    LaneSettingsStore.save(perInbox, inboxID: inbox.id)
+                    CloudStore.setLaneSettings(perInbox, inboxID: inbox.id)
+                }
+            }
+        } else if inboxes.count > 1 {
+            var unified = LaneSettingsStore.load(inboxID: Self.allInboxesID)
+            if unified.vipSenders != vip || unified.mutedSenders != muted {
+                unified.vipSenders = vip
+                unified.mutedSenders = muted
+                unified.modifiedAt = .now
+                LaneSettingsStore.save(unified, inboxID: Self.allInboxesID)
+                CloudStore.setLaneSettings(unified, inboxID: Self.allInboxesID)
+            }
+        }
+    }
+
+    private func isVIPSender(_ address: String, inboxID: String) -> Bool {
+        if isUnified || selectedInboxID == inboxID, let rules = laneSettings.vipSenders {
+            return LaneSettings.senderMatches(address, rules: rules)
+        }
+        if let rules = LaneSettingsStore.load(inboxID: inboxID).vipSenders,
+           LaneSettings.senderMatches(address, rules: rules) {
+            return true
+        }
+        if let rules = LaneSettingsStore.load(inboxID: Self.allInboxesID).vipSenders,
+           LaneSettings.senderMatches(address, rules: rules) {
+            return true
+        }
+        return false
+    }
+
+    private func isMutedSender(_ address: String, inboxID: String) -> Bool {
+        if isUnified || selectedInboxID == inboxID, let rules = laneSettings.mutedSenders {
+            return LaneSettings.senderMatches(address, rules: rules)
+        }
+        if let rules = LaneSettingsStore.load(inboxID: inboxID).mutedSenders,
+           LaneSettings.senderMatches(address, rules: rules) {
+            return true
+        }
+        if let rules = LaneSettingsStore.load(inboxID: Self.allInboxesID).mutedSenders,
+           LaneSettings.senderMatches(address, rules: rules) {
+            return true
+        }
+        return false
     }
 
     func setNotifiesInbox(_ enabled: Bool) {
@@ -2238,13 +2344,15 @@ final class AppModel {
             }
 
             // 1. Check for OTP verification code first (headers + body).
-            let headers = (try? await client.receivedHeaders(emailID: email.id)) ?? [:]
+            let headers = OTPNotifier.isEnabled
+                ? ((try? await client.receivedHeaders(emailID: email.id)) ?? [:])
+                : [:]
             let otp = OTPCode.parse(headers: headers) ?? OTPCode.extract(from: email)
             var postedOTP = false
             if let otp {
                 otpCodes[email.id] = otp
                 threadOTPCodes[push.threadID] = otp
-                postedOTP = OTPNotifier.shared.notifyIfNeeded(
+                postedOTP = await OTPNotifier.shared.notifyIfNeeded(
                     emailID: email.id,
                     threadID: push.threadID,
                     inboxID: push.inboxID,
@@ -2304,6 +2412,10 @@ final class AppModel {
                         reason: "You filed this sender's mail here before.",
                         source: .history
                     )
+                } else if !backgroundAITriageEnabled || PowerState.shared.shouldConservePower {
+                    // Protect iPhone battery in Low Power Mode / thermal pressure (or when disabled):
+                    // known senders, spammers, VIPs, and OTPs still run instantly above.
+                    DiagnosticsLog.record(.info, category: "Push", "Skipped background AI triage for \(push.emailID) (lowPower=\(PowerState.shared.isLowPowerMode), thermal=\(PowerState.shared.isThermallyConstrained), enabled=\(backgroundAITriageEnabled))")
                 } else {
                     let engine = TriageEngine(
                         lanes: inboxLanes.map { TriageLane(id: $0.id, name: $0.name, description: $0.description) },
@@ -2384,20 +2496,26 @@ final class AppModel {
                 destination = .inbox
             }
 
-            // 3. Fire a rich local notification only if the destination stack (or Inbox) is enabled.
+            // 3. Fire a rich local notification based on sender overrides (Muted / VIP) and stack settings.
             if PushManager.shared.isEnabled && !postedOTP {
                 let subjectText = email.subject ?? threadDetail.subject ?? ""
+                let senderAddress = email.sender.address
+                let muted = isMutedSender(senderAddress, inboxID: push.inboxID)
+                let vip = !muted && isVIPSender(senderAddress, inboxID: push.inboxID)
+
                 switch destination {
                 case .spam:
                     DiagnosticsLog.record(.info, category: "Push", "Suppressed notification for spam email \(email.id)")
                 case .lane(let labelID, let laneName):
-                    if shouldNotify(labelID: labelID, laneName: laneName, inboxID: push.inboxID) {
-                        OTPNotifier.shared.notifyMailIfNeeded(
+                    if muted {
+                        DiagnosticsLog.record(.info, category: "Push", "Suppressed notification for muted sender \(senderAddress)")
+                    } else if vip || shouldNotify(labelID: labelID, laneName: laneName, inboxID: push.inboxID) {
+                        await OTPNotifier.shared.notifyMailIfNeeded(
                             emailID: email.id,
                             threadID: push.threadID,
                             inboxID: push.inboxID,
                             senderName: email.sender.name,
-                            senderAddress: email.sender.address,
+                            senderAddress: senderAddress,
                             subject: subjectText,
                             stackName: laneName,
                             receivedAt: email.receivedAt
@@ -2406,15 +2524,17 @@ final class AppModel {
                         DiagnosticsLog.record(.info, category: "Push", "Suppressed notification for stack '\(laneName)' (notifications off)")
                     }
                 case .inbox:
-                    if shouldNotifyInbox(inboxID: push.inboxID) {
-                        OTPNotifier.shared.notifyMailIfNeeded(
+                    if muted {
+                        DiagnosticsLog.record(.info, category: "Push", "Suppressed notification for muted sender \(senderAddress)")
+                    } else if vip || shouldNotifyInbox(inboxID: push.inboxID) {
+                        await OTPNotifier.shared.notifyMailIfNeeded(
                             emailID: email.id,
                             threadID: push.threadID,
                             inboxID: push.inboxID,
                             senderName: email.sender.name,
-                            senderAddress: email.sender.address,
+                            senderAddress: senderAddress,
                             subject: subjectText,
-                            stackName: "Inbox",
+                            stackName: vip ? "VIP" : "Inbox",
                             receivedAt: email.receivedAt
                         )
                     } else {
@@ -2647,7 +2767,7 @@ final class AppModel {
             if let otp {
                 otpCodes[latest.id] = otp
                 threadOTPCodes[thread.id] = otp
-                OTPNotifier.shared.notifyIfNeeded(
+                await OTPNotifier.shared.notifyIfNeeded(
                     emailID: latest.id,
                     threadID: thread.id,
                     inboxID: owner,
@@ -3447,17 +3567,26 @@ final class AppModel {
                    !current.read,
                    Date.now.timeIntervalSince(current.receivedAt) <= 30 * 60,
                    let owner = self.inboxID(for: thread.id) {
+                    let muted = isMutedSender(threadSender, inboxID: owner)
+                    let vip = !muted && isVIPSender(threadSender, inboxID: owner)
                     let targetStackName: String? = switch outcome {
                     case .lane:
-                        if let laneID = decision.laneID,
+                        if !muted,
+                           let laneID = decision.laneID,
                            let laneName = decision.laneName ?? currentLanes.first(where: { $0.id == laneID })?.name,
-                           shouldNotify(labelID: laneID, laneName: laneName, inboxID: owner) {
+                           vip || shouldNotify(labelID: laneID, laneName: laneName, inboxID: owner) {
                             laneName
                         } else {
                             nil
                         }
                     case .stayed:
-                        shouldNotifyInbox(inboxID: owner) ? "Inbox" : nil
+                        if muted {
+                            nil
+                        } else if vip {
+                            "VIP"
+                        } else {
+                            shouldNotifyInbox(inboxID: owner) ? "Inbox" : nil
+                        }
                     case .spam:
                         nil
                     }
@@ -3469,7 +3598,7 @@ final class AppModel {
                             loaded = (try? await emailsOfOne(thread.id, inboxID: owner, diskPriority: .utility, requestPriority: .background)) ?? []
                         }
                         if let latest = loaded.last(where: { $0.direction == "inbound" }) {
-                            OTPNotifier.shared.notifyMailIfNeeded(
+                            await OTPNotifier.shared.notifyMailIfNeeded(
                                 emailID: latest.id,
                                 threadID: thread.id,
                                 inboxID: owner,

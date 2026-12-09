@@ -24,8 +24,13 @@ struct SettingsView: View {
     @AppStorage("autoLoadImages") private var autoLoadImages = true
     @AppStorage(OTPNotifier.enabledKey) private var otpNotifications = false
     @AppStorage(PushManager.enabledKey) private var pushNotifications = false
+    @AppStorage(AppModel.backgroundAITriageKey) private var backgroundAITriage = true
     @AppStorage(PushManager.relayURLKey) private var pushRelayURL = ""
     @State private var showAdvancedPush = false
+    @State private var showSenderRules = false
+    @State private var vipSenderInput = ""
+    @State private var mutedSenderInput = ""
+    @State private var senderRuleError: String?
     @State private var notificationDenied = false
     @State private var proxyMode = PrivacyProxy.mode
     @AppStorage(PrivacyProxy.nativeURLKey) private var nativeProxyURL = ""
@@ -489,10 +494,103 @@ struct SettingsView: View {
                     }
 
                     if pushNotifications && !model.hasAnyStackNotificationEnabled {
-                        Text("No stacks selected — only verification codes will notify until you enable Inbox or at least one stack.")
+                        Text("No stacks or VIP senders selected — only verification codes will notify until you enable one above.")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
+
+                    DisclosureGroup(isExpanded: $showSenderRules) {
+                        VStack(alignment: .leading, spacing: 10) {
+                            Text("VIP senders (always notify)")
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(.secondary)
+                            HStack(spacing: 8) {
+                                TextField("alice@example.com or @domain.com", text: $vipSenderInput)
+                                    .autocorrectionDisabled()
+                                    #if os(iOS)
+                                    .textInputAutocapitalization(.never)
+                                    .keyboardType(.emailAddress)
+                                    #endif
+                                    .onSubmit { addVIPSender() }
+                                Button("Add") { addVIPSender() }
+                                    .disabled(vipSenderInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                            }
+                            ForEach(model.vipSenders, id: \.self) { rule in
+                                HStack {
+                                    Image(systemName: "star.fill")
+                                        .font(.caption2)
+                                        .foregroundStyle(.yellow)
+                                    Text(rule)
+                                        .font(.subheadline)
+                                    Spacer()
+                                    Button(role: .destructive) {
+                                        model.removeVIPSender(rule)
+                                    } label: {
+                                        Image(systemName: "xmark.circle.fill")
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+
+                            Divider()
+
+                            Text("Muted senders (never notify)")
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(.secondary)
+                            HStack(spacing: 8) {
+                                TextField("alerts@example.com or @domain.com", text: $mutedSenderInput)
+                                    .autocorrectionDisabled()
+                                    #if os(iOS)
+                                    .textInputAutocapitalization(.never)
+                                    .keyboardType(.emailAddress)
+                                    #endif
+                                    .onSubmit { addMutedSender() }
+                                Button("Add") { addMutedSender() }
+                                    .disabled(mutedSenderInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                            }
+                            ForEach(model.mutedSenders, id: \.self) { rule in
+                                HStack {
+                                    Image(systemName: "bell.slash.fill")
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                    Text(rule)
+                                        .font(.subheadline)
+                                    Spacer()
+                                    Button(role: .destructive) {
+                                        model.removeMutedSender(rule)
+                                    } label: {
+                                        Image(systemName: "xmark.circle.fill")
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+
+                            if let senderRuleError {
+                                Text(senderRuleError)
+                                    .font(.caption)
+                                    .foregroundStyle(.orange)
+                            }
+                        }
+                        .padding(.vertical, 4)
+                    } label: {
+                        HStack {
+                            Text("VIP & muted senders")
+                            let total = model.vipSenders.count + model.mutedSenders.count
+                            if total > 0 {
+                                Spacer()
+                                Text("\(total)")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+
+                    Toggle("Sort unknown senders in background", isOn: $backgroundAITriage)
+                    Text("Uses AI to classify first-time senders when a silent push arrives. Automatically pauses in Low Power Mode to protect battery.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                 }
 
                 DisclosureGroup("Push relay (advanced)", isExpanded: $showAdvancedPush) {
@@ -720,6 +818,24 @@ struct SettingsView: View {
         }
         let crashes = logSummary.crashReportCount == 1 ? "1 crash report" : "\(logSummary.crashReportCount) crash reports"
         return "\(size) · \(crashes)"
+    }
+
+    private func addVIPSender() {
+        if model.addVIPSender(vipSenderInput) {
+            vipSenderInput = ""
+            senderRuleError = nil
+        } else {
+            senderRuleError = "Enter an email address (alice@example.com) or domain (@example.com)."
+        }
+    }
+
+    private func addMutedSender() {
+        if model.addMutedSender(mutedSenderInput) {
+            mutedSenderInput = ""
+            senderRuleError = nil
+        } else {
+            senderRuleError = "Enter an email address (alerts@example.com) or domain (@example.com)."
+        }
     }
 
     #if os(macOS)

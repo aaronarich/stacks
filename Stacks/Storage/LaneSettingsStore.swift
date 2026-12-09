@@ -21,6 +21,12 @@ nonisolated struct LaneSettings: Codable, Hashable, Sendable {
     var notifyLanes: Set<String>?
     /// Whether mail that stays in Inbox after triage should trigger a notification. Defaults to off.
     var notifyInbox: Bool?
+    /// Exact email addresses (`alice@example.com`) or domains (`@example.com`) that always notify,
+    /// regardless of which stack the message lands in.
+    var vipSenders: [String]?
+    /// Exact email addresses or domains that never fire regular mail notifications, even in a
+    /// notification-enabled stack.
+    var mutedSenders: [String]?
     /// When you last changed these. The newer copy wins between devices. `nil` for settings
     /// saved before syncing existed.
     var modifiedAt: Date?
@@ -44,8 +50,56 @@ nonisolated struct LaneSettings: Codable, Hashable, Sendable {
         if result.notifyInbox == nil, let localInboxNotify = notifyInbox {
             result.notifyInbox = localInboxNotify
         }
+        if result.vipSenders == nil, let localVIP = vipSenders {
+            result.vipSenders = localVIP
+        }
+        if result.mutedSenders == nil, let localMuted = mutedSenders {
+            result.mutedSenders = localMuted
+        }
         if result != remote || remote.modifiedAt == nil { result.modifiedAt = .now }
         return result
+    }
+
+    /// Normalizes a user-entered sender rule (`alice@example.com`, `@example.com`, or `example.com`).
+    /// Returns `nil` when the text isn't a plausible email address or domain.
+    static func normalizeSenderRule(_ raw: String) -> String? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !trimmed.isEmpty, !trimmed.contains(where: \.isWhitespace) else { return nil }
+        if trimmed.hasPrefix("@") {
+            let domain = String(trimmed.dropFirst())
+            guard domain.contains("."), !domain.hasPrefix("."), !domain.hasSuffix(".") else { return nil }
+            return "@\(domain)"
+        }
+        if trimmed.contains("@") {
+            let parts = trimmed.split(separator: "@", maxSplits: 1, omittingEmptySubsequences: false)
+            guard parts.count == 2, !parts[0].isEmpty, parts[1].contains("."),
+                  !parts[1].hasPrefix("."), !parts[1].hasSuffix(".") else { return nil }
+            return trimmed
+        }
+        // Bare domain like `example.com` -> `@example.com`.
+        guard trimmed.contains("."), !trimmed.hasPrefix("."), !trimmed.hasSuffix(".") else { return nil }
+        return "@\(trimmed)"
+    }
+
+    /// True if `address` matches any exact email or `@domain` rule (including subdomains).
+    static func senderMatches(_ address: String, rules: [String]) -> Bool {
+        let normalized = address.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !normalized.isEmpty else { return false }
+        let atIndex = normalized.lastIndex(of: "@")
+        let domain = atIndex.map { String(normalized[normalized.index(after: $0)...]) } ?? ""
+        for rule in rules {
+            let r = rule.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard !r.isEmpty else { continue }
+            if r.hasPrefix("@") {
+                let targetDomain = String(r.dropFirst())
+                if domain == targetDomain || domain.hasSuffix(".\(targetDomain)") {
+                    return true
+                }
+            } else if normalized == r {
+                return true
+            }
+        }
+        return false
     }
 }
 
