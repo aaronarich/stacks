@@ -233,10 +233,10 @@ struct ThreadDetailView: View {
             .transition(.move(edge: .top).combined(with: .opacity))
         }
 
-        if emails.isEmpty && isLoading {
-            ProgressView().frame(maxWidth: .infinity, minHeight: 240, maxHeight: .infinity)
-        } else if emails.isEmpty, let loadError {
+        if emails.isEmpty, let loadError {
             ContentUnavailableView("Couldn't load this thread", systemImage: "exclamationmark.triangle", description: Text(loadError))
+        } else if emails.isEmpty {
+            ProgressView().frame(maxWidth: .infinity, minHeight: 240, maxHeight: .infinity)
         } else {
             messages
         }

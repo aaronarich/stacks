@@ -139,7 +139,12 @@ struct NewMailList: View {
                             noteHelp: model.decisions[thread.id]?.reason ?? ""
                         )
                         .arrivalBloom(ColumnInfo(column: model.column(of: thread), model: model).color, isActive: fresh.contains(thread.id))
-                        .onTapGesture { selectedThreadID = thread.id }
+                        .onTapGesture {
+                            // Snapshot the visible list before opening so the iOS reader pager
+                            // always opens the exact tapped email even if a refresh is in flight.
+                            order = shown.map(\.id)
+                            selectedThreadID = thread.id
+                        }
                         .contextMenu { ThreadMenu(thread: thread) }
                         .dealsIn(index: index, isActive: dealing)
                         .transition(reduceMotion ? .opacity : .filed(delayed: false))

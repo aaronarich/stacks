@@ -262,8 +262,11 @@ struct BoardView: View {
                     get: { readerOpen },
                     set: { if !$0 { closeReader() } }
                 )) {
+                    // Prefer the live `openItem` when opening so the sheet never flashes `nil`
+                    // or the previously closed email while `onChange(of: openItem)` catches up.
+                    // Fall back to `readerItem` only while closing (`openItem == nil`).
                     Group {
-                        switch readerItem {
+                        switch openItem ?? readerItem {
                         case nil:
                             EmptyView()
                         case .archive(let id):
@@ -1487,6 +1490,11 @@ struct ThreadPager: View {
     /// True only while the user is actively dragging/flicking horizontally. Prevents initial
     /// layout, sheet presentation animations, or `ids` updates from hijacking `selectedThreadID`.
     @State private var userScrolled = false
+    /// Tracks whether the pager has aligned to `current` at a nonzero width during presentation,
+    /// since `ScrollView` inside `.inspector` often starts at `contentOffset.x = 0` (`ids[0]`)
+    /// even when `position` was initialized to `current`.
+    @State private var hasPerformedInitialAlign = false
+    @State private var lastAlignedWidth: CGFloat = 0
     @State private var activeComposer: ReaderComposer?
 
     init(
@@ -1511,69 +1519,102 @@ struct ThreadPager: View {
     var body: some View {
         let currentIndex = ids.firstIndex(of: current) ?? 0
 
-        ScrollView(.horizontal) {
-            HStack(spacing: 0) {
-                ForEach(Array(ids.enumerated()), id: \.element) { index, id in
-                    Group {
-                        if abs(index - currentIndex) <= 1 {
-                            ThreadDetailView(
-                                threadID: id,
-                                inboxID: model.inboxID(for: id),
-                                isActive: id == current,
-                                actionsInIsland: true,
-                                externalComposer: id == current ? $activeComposer : nil,
-                                onArchive: onArchive,
-                                onClose: onClose
-                            )
-                        } else {
-                            Color.clear
+        ScrollViewReader { proxy in
+            ScrollView(.horizontal) {
+                HStack(spacing: 0) {
+                    ForEach(Array(ids.enumerated()), id: \.element) { index, id in
+                        Group {
+                            if abs(index - currentIndex) <= 1 {
+                                ThreadDetailView(
+                                    threadID: id,
+                                    inboxID: model.inboxID(for: id),
+                                    isActive: id == current,
+                                    actionsInIsland: true,
+                                    externalComposer: id == current ? $activeComposer : nil,
+                                    onArchive: onArchive,
+                                    onClose: onClose
+                                )
+                            } else {
+                                Color.clear
+                            }
                         }
+                        .containerRelativeFrame([.horizontal, .vertical])
+                        .id(id)
                     }
-                    .containerRelativeFrame([.horizontal, .vertical])
-                    .id(id)
+                }
+                .scrollTargetLayout()
+            }
+            .scrollTargetBehavior(.paging)
+            .scrollIndicators(.hidden)
+            .scrollPosition(id: $position)
+            // The keyboard must not resize the pager. When it did, the pages (sized to the pager
+            // as it was) ended up taller than it and were centred, pushing the top of the email,
+            // where the note and reminder editors are, off the top of the screen.
+            .ignoresSafeArea(.keyboard, edges: .bottom)
+            .onGeometryChange(for: CGFloat.self, of: { $0.size.width }) { _, width in
+                guard width > 1, !userScrolled else { return }
+                if !hasPerformedInitialAlign || abs(width - lastAlignedWidth) > 1 {
+                    hasPerformedInitialAlign = true
+                    lastAlignedWidth = width
+                    align(proxy, to: current, animated: false)
                 }
             }
-            .scrollTargetLayout()
-        }
-        .scrollTargetBehavior(.paging)
-        .scrollIndicators(.hidden)
-        .scrollPosition(id: $position)
-        // The keyboard must not resize the pager. When it did, the pages (sized to the pager
-        // as it was) ended up taller than it and were centred, pushing the top of the email,
-        // where the note and reminder editors are, off the top of the screen.
-        .ignoresSafeArea(.keyboard, edges: .bottom)
-        .onAppear {
-            if position != current { position = current }
-        }
-        .onScrollPhaseChange { _, phase in
-            switch phase {
-            case .interacting, .decelerating:
-                userScrolled = true
-            case .idle:
-                if userScrolled {
-                    userScrolled = false
-                    commit()
-                } else if position != current {
-                    // Layout or sheet presentation shifted the offset without a user swipe; re-lock.
-                    position = current
+            .onAppear {
+                align(proxy, to: current, animated: false)
+                Task { @MainActor in
+                    await Task.yield()
+                    guard !userScrolled else { return }
+                    align(proxy, to: current, animated: false)
                 }
-            default:
-                break
             }
-        }
-        // The open email changed some other way (trashed, J/K, a search result): go to its page.
-        .onChange(of: current) { _, id in
-            activeComposer = nil
-            userScrolled = false
-            if position != id { withAnimation(.smooth(duration: 0.3)) { position = id } }
-        }
-        .onChange(of: ids) {
-            if !userScrolled, position != current {
-                position = current
+            .onScrollPhaseChange { _, phase in
+                switch phase {
+                case .interacting, .decelerating:
+                    userScrolled = true
+                case .idle:
+                    if userScrolled {
+                        userScrolled = false
+                        commit()
+                    } else if position != current {
+                        // Layout or sheet presentation shifted the offset without a user swipe; re-lock.
+                        align(proxy, to: current, animated: false)
+                    }
+                default:
+                    break
+                }
+            }
+            // The open email changed some other way (trashed, J/K, a search result): go to its page.
+            .onChange(of: current) { _, id in
+                activeComposer = nil
+                userScrolled = false
+                if position != id {
+                    align(proxy, to: id, animated: hasPerformedInitialAlign)
+                }
+            }
+            .onChange(of: ids) {
+                if !userScrolled {
+                    align(proxy, to: current, animated: false)
+                }
             }
         }
         .overlay(alignment: .bottom) { island }
         .sensoryFeedback(.selection, trigger: current)
+    }
+
+    private func align(_ proxy: ScrollViewProxy, to id: String, animated: Bool) {
+        if animated {
+            withAnimation(.smooth(duration: 0.3)) {
+                position = id
+                proxy.scrollTo(id, anchor: .leading)
+            }
+        } else {
+            var transaction = Transaction()
+            transaction.disablesAnimations = true
+            withTransaction(transaction) {
+                position = id
+                proxy.scrollTo(id, anchor: .leading)
+            }
+        }
     }
 
     private func commit() {
