@@ -35,6 +35,7 @@ struct RootView: View {
             case .active:
                 DiagnosticsLog.record(.info, category: "Lifecycle", "Scene became active")
                 model.syncFromCloud()
+                actions.mergeFromCloud()
                 if wasInBackground {
                     let away = backgroundedAt.map { Date.now.timeIntervalSince($0) } ?? .infinity
                     wasInBackground = false
@@ -74,6 +75,7 @@ struct RootView: View {
         .onReceive(NotificationCenter.default.publisher(for: CloudStore.didChange)) { notification in
             CloudStore.handleExternalChange(notification)
             model.mergeFromCloud()
+            actions.mergeFromCloud()
         }
         .onReceive(NotificationCenter.default.publisher(for: PushManager.didReceiveMailPush)) { _ in
             Task { await model.refresh() }

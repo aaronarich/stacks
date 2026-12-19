@@ -63,6 +63,14 @@ enum CloudStore {
         write(annotations, key: "annotations.\(inboxID)")
     }
 
+    static func actionRecords() -> [String: ActionRecord]? {
+        read([String: ActionRecord].self, key: "actions")
+    }
+
+    static func setActionRecords(_ records: [String: ActionRecord]) {
+        write(records, key: "actions")
+    }
+
     private static func read<Value: Decodable>(_ type: Value.Type, key: String) -> Value? {
         store.data(forKey: key).flatMap { try? JSONDecoder().decode(type, from: $0) }
     }

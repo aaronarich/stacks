@@ -51,6 +51,7 @@ final class ActionsModel {
            let saved = try? JSONDecoder().decode([String: ActionRecord].self, from: data) {
             records = saved
         }
+        mergeFromCloud()
         // The Reminders/Calendar app (or another device, through iCloud) changed something: catch up
         // after a short debounce so bursts of EventKit notifications collapse into one sync.
         NotificationCenter.default.addObserver(forName: .EKEventStoreChanged, object: nil, queue: .main) { [weak self] _ in
@@ -198,6 +199,7 @@ final class ActionsModel {
             record.inboxID = inboxID
             record.subject = thread.subject
             record.sender = app.senderName(of: thread)
+            if result.suggestion != nil { record.updatedAt = .now }
             records[thread.id] = record
             if saveImmediately { save() }
             return ReadOutcome(savedRecord: true, usedModel: result.usedModel)
@@ -240,6 +242,7 @@ final class ActionsModel {
             record.completedAt = nil
             record.reminderGone = nil
             record.inboxID = inboxID
+            record.updatedAt = .now
             if let thread {
                 record.subject = thread.subject
                 record.sender = app.senderName(of: thread)
@@ -270,6 +273,7 @@ final class ActionsModel {
     func dismiss(threadID: String) {
         guard var record = records[threadID] else { return }
         record.dismissed = true
+        record.updatedAt = .now
         records[threadID] = record
         save()
     }
@@ -277,7 +281,9 @@ final class ActionsModel {
     /// Removes a single completed item from the Completed stack without altering Reminders or Calendar.
     func clearCompleted(threadID: String) {
         guard var record = records[threadID], record.stage == .completed else { return }
-        record.clearedAt = .now
+        let now = Date.now
+        record.clearedAt = now
+        record.updatedAt = now
         records[threadID] = record
         save()
     }
@@ -291,6 +297,7 @@ final class ActionsModel {
             guard inboxID == nil || old.inboxID == nil || old.inboxID == inboxID else { continue }
             var updated = old
             updated.clearedAt = now
+            updated.updatedAt = now
             records[threadID] = updated
             changed = true
         }
@@ -387,10 +394,13 @@ final class ActionsModel {
                     if !state.isCompleted { record.clearedAt = nil }
                     if let title = state.title, !title.isEmpty { record.suggestion?.title = title }
                     if let due = state.dueDate { record.suggestion?.start = due }
-                } else {
+                } else if old.addedAt.map({ Date.now.timeIntervalSince($0) > 120 }) ?? true {
+                    // Wait briefly before marking a brand-new item gone so EventKit sync lag after
+                    // an iCloud KV update doesn't hide it on the other device.
                     record.reminderGone = true
                 }
                 if record != old {
+                    record.updatedAt = .now
                     records[threadID] = record
                     changed = true
                 }
@@ -417,10 +427,11 @@ final class ActionsModel {
                     record.suggestion?.end = state.endDate
                     record.suggestion?.hasTime = !state.isAllDay
                     if let location = state.location, !location.isEmpty { record.suggestion?.location = location }
-                } else {
+                } else if old.addedAt.map({ Date.now.timeIntervalSince($0) > 120 }) ?? true {
                     record.eventGone = true
                 }
                 if record != old {
+                    record.updatedAt = .now
                     records[threadID] = record
                     changed = true
                 }
@@ -435,14 +446,67 @@ final class ActionsModel {
         guard var record = records[threadID], let reminderID = record.reminderID else { return }
         do {
             try bridge.setReminder(id: reminderID, completed: done)
-            record.completedAt = done ? .now : nil
+            let now = Date.now
+            record.completedAt = done ? now : nil
             if !done { record.clearedAt = nil }
+            record.updatedAt = now
             records[threadID] = record
             save()
         } catch {
             errorMessage = error.localizedDescription
             Task { await syncReminders(force: true) }
         }
+    }
+
+    // MARK: iCloud Sync
+
+    /// Merges To-Do records from iCloud key-value storage into this device's copy, then pushes
+    /// back any newer local changes so the Mac and iPhone stay in sync.
+    func mergeFromCloud() {
+        let remote = CloudStore.actionRecords()
+        guard let remote else {
+            let syncable = syncableRecords()
+            if !syncable.isEmpty {
+                CloudStore.setActionRecords(syncable)
+            }
+            return
+        }
+
+        var didChangeLocal = false
+        var shouldSyncEventKit = false
+        for (threadID, remoteRecord) in remote {
+            if let localRecord = records[threadID] {
+                let merged = localRecord.merged(with: remoteRecord)
+                if merged != localRecord {
+                    if merged.reminderID != localRecord.reminderID || merged.eventID != localRecord.eventID {
+                        shouldSyncEventKit = true
+                    }
+                    records[threadID] = merged
+                    didChangeLocal = true
+                }
+            } else {
+                if remoteRecord.reminderID != nil || remoteRecord.eventID != nil {
+                    shouldSyncEventKit = true
+                }
+                records[threadID] = remoteRecord
+                didChangeLocal = true
+            }
+        }
+
+        if didChangeLocal {
+            saveLocal()
+        }
+        let syncable = syncableRecords()
+        if syncable != remote {
+            CloudStore.setActionRecords(syncable)
+        }
+        if shouldSyncEventKit {
+            Task { await syncReminders(force: true) }
+        }
+    }
+
+    private func syncableRecords() -> [String: ActionRecord] {
+        records.filter { $0.value.isWorthSyncing }
     }
 
     // MARK: Storage
@@ -454,6 +518,11 @@ final class ActionsModel {
     }
 
     private func save() {
+        saveLocal()
+        CloudStore.setActionRecords(syncableRecords())
+    }
+
+    private func saveLocal() {
         if records.count > Self.maxRecords {
             let oldest = records.sorted { $0.value.threadStamp < $1.value.threadStamp }.prefix(records.count - Self.maxRecords)
             for (id, _) in oldest { records[id] = nil }

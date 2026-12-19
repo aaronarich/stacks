@@ -71,9 +71,71 @@ nonisolated struct ActionRecord: Codable, Hashable, Sendable {
     var inboxID: String?
     var subject: String?
     var sender: String?
+    /// When this record was last changed by the user or by a Reminders/Calendar sync. Used to
+    /// pick the newer copy when merging with iCloud (`CloudStore`). Optional for older records.
+    var updatedAt: Date? = nil
 
     var isAdded: Bool { addedAt != nil }
     var isPending: Bool { suggestion != nil && !isAdded && !dismissed }
+
+    /// Timestamp representing the latest known mutation on this record for conflict resolution.
+    var syncTimestamp: Date {
+        updatedAt ?? clearedAt ?? completedAt ?? addedAt ?? threadStamp
+    }
+
+    /// Whether this record belongs in iCloud key-value sync. Empty "nothing found" scan caches
+    /// stay local so we don't spend iCloud KV quota on emails with no to-do.
+    var isWorthSyncing: Bool {
+        let now = Date.now
+        if isAdded {
+            if let clearedAt, now.timeIntervalSince(clearedAt) >= Self.completedRetention {
+                return false
+            }
+            if let completedAt, clearedAt == nil, now.timeIntervalSince(completedAt) >= Self.completedRetention {
+                return false
+            }
+            return true
+        }
+        if dismissed {
+            return now.timeIntervalSince(syncTimestamp) < 90 * 86_400
+        }
+        guard let suggestion else { return false }
+        return !suggestion.isPast
+    }
+
+    /// Combines this device's record with a copy from iCloud, keeping the newer state for
+    /// completion, dismissal, and clearing while preserving added Reminder/Calendar links.
+    func merged(with remote: ActionRecord) -> ActionRecord {
+        let localWins = self.syncTimestamp >= remote.syncTimestamp
+        var winner = localWins ? self : remote
+        let loser = localWins ? remote : self
+
+        // Never let a stale unadded scan wipe out a reminder or calendar event added on the other device.
+        if loser.isAdded && !winner.isAdded {
+            winner.reminderID = loser.reminderID
+            winner.eventID = loser.eventID
+            winner.addedAt = loser.addedAt
+            winner.completedAt = loser.completedAt
+            winner.clearedAt = loser.clearedAt
+            winner.reminderGone = loser.reminderGone
+            winner.eventGone = loser.eventGone
+            winner.dismissed = loser.dismissed
+            if loser.suggestion != nil { winner.suggestion = loser.suggestion }
+        }
+
+        if winner.suggestion == nil { winner.suggestion = loser.suggestion }
+        if winner.inboxID == nil { winner.inboxID = loser.inboxID }
+        if winner.subject == nil { winner.subject = loser.subject }
+        if winner.sender == nil { winner.sender = loser.sender }
+        if winner.threadStamp < loser.threadStamp { winner.threadStamp = loser.threadStamp }
+
+        if let a = updatedAt, let b = remote.updatedAt {
+            winner.updatedAt = max(a, b)
+        } else {
+            winner.updatedAt = updatedAt ?? remote.updatedAt
+        }
+        return winner
+    }
 
     /// Where this sits in the To-Dos tab, or `nil` if it doesn't belong there.
     var stage: ActionStage? {
