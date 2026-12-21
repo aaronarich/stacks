@@ -60,11 +60,35 @@ if [[ -z "$BUILD_NUMBER" ]]; then
     BUILD_NUMBER="$((CURRENT_BUILD + 1))"
 fi
 
-# Locate Sparkle's generate_appcast binary from Xcode's resolved Swift packages.
+# Locate Sparkle's CLI tools from Xcode's resolved Swift packages.
 GENERATE_APPCAST="$(find "$HOME/Library/Developer/Xcode/DerivedData" -path "*/SourcePackages/artifacts/sparkle/Sparkle/bin/generate_appcast" -type f 2>/dev/null | head -n 1 || true)"
 if [[ -z "$GENERATE_APPCAST" ]]; then
     echo "Error: Sparkle's generate_appcast tool not found in DerivedData." >&2
     echo "Run: xcodebuild -resolvePackageDependencies -project $PROJECT -scheme $SCHEME" >&2
+    exit 1
+fi
+SPARKLE_BIN_DIR="$(dirname "$GENERATE_APPCAST")"
+GENERATE_KEYS="$SPARKLE_BIN_DIR/generate_keys"
+SIGN_UPDATE="$SPARKLE_BIN_DIR/sign_update"
+
+# Verify the Sparkle EdDSA signing key is present in this Mac's Keychain and matches Info.plist.
+# Without it, generate_appcast silently emits an unsigned appcast.xml that Sparkle rejects.
+INFO_PLIST="Config/Info.plist"
+EXPECTED_ED_KEY="$(/usr/libexec/PlistBuddy -c "Print :SUPublicEDKey" "$INFO_PLIST" 2>/dev/null || true)"
+if [[ -z "$EXPECTED_ED_KEY" ]]; then
+    echo "Error: SUPublicEDKey is missing from $INFO_PLIST." >&2
+    exit 1
+fi
+KEYCHAIN_ED_KEY="$("$GENERATE_KEYS" -p --account "$SPARKLE_ACCOUNT" 2>/dev/null || true)"
+if [[ -z "$KEYCHAIN_ED_KEY" ]]; then
+    echo "Error: Sparkle EdDSA private key (account '$SPARKLE_ACCOUNT') not found in login Keychain." >&2
+    echo "Transfer it from a Mac that has it: generate_keys -x key.txt, then generate_keys -f key.txt here." >&2
+    exit 1
+fi
+if [[ "$KEYCHAIN_ED_KEY" != "$EXPECTED_ED_KEY" ]]; then
+    echo "Error: Keychain Sparkle EdDSA public key does not match SUPublicEDKey in $INFO_PLIST." >&2
+    echo "  Keychain:   $KEYCHAIN_ED_KEY" >&2
+    echo "  Info.plist: $EXPECTED_ED_KEY" >&2
     exit 1
 fi
 
@@ -159,6 +183,13 @@ if [[ ! -f "$APPCAST_PATH" ]]; then
     echo "Error: appcast.xml was not generated." >&2
     exit 1
 fi
+
+ED_SIGNATURE="$(sed -nE 's/.*sparkle:edSignature="([^"]+)".*/\1/p' "$APPCAST_PATH" | head -n 1)"
+if [[ -z "$ED_SIGNATURE" ]]; then
+    echo "Error: appcast.xml is missing sparkle:edSignature; refusing to publish an unsigned update." >&2
+    exit 1
+fi
+"$SIGN_UPDATE" --account "$SPARKLE_ACCOUNT" --verify "$DMG_PATH" "$ED_SIGNATURE"
 
 echo ""
 echo "Release artifacts ready:"
